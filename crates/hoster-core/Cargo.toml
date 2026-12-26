@@ -9,10 +9,12 @@ description = "Headless domain, audio/media engine, and sync core for micup.live
 [dependencies]
 hex.workspace = true
 lofty.workspace = true
+notify.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
