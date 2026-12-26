@@ -48,7 +48,7 @@ pub struct EventsListResponse {
     pub events: Vec<CloudEvent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudEvent {
     pub id: String,
     #[serde(default)]
@@ -241,7 +241,7 @@ pub struct CreateSongPayload {
     pub location: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudSongbook {
     pub id: String,
     #[serde(default)]
@@ -284,7 +284,7 @@ pub struct ImportUploadResponse {
     pub upload_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportJobStatus {
     pub id: String,
     pub status: String,

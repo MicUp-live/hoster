@@ -24,12 +24,15 @@ export function BoothApp() {
   const handleActionRef = useRef(null)
   const [snapshot, setSnapshot] = useState({
     active_show: null,
+    staging_queue: [],
     active_queue: [],
     history: [],
     display_status: { status: 'detached', preferred_monitor_id: null },
     pat_configured: false,
     library_roots: [],
     brand_preferences: [],
+    outbox_pending: 0,
+    active_conflict: null,
     transport: {
       scene: 'idle',
       is_playing: false,
@@ -37,6 +40,8 @@ export function BoothApp() {
       multiplex_mode: 'stereo',
       vibe_playing: true,
       audio_pts_ms: 0,
+      duration_ms: 0,
+      vibe_now_playing: null,
     },
   })
   const [monitors, setMonitors] = useState([])
@@ -45,7 +50,6 @@ export function BoothApp() {
   const [walkupOpen, setWalkupOpen] = useState(false)
   const [walkupTrack, setWalkupTrack] = useState(null)
   const [syncOpen, setSyncOpen] = useState(false)
-  const [conflict, setConflict] = useState(null)
   const [errorBanner, setErrorBanner] = useState('')
 
   const reportError = (err) => {
@@ -103,6 +107,40 @@ export function BoothApp() {
           invokeTauri('list_stage_monitors')
             .then((mons) => Array.isArray(mons) && setMonitors(mons))
             .catch(reportError)
+        }
+      }),
+      listen('playback:tick', (event) => {
+        const tick = event?.payload
+        if (!tick) return
+        setSnapshot((prev) => ({
+          ...prev,
+          transport: {
+            ...prev.transport,
+            audio_pts_ms: tick.audio_pts_ms,
+            duration_ms: tick.duration_ms,
+            is_playing: tick.is_playing,
+            vibe_now_playing: tick.vibe_now_playing ?? null,
+          },
+        }))
+      }),
+      listen('playback:eof', () => {
+        setSnapshot((prev) => ({
+          ...prev,
+          transport: {
+            ...prev.transport,
+            scene: 'idle',
+            is_playing: false,
+            vibe_playing: true,
+          },
+        }))
+        refresh().catch(reportError)
+      }),
+      listen('booth:snapshot-updated', () => {
+        refresh().catch(reportError)
+      }),
+      listen('booth:conflict', (event) => {
+        if (event?.payload) {
+          setSnapshot((prev) => ({ ...prev, active_conflict: event.payload }))
         }
       }),
     ])
@@ -181,7 +219,20 @@ export function BoothApp() {
         displayStatus={snapshot.display_status}
         monitors={monitors}
         patConfigured={snapshot.pat_configured}
+        outboxPending={snapshot.outbox_pending}
         onAction={(a) => runIpc(() => handleAction(a))}
+        onSetTempo={(tempoRatio) =>
+          runIpc(async () => {
+            await invokeTauri('set_tempo_cmd', { tempoRatio })
+            await refresh()
+          })
+        }
+        onLoadVibeFolder={(folderPath) =>
+          runIpc(async () => {
+            await invokeTauri('load_vibe_folder_cmd', { folderPath })
+            await refresh()
+          })
+        }
         onSelectMonitor={(id) =>
           runIpc(async () => {
             await invokeTauri('assign_stage_monitor', { monitorId: id })
@@ -207,9 +258,10 @@ export function BoothApp() {
       <div class="booth-columns">
         <QueuePane
           show={snapshot.active_show}
+          stagingQueue={snapshot.staging_queue ?? []}
           queue={snapshot.active_queue}
           history={snapshot.history}
-          conflict={conflict}
+          conflict={snapshot.active_conflict}
           onCreateOfflineShow={() => runIpc(handleCreateOfflineShow)}
           onSetShowStatus={(status) =>
             snapshot.active_show &&
@@ -227,6 +279,18 @@ export function BoothApp() {
               await invokeTauri('update_announcement_cmd', {
                 showId: snapshot.active_show.id,
                 announcement,
+              })
+              await refresh()
+            })
+          }
+          onTriageStaging={(itemId, accept, declineReason) =>
+            snapshot.active_show &&
+            runIpc(async () => {
+              await invokeTauri('cloud_triage_request_cmd', {
+                showId: snapshot.active_show.id,
+                itemId,
+                accept,
+                declineReason,
               })
               await refresh()
             })
@@ -274,7 +338,23 @@ export function BoothApp() {
               await refresh()
             })
           }
-          onResolveConflict={() => setConflict(null)}
+          onResolveConflict={(seq, choice) =>
+            snapshot.active_show &&
+            runIpc(async () => {
+              await invokeTauri('resolve_queue_conflict_cmd', {
+                showId: snapshot.active_show.id,
+                seq,
+                choice,
+              })
+              await refresh()
+            })
+          }
+          onLaunchExternalVideo={(videoUrl) =>
+            runIpc(() => invokeTauri('launch_external_video_cmd', { videoUrl }))
+          }
+          onFinishExternalVideo={() =>
+            runIpc(() => invokeTauri('finish_external_video_cmd'))
+          }
         />
 
         <LibraryPane
@@ -328,6 +408,15 @@ export function BoothApp() {
             await invokeTauri('clear_pat')
             await refresh()
           })
+        }
+        onListEvents={() => invokeTauri('list_cloud_events_cmd')}
+        onAttachEvent={async (event) => {
+          await invokeTauri('attach_cloud_event_cmd', { event })
+          await refresh()
+        }}
+        onListSongbooks={() => invokeTauri('list_cloud_songbooks_cmd')}
+        onSyncSongbook={(songbookId, pruneMissing) =>
+          invokeTauri('sync_songbook_upload_cmd', { songbookId, pruneMissing })
         }
       />
     </main>

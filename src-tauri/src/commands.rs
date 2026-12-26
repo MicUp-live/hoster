@@ -1,23 +1,27 @@
 use std::path::Path;
 
-use hoster_core::client::SecretToken;
+use hoster_core::audio::mixer::MixerCommand;
 use hoster_core::library::scanner::scan_root;
 use hoster_core::library::search::{SearchIndex, SongGroup};
-use hoster_core::profile::{BoothAction, CustomizationProfile};
-use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowRecord, WalkupInput};
+use hoster_core::profile::CustomizationProfile;
+use hoster_core::queue::connected_ops::{
+    connected_add_walkup_after_stage_lock, connected_call_up_next, connected_complete_item,
+    connected_defer_item, connected_reorder_active,
+};
+use hoster_core::queue::outbox::list_outbox;
+use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode, ShowRecord, WalkupInput};
 use hoster_core::queue::{
     add_walkup, call_to_stage, complete_item, create_offline_show, defer_three, edit_queue_item,
-    get_queue_item, list_active_queue, recover_session, remove_queue_item, reorder_active_queue,
-    requeue_from_history, set_show_status, update_show_announcement,
+    get_queue_item, get_show, list_active_queue, recover_session, remove_queue_item,
+    reorder_active_queue, requeue_from_history, set_show_status, update_show_announcement,
 };
-use hoster_core::stage::{
-    DisplayStatus, MonitorDescriptor, StageProjection, StageScene, StageVisualMode,
-};
-use hoster_core::store::{LibraryRoot, Store};
+use hoster_core::stage::{DisplayStatus, StageProjection, StageScene};
+use hoster_core::store::{LibraryRoot, Store, TrackRecord};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
-use crate::{ShellState, keyring, monitors};
+use crate::cloud::{ConflictNotice, find_active_conflict, list_staging_items};
+use crate::{ShellState, keyring};
 
 pub fn require_booth(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == "booth" {
@@ -30,6 +34,7 @@ pub fn require_booth(window: &WebviewWindow) -> Result<(), String> {
 #[derive(Debug, Clone, Serialize)]
 pub struct BoothSnapshot {
     pub active_show: Option<ShowRecord>,
+    pub staging_queue: Vec<QueueItem>,
     pub active_queue: Vec<QueueItem>,
     pub history: Vec<QueueItem>,
     pub display_status: DisplayStatus,
@@ -38,6 +43,8 @@ pub struct BoothSnapshot {
     pub library_roots: Vec<LibraryRoot>,
     pub brand_preferences: Vec<String>,
     pub transport: TransportState,
+    pub outbox_pending: usize,
+    pub active_conflict: Option<ConflictNotice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +55,8 @@ pub struct TransportState {
     pub multiplex_mode: String,
     pub vibe_playing: bool,
     pub audio_pts_ms: u64,
+    pub duration_ms: u64,
+    pub vibe_now_playing: Option<String>,
 }
 
 impl Default for TransportState {
@@ -59,6 +68,8 @@ impl Default for TransportState {
             multiplex_mode: "stereo".to_string(),
             vibe_playing: true,
             audio_pts_ms: 0,
+            duration_ms: 0,
+            vibe_now_playing: None,
         }
     }
 }
@@ -75,36 +86,22 @@ pub struct WalkupRequestDto {
     pub notes: Option<String>,
 }
 
-fn build_projection(state: &ShellState) -> Result<StageProjection, String> {
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let recovered = recover_session(&store).map_err(|e| e.to_string())?;
-    let transport = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-    let visual_mode = match transport.scene {
-        StageScene::Performance => StageVisualMode::Visualizer,
-        _ => StageVisualMode::IdleBackdrop,
-    };
-    Ok(StageProjection::build(
-        recovered.active_show.as_ref(),
-        &recovered.active_queue,
-        transport.scene,
-        visual_mode,
-        transport.audio_pts_ms,
-        transport.tempo_ratio,
-        transport.is_playing,
-    ))
+pub fn find_track_for_item(store: &Store, item: &QueueItem) -> Option<TrackRecord> {
+    let tracks = store.list_tracks().ok()?;
+    if let Some(tid) = item.track_id
+        && let Some(t) = tracks.iter().find(|t| t.id == tid)
+    {
+        return Some(t.clone());
+    }
+    if !item.song_id.is_empty() {
+        return tracks
+            .into_iter()
+            .find(|t| t.song_id == item.song_id && t.is_available);
+    }
+    None
 }
 
-fn build_and_emit_projection(
-    app: &AppHandle,
-    state: &ShellState,
-) -> Result<StageProjection, String> {
-    let proj = build_projection(state)?;
-    let _ = app.emit_to("stage", "stage:projection", &proj);
-    let _ = app.emit_to("booth", "stage:projection", &proj);
-    Ok(proj)
-}
-
-fn resolve_played_disc_brand(
+pub fn resolve_played_disc_brand(
     store: &Store,
     item: &QueueItem,
     explicit_disc: &str,
@@ -112,13 +109,10 @@ fn resolve_played_disc_brand(
 ) -> (String, String) {
     let mut disc = explicit_disc.trim().to_string();
     let mut brand = explicit_brand.trim().to_string();
-    if (!disc.is_empty() && !brand.is_empty()) || item.track_id.is_none() {
+    if !disc.is_empty() && !brand.is_empty() {
         return (disc, brand);
     }
-    if let Some(track_id) = item.track_id
-        && let Ok(tracks) = store.list_tracks()
-        && let Some(track) = tracks.into_iter().find(|t| t.id == track_id)
-    {
+    if let Some(track) = find_track_for_item(store, item) {
         if disc.is_empty() {
             disc = track.disc;
         }
@@ -129,55 +123,34 @@ fn resolve_played_disc_brand(
     (disc, brand)
 }
 
+pub fn build_projection(state: &ShellState) -> Result<StageProjection, String> {
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let recovered = recover_session(&store).map_err(|e| e.to_string())?;
+    let transport = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(StageProjection::build(
+        recovered.active_show.as_ref(),
+        &recovered.active_queue,
+        transport.scene,
+        state.playback.visual_mode(),
+        state.playback.audio_pts_ms(),
+        transport.tempo_ratio,
+        state.playback.is_playing(),
+    ))
+}
+
+pub fn build_and_emit_projection(
+    app: &AppHandle,
+    state: &ShellState,
+) -> Result<StageProjection, String> {
+    let proj = build_projection(state)?;
+    let _ = app.emit_to("stage", "stage:projection", &proj);
+    let _ = app.emit_to("booth", "stage:projection", &proj);
+    Ok(proj)
+}
+
 #[tauri::command]
 pub fn get_customization_profile() -> CustomizationProfile {
     CustomizationProfile::default_dark_sticker()
-}
-
-#[tauri::command]
-pub fn has_pat_configured(window: WebviewWindow) -> Result<bool, String> {
-    require_booth(&window)?;
-    Ok(matches!(keyring::load_pat(), Ok(Some(_))))
-}
-
-#[tauri::command]
-pub fn save_pat(window: WebviewWindow, pat: String) -> Result<(), String> {
-    require_booth(&window)?;
-    keyring::save_pat(&SecretToken::new(pat)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn clear_pat(window: WebviewWindow) -> Result<(), String> {
-    require_booth(&window)?;
-    keyring::delete_pat().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn list_stage_monitors(
-    app: AppHandle,
-    window: WebviewWindow,
-) -> Result<Vec<MonitorDescriptor>, String> {
-    require_booth(&window)?;
-    Ok(monitors::enumerate_monitors(&app))
-}
-
-#[tauri::command]
-pub fn assign_stage_monitor(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    monitor_id: String,
-) -> Result<DisplayStatus, String> {
-    require_booth(&window)?;
-    let available = monitors::enumerate_monitors(&app);
-    let mut mgr = state
-        .display_manager
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let status = mgr.assign_monitor(monitor_id, &available).clone();
-    monitors::apply_stage_window_binding(&app, &mgr);
-    let _ = app.emit_to("booth", "stage:display-status", &status);
-    Ok(status)
 }
 
 #[tauri::command]
@@ -189,6 +162,14 @@ pub fn get_booth_snapshot(
     let stage_projection = build_projection(&state)?;
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     let recovered = recover_session(&store).map_err(|e| e.to_string())?;
+    let (staging_queue, outbox_pending, active_conflict) = match recovered.active_show.as_ref() {
+        Some(show) => (
+            list_staging_items(&store, show.id),
+            list_outbox(&store, show.id).map(|v| v.len()).unwrap_or(0),
+            find_active_conflict(&store, show.id),
+        ),
+        None => (Vec::new(), 0, None),
+    };
     let library_roots = store.list_library_roots().map_err(|e| e.to_string())?;
     let brand_preferences = store.list_brand_preferences().map_err(|e| e.to_string())?;
     let display_status = state
@@ -197,14 +178,18 @@ pub fn get_booth_snapshot(
         .unwrap_or_else(|e| e.into_inner())
         .status()
         .clone();
-    let transport = state
+    let mut transport = state
         .transport
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    transport.audio_pts_ms = state.playback.audio_pts_ms();
+    transport.duration_ms = state.playback.duration_ms();
+    transport.vibe_now_playing = state.playback.vibe_now_playing();
 
     Ok(BoothSnapshot {
         active_show: recovered.active_show,
+        staging_queue,
         active_queue: recovered.active_queue,
         history: recovered.history,
         display_status,
@@ -213,6 +198,8 @@ pub fn get_booth_snapshot(
         library_roots,
         brand_preferences,
         transport,
+        outbox_pending,
+        active_conflict,
     })
 }
 
@@ -246,6 +233,13 @@ pub fn set_show_status_cmd(
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?
     };
+    if status == "ended" {
+        state.playback.stop_stage();
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = StageScene::Idle;
+        tr.is_playing = false;
+        tr.vibe_playing = true;
+    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)
 }
@@ -275,22 +269,24 @@ pub fn add_walkup_cmd(
     req: WalkupRequestDto,
 ) -> Result<QueueItem, String> {
     require_booth(&window)?;
+    let input = WalkupInput {
+        singer_name: req.singer_name,
+        track_id: req.track_id,
+        song_id: req.song_id.unwrap_or_default(),
+        song_title: req.song_title,
+        song_artist: req.song_artist,
+        key_change: req.key_change.unwrap_or(0),
+        notes: req.notes.unwrap_or_default(),
+    };
     let item = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        add_walkup(
-            &mut store,
-            req.show_id,
-            WalkupInput {
-                singer_name: req.singer_name,
-                track_id: req.track_id,
-                song_id: req.song_id.unwrap_or_default(),
-                song_title: req.song_title,
-                song_artist: req.song_artist,
-                key_change: req.key_change.unwrap_or(0),
-                notes: req.notes.unwrap_or_default(),
-            },
-        )
-        .map_err(|e| e.to_string())?
+        let show = get_show(&store, req.show_id).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            connected_add_walkup_after_stage_lock(&mut store, req.show_id, input)
+                .map_err(|e| e.to_string())?
+        } else {
+            add_walkup(&mut store, req.show_id, input).map_err(|e| e.to_string())?
+        }
     };
     let _ = build_and_emit_projection(&app, &state);
     Ok(item)
@@ -307,13 +303,24 @@ pub fn call_to_stage_cmd(
     require_booth(&window)?;
     let item = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        call_to_stage(&mut store, show_id, item_id).map_err(|e| e.to_string())?
+        let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            connected_call_up_next(&mut store, show_id, item_id)
+                .map(|(it, _)| it)
+                .map_err(|e| e.to_string())?
+        } else {
+            call_to_stage(&mut store, show_id, item_id).map_err(|e| e.to_string())?
+        }
     };
     {
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        if tr.scene == StageScene::Performance {
+            state.playback.stop_stage();
+        }
         tr.scene = StageScene::CallToStage;
         tr.is_playing = false;
     }
+    state.playback.send_mixer_cmd(MixerCommand::CallToStage);
     let _ = build_and_emit_projection(&app, &state);
     Ok(item)
 }
@@ -330,12 +337,20 @@ pub fn complete_item_cmd(
 ) -> Result<QueueItem, String> {
     require_booth(&window)?;
     let item = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let existing = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
         let (disc, brand) =
             resolve_played_disc_brand(&store, &existing, &played_disc, &played_brand);
-        complete_item(&store, show_id, item_id, &disc, &brand).map_err(|e| e.to_string())?
+        let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            connected_complete_item(&mut store, show_id, item_id, &disc, &brand)
+                .map(|(it, _)| it)
+                .map_err(|e| e.to_string())?
+        } else {
+            complete_item(&store, show_id, item_id, &disc, &brand).map_err(|e| e.to_string())?
+        }
     };
+    state.playback.stop_stage();
     {
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
         tr.scene = StageScene::Idle;
@@ -355,10 +370,27 @@ pub fn defer_three_cmd(
     item_id: i64,
 ) -> Result<Vec<QueueItem>, String> {
     require_booth(&window)?;
-    let queue = {
+    let (was_on_stage, queue) = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        defer_three(&mut store, show_id, item_id).map_err(|e| e.to_string())?
+        let was_on_stage = get_queue_item(&store, item_id)
+            .map(|it| it.status == "up_next")
+            .unwrap_or(false);
+        let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        let queue = if show.mode == ShowMode::Connected {
+            connected_defer_item(&mut store, show_id, item_id).map_err(|e| e.to_string())?;
+            list_active_queue(&store, show_id).map_err(|e| e.to_string())?
+        } else {
+            defer_three(&mut store, show_id, item_id).map_err(|e| e.to_string())?
+        };
+        (was_on_stage, queue)
     };
+    if was_on_stage {
+        state.playback.stop_stage();
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = StageScene::Idle;
+        tr.is_playing = false;
+        tr.vibe_playing = true;
+    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(queue)
 }
@@ -374,7 +406,29 @@ pub fn reorder_queue_cmd(
     require_booth(&window)?;
     let queue = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        reorder_active_queue(&mut store, show_id, &ordered_ids).map_err(|e| e.to_string())?
+        let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            let active = list_active_queue(&store, show_id).map_err(|e| e.to_string())?;
+            let cloud_ids: Vec<String> = ordered_ids
+                .iter()
+                .filter_map(|id| {
+                    active
+                        .iter()
+                        .find(|a| a.id == *id)
+                        .and_then(|a| a.cloud_request_id.clone())
+                })
+                .collect();
+            if !cloud_ids.is_empty() {
+                connected_reorder_active(&mut store, show_id, &cloud_ids)
+                    .map_err(|e| e.to_string())?;
+                list_active_queue(&store, show_id).map_err(|e| e.to_string())?
+            } else {
+                reorder_active_queue(&mut store, show_id, &ordered_ids)
+                    .map_err(|e| e.to_string())?
+            }
+        } else {
+            reorder_active_queue(&mut store, show_id, &ordered_ids).map_err(|e| e.to_string())?
+        }
     };
     let _ = build_and_emit_projection(&app, &state);
     Ok(queue)
@@ -412,6 +466,41 @@ pub fn update_queue_item_key_cmd(
             item_id,
             QueueItemPatch {
                 key_change: Some(key_change),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+    if item.status == "up_next" {
+        state.playback.set_semitones(item.key_change);
+    }
+    let _ = build_and_emit_projection(&app, &state);
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn swap_queue_item_version_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    item_id: i64,
+    track_id: i64,
+) -> Result<QueueItem, String> {
+    require_booth(&window)?;
+    let item = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let track = store
+            .list_tracks()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| format!("track {track_id} not found"))?;
+        edit_queue_item(
+            &store,
+            item_id,
+            QueueItemPatch {
+                track_id: Some(Some(track.id)),
+                song_id: Some(track.song_id),
                 ..Default::default()
             },
         )
@@ -481,112 +570,4 @@ pub fn set_brand_preferences_cmd(
     let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
     *index = SearchIndex::build(tracks, &brands);
     Ok(())
-}
-
-#[tauri::command]
-pub fn dispatch_booth_action_cmd(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    action: BoothAction,
-) -> Result<TransportState, String> {
-    require_booth(&window)?;
-    {
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        let recovered = recover_session(&store).map_err(|e| e.to_string())?;
-        let active_head = recovered.active_show.as_ref().and_then(|show| {
-            list_active_queue(&store, show.id)
-                .ok()
-                .and_then(|q| q.into_iter().next().map(|item| (show.id, item)))
-        });
-
-        match action {
-            BoothAction::TogglePlayPause => {
-                if active_head.is_some() {
-                    tr.is_playing = !tr.is_playing;
-                    if tr.is_playing {
-                        tr.scene = StageScene::Performance;
-                        tr.vibe_playing = false;
-                    }
-                }
-            }
-            BoothAction::CallOrStartSinger => {
-                if let Some((show_id, first)) = active_head {
-                    match tr.scene {
-                        StageScene::Idle => {
-                            let _ = call_to_stage(&mut store, show_id, first.id);
-                            tr.scene = StageScene::CallToStage;
-                            tr.is_playing = false;
-                        }
-                        StageScene::CallToStage => {
-                            if first.status != "up_next" {
-                                let _ = call_to_stage(&mut store, show_id, first.id);
-                            }
-                            tr.scene = StageScene::Performance;
-                            tr.is_playing = true;
-                            tr.vibe_playing = false;
-                        }
-                        StageScene::Performance => {
-                            tr.is_playing = !tr.is_playing;
-                        }
-                    }
-                }
-            }
-            BoothAction::CompleteAndNext => {
-                if let Some((show_id, first)) = active_head {
-                    let (disc, brand) = resolve_played_disc_brand(&store, &first, "", "");
-                    let _ = complete_item(&store, show_id, first.id, &disc, &brand);
-                }
-                tr.scene = StageScene::Idle;
-                tr.is_playing = false;
-                tr.vibe_playing = true;
-            }
-            BoothAction::DeferSingerThree => {
-                if let Some((show_id, first)) = active_head {
-                    let _ = defer_three(&mut store, show_id, first.id);
-                }
-                tr.scene = StageScene::Idle;
-                tr.is_playing = false;
-                tr.vibe_playing = true;
-            }
-            BoothAction::CycleMultiplex => {
-                tr.multiplex_mode = match tr.multiplex_mode.as_str() {
-                    "stereo" => "left_mono".to_string(),
-                    "left_mono" => "right_mono".to_string(),
-                    _ => "stereo".to_string(),
-                };
-            }
-            BoothAction::VibeTogglePlayPause => {
-                tr.vibe_playing = !tr.vibe_playing;
-            }
-            BoothAction::KeyStepDown | BoothAction::KeyStepUp | BoothAction::KeyReset => {
-                if let Some((_, first)) = active_head {
-                    let next_key = match action {
-                        BoothAction::KeyStepDown => (first.key_change - 1).clamp(-6, 6),
-                        BoothAction::KeyStepUp => (first.key_change + 1).clamp(-6, 6),
-                        BoothAction::KeyReset => 0,
-                        _ => first.key_change,
-                    };
-                    let _ = edit_queue_item(
-                        &store,
-                        first.id,
-                        QueueItemPatch {
-                            key_change: Some(next_key),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            BoothAction::FocusSearch | BoothAction::VibeSkipTrack => {}
-        }
-    }
-
-    let _ = build_and_emit_projection(&app, &state);
-    let tr = state
-        .transport
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    Ok(tr)
 }

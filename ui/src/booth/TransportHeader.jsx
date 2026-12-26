@@ -1,18 +1,46 @@
+import { useState } from 'preact/hooks'
+
+function formatTime(ms) {
+  const totalSec = Math.max(0, Math.floor((ms ?? 0) / 1000))
+  const m = Math.floor(totalSec / 60)
+  const s = totalSec % 60
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
 export function TransportHeader({
   transport,
   activeSinger,
   displayStatus,
   monitors,
   onAction,
+  onSetTempo,
+  onLoadVibeFolder,
   onSelectMonitor,
   onOpenWalkup,
   onOpenSync,
   patConfigured,
+  outboxPending,
 }) {
+  const [vibeOpen, setVibeOpen] = useState(false)
+  const [vibeDraft, setVibeDraft] = useState('')
+
   const keyChange = activeSinger?.key_change ?? 0
   const keyLabel = keyChange > 0 ? `+${keyChange}` : `${keyChange}`
+  const tempoRatio = transport.tempo_ratio ?? 1.0
   const attached = displayStatus?.status === 'attached'
   const currentMonitorId = attached ? displayStatus.monitor?.id : ''
+  const pct =
+    transport.duration_ms > 0
+      ? Math.min(100, Math.round((transport.audio_pts_ms / transport.duration_ms) * 100))
+      : 0
+
+  const handleVibeSubmit = (e) => {
+    e.preventDefault()
+    if (!vibeDraft.trim()) return
+    onLoadVibeFolder(vibeDraft.trim())
+    setVibeDraft('')
+    setVibeOpen(false)
+  }
 
   return (
     <header class="booth-transport sticker-card" aria-label="Transport and Vibe Controls">
@@ -24,7 +52,9 @@ export function TransportHeader({
             <p class="booth-subtitle">
               {activeSinger
                 ? `${activeSinger.singer_name} — ${activeSinger.song_title}`
-                : 'Intermission — Vibe Bus Active'}
+                : transport.vibe_now_playing
+                  ? `Vibe: ${transport.vibe_now_playing}`
+                  : 'Intermission — Vibe Bus Ready'}
             </p>
           </div>
         </div>
@@ -55,7 +85,7 @@ export function TransportHeader({
           </button>
         </div>
 
-        <div class="transport-dsp" aria-label="Pitch and Multiplex Controls">
+        <div class="transport-dsp" aria-label="Pitch, Tempo, and Multiplex Controls">
           <div class="dsp-group">
             <span class="dsp-label">KEY</span>
             <button
@@ -82,6 +112,27 @@ export function TransportHeader({
               onClick={() => onAction('key_reset')}
             >
               0
+            </button>
+          </div>
+
+          <div class="dsp-group">
+            <span class="dsp-label">TEMPO</span>
+            <button
+              type="button"
+              class="btn btn--sm"
+              aria-label="Slower tempo"
+              onClick={() => onSetTempo(Math.max(0.8, Number((tempoRatio - 0.05).toFixed(2))))}
+            >
+              −
+            </button>
+            <span class="mono-pill">{tempoRatio.toFixed(2)}x</span>
+            <button
+              type="button"
+              class="btn btn--sm"
+              aria-label="Faster tempo"
+              onClick={() => onSetTempo(Math.min(1.2, Number((tempoRatio + 0.05).toFixed(2))))}
+            >
+              +
             </button>
           </div>
 
@@ -119,21 +170,59 @@ export function TransportHeader({
             class="btn btn--sm"
             onClick={() => onAction('vibe_toggle_play_pause')}
           >
-            Vibe: {transport.vibe_playing ? 'Playing' : 'Paused'}
+            Vibe: {transport.vibe_playing ? 'On' : 'Paused'}
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            aria-label="Skip vibe track"
+            onClick={() => onAction('vibe_skip_track')}
+          >
+            ⏭
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            onClick={() => setVibeOpen((v) => !v)}
+          >
+            Vibe Folder
           </button>
 
           <button type="button" class="btn btn--sm" onClick={onOpenSync}>
-            {patConfigured ? 'micup.live Connected' : 'Connect micup.live'}
+            {patConfigured
+              ? outboxPending > 0
+                ? `micup.live (${outboxPending} queued)`
+                : 'micup.live'
+              : 'Connect micup.live'}
           </button>
         </div>
       </div>
 
+      {vibeOpen && (
+        <form class="inline-form" onSubmit={handleVibeSubmit}>
+          <label for="vibe-folder-input" class="sr-only">
+            Vibe intermission music folder path
+          </label>
+          <input
+            id="vibe-folder-input"
+            class="field-input"
+            type="text"
+            placeholder="/path/to/intermission-music-folder"
+            value={vibeDraft}
+            onInput={(e) => setVibeDraft(e.currentTarget.value)}
+          />
+          <button type="submit" class="btn btn--accent btn--sm">
+            Load Vibe Folder
+          </button>
+        </form>
+      )}
+
       <div class="waveform-strip" aria-label="Track cue overview">
-        <span class="cue-marker cue-marker--lead">Lead-In</span>
+        <span class="cue-marker cue-marker--lead">{formatTime(transport.audio_pts_ms)}</span>
         <div class="waveform-track">
-          <div class="waveform-playhead" />
+          <div class="waveform-playhead" style={{ width: `${pct}%` }} />
         </div>
-        <span class="cue-marker cue-marker--tail">Tail-Out</span>
+        <span class="cue-marker cue-marker--tail">{formatTime(transport.duration_ms)}</span>
       </div>
     </header>
   )

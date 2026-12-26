@@ -3,12 +3,14 @@ import { isImeComposing } from '../shared/shortcuts.js'
 
 export function QueuePane({
   show,
+  stagingQueue,
   queue,
   history,
   conflict,
   onCreateOfflineShow,
   onSetShowStatus,
   onUpdateAnnouncement,
+  onTriageStaging,
   onCallToStage,
   onDeferThree,
   onStepItemKey,
@@ -16,9 +18,12 @@ export function QueuePane({
   onRemoveItem,
   onRequeueHistory,
   onResolveConflict,
+  onLaunchExternalVideo,
+  onFinishExternalVideo,
 }) {
   const [announcementDraft, setAnnouncementDraft] = useState(show?.announcement ?? '')
   const [showHistory, setShowHistory] = useState(false)
+  const [rejectReasons, setRejectReasons] = useState({})
 
   useEffect(() => {
     setAnnouncementDraft(show?.announcement ?? '')
@@ -33,12 +38,10 @@ export function QueuePane({
     <section class="booth-pane sticker-card" aria-label="Queue and Show Controls">
       <div class="pane-header">
         <div>
-          <h2 class="pane-title">
-            {show ? show.name : 'No Active Show'}
-          </h2>
+          <h2 class="pane-title">{show ? show.name : 'No Active Show'}</h2>
           <p class="pane-meta">
             {show
-              ? `${show.mode === 'connected' ? 'Connected micup.live' : 'Offline Manual'} · ${show.rotation_mode}`
+              ? `${show.mode === 'connected' ? `Connected micup.live (${show.join_code ?? 'LIVE'})` : 'Offline Manual'} · ${show.rotation_mode} · ${show.status}`
               : 'Launch an air-gapped Offline Show or connect to micup.live'}
           </p>
         </div>
@@ -84,14 +87,14 @@ export function QueuePane({
             <button
               type="button"
               class="btn btn--sm btn--go"
-              onClick={() => onResolveConflict('adopt_cloud')}
+              onClick={() => onResolveConflict(conflict.seq, 'adopt_cloud')}
             >
               Adopt Cloud Order
             </button>
             <button
               type="button"
               class="btn btn--sm btn--accent"
-              onClick={() => onResolveConflict('keep_local')}
+              onClick={() => onResolveConflict(conflict.seq, 'keep_local')}
             >
               Keep Local Order
             </button>
@@ -124,6 +127,55 @@ export function QueuePane({
       )}
 
       <div class="pane-scroll">
+        {!showHistory && stagingQueue.length > 0 && (
+          <div class="staging-section">
+            <p class="field-label">STAGING INBOX ({stagingQueue.length})</p>
+            <ul class="queue-list">
+              {stagingQueue.map((item) => (
+                <li key={item.id} class="queue-card">
+                  <div class="queue-card-main">
+                    <strong class="singer-name">{item.singer_name}</strong>
+                    <p class="song-line">
+                      {item.song_title} — <span class="muted">{item.song_artist}</span>
+                    </p>
+                  </div>
+                  <div class="queue-card-actions">
+                    <input
+                      class="field-input field-input--compact"
+                      type="text"
+                      aria-label={`Reject reason for ${item.singer_name}`}
+                      placeholder="Decline reason (optional)"
+                      value={rejectReasons[item.id] ?? ''}
+                      onInput={(e) =>
+                        setRejectReasons((prev) => ({
+                          ...prev,
+                          [item.id]: e.currentTarget.value,
+                        }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--go"
+                      onClick={() => onTriageStaging(item.id, true, null)}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--danger"
+                      onClick={() =>
+                        onTriageStaging(item.id, false, rejectReasons[item.id] ?? '')
+                      }
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {!showHistory ? (
           queue.length === 0 ? (
             <p class="empty-state">Queue is empty. Press `/` to search or click `+ Walk-Up`.</p>
@@ -164,6 +216,24 @@ export function QueuePane({
                       >
                         Call
                       </button>
+                      {item.video_url && (
+                        <>
+                          <button
+                            type="button"
+                            class="btn btn--sm btn--go"
+                            onClick={() => onLaunchExternalVideo(item.video_url)}
+                          >
+                            External Video
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn--sm"
+                            onClick={onFinishExternalVideo}
+                          >
+                            Restore Vibe
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         class="btn btn--sm"

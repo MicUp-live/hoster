@@ -1,8 +1,13 @@
+pub mod cloud;
 pub mod commands;
 pub mod keyring;
 pub mod monitors;
+pub mod playback;
+pub mod playback_vibe;
 pub mod protocol;
+pub mod transport_commands;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use hoster_core::control::{BoothActionDispatcher, MidiControllerListener};
@@ -13,13 +18,16 @@ use hoster_core::store::Store;
 use tauri::{Emitter, Manager};
 
 use commands::TransportState;
+use playback::PlaybackRuntime;
 
 pub struct ShellState {
+    pub db_path: Option<PathBuf>,
     pub store: Mutex<Store>,
     pub search_index: Mutex<SearchIndex>,
     pub media_registry: Arc<StageMediaRegistry>,
     pub display_manager: Mutex<StageDisplayManager>,
     pub transport: Mutex<TransportState>,
+    pub playback: PlaybackRuntime,
     pub dispatcher: Arc<BoothActionDispatcher>,
     pub _midi_listener: Mutex<Option<MidiControllerListener>>,
 }
@@ -32,14 +40,13 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(move |app| {
-            let store = app
-                .path()
-                .app_data_dir()
-                .ok()
-                .and_then(|dir| {
-                    let _ = std::fs::create_dir_all(&dir);
-                    Store::open(dir.join("hoster.sqlite")).ok()
-                })
+            let db_path = app.path().app_data_dir().ok().map(|dir| {
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join("hoster.sqlite")
+            });
+            let store = db_path
+                .as_ref()
+                .and_then(|p| Store::open(p).ok())
                 .unwrap_or_else(|| Store::open_in_memory().expect("in-memory SQLite store"));
 
             let tracks = store.list_tracks().unwrap_or_default();
@@ -55,19 +62,25 @@ pub fn run() {
             )
             .ok();
 
+            let playback =
+                PlaybackRuntime::start(app.handle().clone(), Arc::clone(&media_registry));
+
             app.manage(ShellState {
+                db_path: db_path.clone(),
                 store: Mutex::new(store),
                 search_index: Mutex::new(search_index),
                 media_registry,
                 display_manager: Mutex::new(StageDisplayManager::new()),
                 transport: Mutex::new(TransportState::default()),
+                playback,
                 dispatcher,
                 _midi_listener: Mutex::new(midi_listener),
             });
 
             let handle = app.handle().clone();
             monitors::reconcile_and_sync(&handle, true);
-            monitors::spawn_hotplug_watcher(handle);
+            monitors::spawn_hotplug_watcher(handle.clone());
+            cloud::spawn_sync_loop(handle, db_path);
             Ok(())
         })
         .register_uri_scheme_protocol("stage-media", move |_ctx, request| {
@@ -75,11 +88,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_customization_profile,
-            commands::has_pat_configured,
-            commands::save_pat,
-            commands::clear_pat,
-            commands::list_stage_monitors,
-            commands::assign_stage_monitor,
+            transport_commands::has_pat_configured,
+            transport_commands::save_pat,
+            transport_commands::clear_pat,
+            transport_commands::list_stage_monitors,
+            transport_commands::assign_stage_monitor,
             commands::get_booth_snapshot,
             commands::create_offline_show_cmd,
             commands::set_show_status_cmd,
@@ -91,11 +104,23 @@ pub fn run() {
             commands::reorder_queue_cmd,
             commands::remove_queue_item_cmd,
             commands::update_queue_item_key_cmd,
+            commands::swap_queue_item_version_cmd,
             commands::requeue_from_history_cmd,
             commands::search_library_cmd,
             commands::scan_library_root_cmd,
             commands::set_brand_preferences_cmd,
-            commands::dispatch_booth_action_cmd
+            transport_commands::set_tempo_cmd,
+            transport_commands::load_vibe_folder_cmd,
+            transport_commands::dispatch_booth_action_cmd,
+            cloud::list_cloud_events_cmd,
+            cloud::attach_cloud_event_cmd,
+            cloud::create_cloud_event_cmd,
+            cloud::cloud_triage_request_cmd,
+            cloud::resolve_queue_conflict_cmd,
+            cloud::list_cloud_songbooks_cmd,
+            cloud::sync_songbook_upload_cmd,
+            cloud::launch_external_video_cmd,
+            cloud::finish_external_video_cmd
         ])
         .run(tauri::generate_context!())
         .expect("failed to run MicUp Hoster");

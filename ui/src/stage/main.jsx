@@ -26,17 +26,40 @@ function StageApp() {
       console.error('Failed to load customization profile:', err)
     })
 
+    let disposed = false
     let unlistenProjection = null
     let unlistenCdg = null
+    let unlistenTick = null
     if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
       import('@tauri-apps/api/event')
         .then(async ({ listen }) => {
-          unlistenProjection = await listen('stage:projection', (event) => {
-            stageProjectionSignal.value = event.payload
-          })
-          unlistenCdg = await listen('stage:cdg-frame', (event) => {
-            cdgFrameSignal.value = event.payload
-          })
+          const [u1, u2, u3] = await Promise.all([
+            listen('stage:projection', (event) => {
+              stageProjectionSignal.value = event.payload
+            }),
+            listen('stage:cdg-frame', (event) => {
+              cdgFrameSignal.value = event.payload
+            }),
+            listen('playback:tick', (event) => {
+              const tick = event.payload
+              if (!tick) return
+              stageProjectionSignal.value = {
+                ...stageProjectionSignal.value,
+                audio_pts_ms: tick.audio_pts_ms,
+                is_playing: tick.is_playing,
+                visual_mode: tick.visual_mode ?? stageProjectionSignal.value.visual_mode,
+              }
+            }),
+          ])
+          if (disposed) {
+            u1()
+            u2()
+            u3()
+          } else {
+            unlistenProjection = u1
+            unlistenCdg = u2
+            unlistenTick = u3
+          }
         })
         .catch((err) => {
           console.error('Failed to subscribe to stage events:', err)
@@ -44,8 +67,10 @@ function StageApp() {
     }
 
     return () => {
+      disposed = true
       unlistenProjection?.()
       unlistenCdg?.()
+      unlistenTick?.()
     }
   }, [])
 

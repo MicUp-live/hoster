@@ -12,6 +12,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 hoster-core = { path = "../crates/hoster-core" }
 keyring.workspace = true
+rtrb.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tauri = { version = "2", features = [] }
 thiserror.workspace = true

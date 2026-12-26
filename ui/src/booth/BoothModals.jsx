@@ -136,10 +136,25 @@ export function WalkupDialog({ open, initialTrack, onClose, onSubmit }) {
   )
 }
 
-export function SyncDialog({ open, patConfigured, onClose, onSavePat, onClearPat }) {
+export function SyncDialog({
+  open,
+  patConfigured,
+  onClose,
+  onSavePat,
+  onClearPat,
+  onListEvents,
+  onAttachEvent,
+  onListSongbooks,
+  onSyncSongbook,
+}) {
   const dialogRef = useRef(null)
   const [patInput, setPatInput] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
+  const [statusMsg, setStatusMsg] = useState('')
+  const [events, setEvents] = useState([])
+  const [songbooks, setSongbooks] = useState([])
+  const [selectedSongbook, setSelectedSongbook] = useState('')
+  const [pruneMissing, setPruneMissing] = useState(false)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -147,12 +162,26 @@ export function SyncDialog({ open, patConfigured, onClose, onSavePat, onClearPat
     const detach = attachLightDismissFallback(dialog)
     if (open && !dialog.open) {
       setErrorMsg('')
+      setStatusMsg('')
       dialog.showModal()
     } else if (!open && dialog.open) {
       dialog.close()
     }
     return detach
   }, [open])
+
+  useEffect(() => {
+    if (!open || !patConfigured) return
+    Promise.all([onListEvents?.(), onListSongbooks?.()])
+      .then(([evts, sbs]) => {
+        if (Array.isArray(evts)) setEvents(evts)
+        if (Array.isArray(sbs)) {
+          setSongbooks(sbs)
+          if (sbs[0]?.id) setSelectedSongbook((prev) => prev || sbs[0].id)
+        }
+      })
+      .catch((err) => setErrorMsg(String(err)))
+  }, [open, patConfigured])
 
   const handleSave = async (e) => {
     e.preventDefault()
@@ -161,8 +190,21 @@ export function SyncDialog({ open, patConfigured, onClose, onSavePat, onClearPat
     try {
       await onSavePat(patInput.trim())
       setPatInput('')
-      onClose()
+      setStatusMsg('PAT saved securely to OS Keyring.')
     } catch (err) {
+      setErrorMsg(String(err))
+    }
+  }
+
+  const handleUpload = async () => {
+    if (!selectedSongbook) return
+    setErrorMsg('')
+    setStatusMsg('Uploading local library manifest to micup.live...')
+    try {
+      const job = await onSyncSongbook(selectedSongbook, pruneMissing)
+      setStatusMsg(`Catalog sync complete (${job?.status ?? 'done'}).`)
+    } catch (err) {
+      setStatusMsg('')
       setErrorMsg(String(err))
     }
   }
@@ -175,10 +217,10 @@ export function SyncDialog({ open, patConfigured, onClose, onSavePat, onClearPat
       aria-labelledby="sync-dialog-title"
       onClose={onClose}
     >
-      <form class="dialog-form" onSubmit={handleSave}>
+      <div class="dialog-form">
         <header class="dialog-header">
           <h2 id="sync-dialog-title" class="pane-title">
-            micup.live Cloud Sync
+            micup.live Cloud &amp; Songbook Sync
           </h2>
           <button type="button" class="btn btn--sm" onClick={onClose}>
             Close
@@ -194,31 +236,104 @@ export function SyncDialog({ open, patConfigured, onClose, onSavePat, onClearPat
             {errorMsg}
           </p>
         )}
+        {statusMsg && <p class="pane-meta">{statusMsg}</p>}
 
-        <label for="pat-token-input" class="field-label">
-          Personal Access Token (`mk_live_...`)
-        </label>
-        <input
-          id="pat-token-input"
-          class="field-input"
-          type="password"
-          autocomplete="off"
-          placeholder="mk_live_..."
-          value={patInput}
-          onInput={(e) => setPatInput(e.currentTarget.value)}
-        />
-
-        <footer class="dialog-footer">
-          {patConfigured && (
-            <button type="button" class="btn btn--danger" onClick={onClearPat}>
-              Disconnect PAT
+        <form class="stack-form" onSubmit={handleSave}>
+          <label for="pat-token-input" class="field-label">
+            Personal Access Token (`mk_live_...`)
+          </label>
+          <div class="inline-form">
+            <input
+              id="pat-token-input"
+              class="field-input"
+              type="password"
+              autocomplete="off"
+              placeholder="mk_live_..."
+              value={patInput}
+              onInput={(e) => setPatInput(e.currentTarget.value)}
+            />
+            <button type="submit" class="btn btn--accent btn--sm">
+              Save PAT
             </button>
-          )}
-          <button type="submit" class="btn btn--accent">
-            Save PAT to Keyring
-          </button>
-        </footer>
-      </form>
+            {patConfigured && (
+              <button type="button" class="btn btn--danger btn--sm" onClick={onClearPat}>
+                Clear
+              </button>
+            )}
+          </div>
+        </form>
+
+        {patConfigured && (
+          <>
+            <div class="stack-form">
+              <span class="field-label">Attach Live micup.live Event</span>
+              {events.length === 0 ? (
+                <p class="pane-meta">No active cloud events found.</p>
+              ) : (
+                <ul class="roots-list">
+                  {events.map((ev) => (
+                    <li key={ev.id} class="root-item">
+                      <span>
+                        <strong>{ev.name}</strong> · {ev.join_code}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn--sm btn--go"
+                        onClick={async () => {
+                          try {
+                            await onAttachEvent(ev)
+                            onClose()
+                          } catch (err) {
+                            setErrorMsg(String(err))
+                          }
+                        }}
+                      >
+                        Attach Show
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div class="stack-form">
+              <label for="songbook-select" class="field-label">
+                Sync Local Library to Cloud Songbook
+              </label>
+              <div class="inline-form">
+                <select
+                  id="songbook-select"
+                  class="field-select"
+                  value={selectedSongbook}
+                  onChange={(e) => setSelectedSongbook(e.currentTarget.value)}
+                >
+                  {songbooks.map((sb) => (
+                    <option key={sb.id} value={sb.id}>
+                      {sb.name} ({sb.song_count} songs)
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  class="btn btn--accent btn--sm"
+                  disabled={!selectedSongbook}
+                  onClick={handleUpload}
+                >
+                  Sync Catalog
+                </button>
+              </div>
+              <label class="pane-meta">
+                <input
+                  type="checkbox"
+                  checked={pruneMissing}
+                  onChange={(e) => setPruneMissing(e.currentTarget.checked)}
+                />{' '}
+                Prune missing tracks on cloud (replacement sync)
+              </label>
+            </div>
+          </>
+        )}
+      </div>
     </dialog>
   )
 }
