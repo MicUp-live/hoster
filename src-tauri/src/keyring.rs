@@ -1,8 +1,16 @@
+use std::sync::{Mutex, OnceLock};
+
 use hoster_core::client::SecretToken;
 use thiserror::Error;
 
 const KEYRING_SERVICE: &str = "live.micup.hoster";
 const KEYRING_ACCOUNT: &str = "micup_live_pat";
+
+static SESSION_PAT: OnceLock<Mutex<Option<SecretToken>>> = OnceLock::new();
+
+fn session_cache() -> &'static Mutex<Option<SecretToken>> {
+    SESSION_PAT.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
@@ -12,22 +20,24 @@ pub enum CredentialError {
     InvalidPrefix,
 }
 
-/// Saves a `mk_live_` Personal Access Token in the OS credential store (HC06).
+/// Saves a `mk_live_` Personal Access Token in the OS credential store (HC06)
+/// and caches it in zeroize-on-drop memory for the current session.
 /// Never writes tokens to SQLite, config files, or logs.
 pub fn save_pat(token: &SecretToken) -> Result<(), CredentialError> {
-    let raw = token.expose();
-    if !raw.starts_with("mk_live_") {
+    let trimmed = token.expose().trim();
+    if !trimmed.starts_with("mk_live_") {
         return Err(CredentialError::InvalidPrefix);
     }
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .map_err(|e| CredentialError::Keyring(e.to_string()))?;
-    entry
-        .set_password(raw)
-        .map_err(|e| CredentialError::Keyring(e.to_string()))
+    let clean = SecretToken::new(trimmed);
+    *session_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(clean.clone());
+
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+        let _ = entry.set_password(clean.expose());
+    }
+    Ok(())
 }
 
-/// Loads the `mk_live_` PAT from the OS keyring, falling back to `MICUP_PAT` env var
-/// for headless CI/dev sessions.
+/// Loads the `mk_live_` PAT from `MICUP_PAT`, session memory, or the OS keyring.
 pub fn load_pat() -> Result<Option<SecretToken>, CredentialError> {
     if let Ok(env_pat) = std::env::var("MICUP_PAT")
         && !env_pat.trim().is_empty()
@@ -35,8 +45,17 @@ pub fn load_pat() -> Result<Option<SecretToken>, CredentialError> {
         if !env_pat.trim().starts_with("mk_live_") {
             return Err(CredentialError::InvalidPrefix);
         }
-        return Ok(Some(SecretToken::new(env_pat)));
+        return Ok(Some(SecretToken::new(env_pat.trim())));
     }
+
+    if let Some(cached) = session_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(Some(cached));
+    }
+
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
         .map_err(|e| CredentialError::Keyring(e.to_string()))?;
     match entry.get_password() {
@@ -44,18 +63,19 @@ pub fn load_pat() -> Result<Option<SecretToken>, CredentialError> {
             if !pw.trim().starts_with("mk_live_") {
                 return Err(CredentialError::InvalidPrefix);
             }
-            Ok(Some(SecretToken::new(pw)))
+            let tok = SecretToken::new(pw.trim());
+            *session_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+            Ok(Some(tok))
         }
         Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
-        Err(err) => Err(CredentialError::Keyring(err.to_string())),
+        Err(_) => Ok(None),
     }
 }
 
 pub fn delete_pat() -> Result<(), CredentialError> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .map_err(|e| CredentialError::Keyring(e.to_string()))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(err) => Err(CredentialError::Keyring(err.to_string())),
+    *session_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+        let _ = entry.delete_credential();
     }
+    Ok(())
 }
