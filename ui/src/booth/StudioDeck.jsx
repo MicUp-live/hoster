@@ -4,11 +4,20 @@ import { StageDeckPanel } from './StageDeckPanel.jsx'
 import './decks.css'
 
 export function StudioDeck(props) {
+  const queue = props.queue ?? []
+  const preppedIdx =
+    props.preview?.active && props.preview.queue_item_id
+      ? queue.findIndex((q) => q.id === props.preview.queue_item_id)
+      : -1
+  const preppedItem = preppedIdx >= 0 ? queue[preppedIdx] : null
+
   return (
     <header class="studio-deck-grid" aria-label="OBS Studio Mode Dual Deck Console">
       <PreviewDeckPanel
         preview={props.preview}
         previewCdgRgba={props.previewCdgRgba}
+        preppedQueuePos={preppedIdx >= 0 ? preppedIdx + 1 : null}
+        preppedSingerName={preppedItem?.singer_name ?? null}
         audioDevices={props.audioDevices}
         stageRouting={props.transport?.audio_routing}
         onTogglePause={props.onPreviewTogglePause}
@@ -17,12 +26,13 @@ export function StudioDeck(props) {
         onStop={props.onPreviewStop}
         onSetPreviewDevice={props.onSetPreviewDevice}
         onQueueWithSettings={props.onPreviewQueueWithSettings}
-        onApplyToQueueItem={props.onPreviewApplyToQueueItem}
       />
 
       <StageBridge
         transport={props.transport}
         activeSinger={props.activeSinger}
+        preview={props.preview}
+        queue={queue}
         displayStatus={props.displayStatus}
         monitors={props.monitors}
         stageWindowOpen={props.stageWindowOpen}
@@ -30,6 +40,7 @@ export function StudioDeck(props) {
         outboxPending={props.outboxPending}
         syncHealth={props.syncHealth}
         onAction={props.onAction}
+        onCallQueueItem={props.onCallQueueItem}
         onSetTalkover={props.onSetTalkover}
         onSelectMonitor={props.onSelectMonitor}
         onToggleStageWindow={props.onToggleStageWindow}

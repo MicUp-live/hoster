@@ -93,8 +93,23 @@ export async function run(runner, { tmpDir, cloud }) {
     ['booth', 'stage']
   )
 
-  // 3. Call Alice to Stage, Duck Music for booth announcement, then Start Singer
+  // 3. Prep #4 Devon in Preview while Stage is Idle -> Bridge warns "⚠ NOT NEXT (#4 Devon)" & auto-saves tweaks
   const bridge = booth.page.getByLabel('Stage Transition Bridge')
+  const devonCard = booth.page.locator('.queue-card').filter({ hasText: 'Devon' })
+  await devonCard.getByRole('button', { name: 'Preview', exact: true }).click()
+  await bridge.getByText(/NOT NEXT \(#4 Devon\)/).waitFor()
+  await previewDeck.getByRole('button', { name: 'Preview key down' }).click()
+  await devonCard.getByText('Key -3').waitFor()
+
+  await runner.snap(
+    'prep-not-next-warning',
+    'Prepping #4 in Preview Auto-Saves DSP & Warns "Not Next" on Stage Bridge',
+    'Loading #4 Devon into Preview auto-saves his key tweak (-3 st) straight onto his queue card while the Stage Bridge clearly warns ⚠ NOT NEXT (#4 Devon).',
+    ['booth', 'stage']
+  )
+
+  // Return Devon to queue -> Bridge cleanly reverts to normal Call → Stage for #1 Alice
+  await previewDeck.getByRole('button', { name: 'Return to Queue' }).click()
   await bridge.getByRole('button', { name: /Call → Stage/ }).click()
   await stage.page.getByText('UP NEXT ON STAGE').waitFor()
   await bridge.getByRole('button', { name: /Duck Music/ }).click()
@@ -103,7 +118,7 @@ export async function run(runner, { tmpDir, cloud }) {
   await runner.snap(
     'call-and-duck',
     'Call-to-Stage Bumper & Duck Music (-18 dB) for Announcement',
-    'Alice is called to stage with the TV welcome bumper while Trent ducks BG Music by -18 dB to announce her over the hardware mixer.',
+    'After returning #4 Devon to the queue, Trent calls #1 Alice to stage and ducks BG Music by -18 dB to announce her over the hardware mixer.',
     ['booth', 'stage']
   )
 
@@ -114,7 +129,6 @@ export async function run(runner, { tmpDir, cloud }) {
   // Mid-song: restart 0:00 on Stage Deck while auditioning Devon on Preview Deck
   const stageDeck = booth.page.getByLabel('Stage Live Deck')
   await stageDeck.getByRole('button', { name: '↺ 0:00' }).click()
-  const devonCard = booth.page.locator('.queue-card').filter({ hasText: 'Devon' })
   await devonCard.getByRole('button', { name: 'Preview', exact: true }).click()
   await previewDeck.getByText(/Africa/).first().waitFor()
 

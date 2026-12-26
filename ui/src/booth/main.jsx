@@ -60,6 +60,12 @@ export function BoothApp() {
     }
   }
 
+  const callAndRefresh = (cmd, args = {}) =>
+    runIpc(async () => {
+      await invokeTauri(cmd, args)
+      await refresh()
+    })
+
   const shortcutMap = useMemo(
     () => buildShortcutMap(profileSignal.value?.bindings?.keyboard ?? []),
     [profileSignal.value]
@@ -184,6 +190,7 @@ export function BoothApp() {
         previewCdgRgba={previewCdgRgba}
         transport={snapshot.transport}
         activeSinger={snapshot.active_queue[0] ?? null}
+        queue={snapshot.active_queue}
         stageProjection={snapshot.stage_projection}
         cdgFrameRgba={cdgFrameRgba}
         displayStatus={snapshot.display_status}
@@ -198,6 +205,7 @@ export function BoothApp() {
           runIpc(() => invokeTauri('preview_set_paused_cmd', { paused }))
         }
         onPreviewSetDsp={(patch) => {
+          const targetQueueItemId = snapshot.preview?.queue_item_id ?? null
           setSnapshot((prev) => ({
             ...prev,
             preview: {
@@ -216,12 +224,19 @@ export function BoothApp() {
             if (updated) {
               setSnapshot((prev) => ({ ...prev, preview: updated }))
             }
+            if (targetQueueItemId) {
+              await invokeTauri('preview_apply_to_queue_item_cmd', { itemId: targetQueueItemId })
+              await refresh()
+            }
           })
         }}
         onPreviewSeek={(targetMs) => runIpc(() => invokeTauri('preview_seek_cmd', { targetMs }))}
         onPreviewStop={() => {
           setPreviewCdgRgba(null)
-          runIpc(() => invokeTauri('preview_stop_cmd'))
+          runIpc(async () => {
+            await invokeTauri('preview_stop_cmd')
+            await refresh()
+          })
         }}
         onSetPreviewDevice={(deviceName) =>
           runIpc(async () => {
@@ -229,9 +244,15 @@ export function BoothApp() {
             await refresh()
           })
         }
-        onPreviewApplyToQueueItem={(itemId) =>
+        onCallQueueItem={(itemId) =>
+          snapshot.active_show &&
           runIpc(async () => {
-            await invokeTauri('preview_apply_to_queue_item_cmd', { itemId })
+            await invokeTauri('call_to_stage_cmd', {
+              showId: snapshot.active_show.id,
+              itemId,
+            })
+            await invokeTauri('preview_stop_cmd')
+            setPreviewCdgRgba(null)
             await refresh()
           })
         }
@@ -247,30 +268,10 @@ export function BoothApp() {
           })
           setIntakeTab('walkup')
         }}
-        onRestartStage={() =>
-          runIpc(async () => {
-            await invokeTauri('restart_stage_cmd')
-            await refresh()
-          })
-        }
-        onStopStage={() =>
-          runIpc(async () => {
-            await invokeTauri('stop_stage_cmd')
-            await refresh()
-          })
-        }
-        onSetTalkover={(active) =>
-          runIpc(async () => {
-            await invokeTauri('set_talkover_cmd', { active })
-            await refresh()
-          })
-        }
-        onSetStageGain={(db) =>
-          runIpc(async () => {
-            await invokeTauri('set_stage_gain_cmd', { db })
-            await refresh()
-          })
-        }
+        onRestartStage={() => callAndRefresh('restart_stage_cmd')}
+        onStopStage={() => callAndRefresh('stop_stage_cmd')}
+        onSetTalkover={(active) => callAndRefresh('set_talkover_cmd', { active })}
+        onSetStageGain={(db) => callAndRefresh('set_stage_gain_cmd', { db })}
         onSelectMonitor={(monitorId) =>
           runIpc(async () => {
             if (stageWindowOpen) {
@@ -291,38 +292,15 @@ export function BoothApp() {
             await invokeTauri('toggle_stage_capture_window_cmd', { open })
           })
         }
-        onSetTempo={(tempoRatio) =>
-          runIpc(async () => {
-            await invokeTauri('set_tempo_cmd', { tempoRatio })
-            await refresh()
-          })
-        }
+        onSetTempo={(tempoRatio) => callAndRefresh('set_tempo_cmd', { tempoRatio })}
         onSeekStage={(targetMs) => runIpc(() => invokeTauri('seek_stage_cmd', { targetMs }))}
         onSetAudioOutput={(deviceName, routing) =>
-          runIpc(async () => {
-            await invokeTauri('set_audio_output_cmd', { deviceName, routing })
-            await refresh()
-          })
+          callAndRefresh('set_audio_output_cmd', { deviceName, routing })
         }
-        onLoadVibeFolder={(folderPath) =>
-          runIpc(async () => {
-            await invokeTauri('load_vibe_folder_cmd', { folderPath })
-            await refresh()
-          })
-        }
+        onLoadVibeFolder={(folderPath) => callAndRefresh('load_vibe_folder_cmd', { folderPath })}
         onPickFolder={(title) => invokeTauri('pick_folder_cmd', { title })}
-        onSetVibeTrim={(db) =>
-          runIpc(async () => {
-            await invokeTauri('set_vibe_trim_cmd', { db })
-            await refresh()
-          })
-        }
-        onSetVibeShuffle={(shuffle) =>
-          runIpc(async () => {
-            await invokeTauri('set_vibe_shuffle_cmd', { shuffle })
-            await refresh()
-          })
-        }
+        onSetVibeTrim={(db) => callAndRefresh('set_vibe_trim_cmd', { db })}
+        onSetVibeShuffle={(shuffle) => callAndRefresh('set_vibe_shuffle_cmd', { shuffle })}
         onOpenSync={() => setSyncOpen(true)}
       />
 
@@ -349,6 +327,7 @@ export function BoothApp() {
           conflict={snapshot.active_conflict}
           queueTrackMeta={snapshot.queue_track_meta ?? {}}
           activePtsMs={snapshot.transport?.audio_pts_ms ?? 0}
+          previewQueueItemId={snapshot.preview?.active ? snapshot.preview.queue_item_id : null}
           onPreviewItem={(itemId) =>
             runIpc(() => invokeTauri('preview_load_queue_item_cmd', { itemId }))
           }

@@ -69,4 +69,11 @@ test('W16/W17 Studio Mode booth uses BG Music, Duck Music, per-deck outputs, and
   assert.match(intake, /Songbook/)
   assert.match(intake, /Requests \(/)
   assert.match(intake, /\+ Walk-Up/)
+
+  // W18 Prep-in-Preview auto-save & Stage Bridge "Not Next" safety warning
+  assert.match(bridge, /NOT NEXT/)
+  assert.match(bridge, /Finish Turn/)
+  assert.match(previewDeck, /Return to Queue/)
+  assert.match(previewDeck, /Auto-saved/)
+  assert.match(queueSrc, /Call Now/)
 })

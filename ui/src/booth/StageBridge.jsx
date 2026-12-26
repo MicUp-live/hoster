@@ -1,6 +1,8 @@
 export function StageBridge({
   transport,
   activeSinger,
+  preview = null,
+  queue = [],
   displayStatus = null,
   monitors = [],
   stageWindowOpen = false,
@@ -8,6 +10,7 @@ export function StageBridge({
   outboxPending = 0,
   syncHealth = null,
   onAction,
+  onCallQueueItem,
   onSetTalkover,
   onSelectMonitor,
   onToggleStageWindow,
@@ -18,14 +21,31 @@ export function StageBridge({
       ? displayStatus.monitor?.id ?? ''
       : displayStatus?.preferred_monitor_id ?? ''
 
+  const previewIdx =
+    preview?.active && preview.queue_item_id
+      ? queue.findIndex((q) => q.id === preview.queue_item_id)
+      : -1
+  const previewIsNotNext = transport.scene === 'idle' && previewIdx > 0
+  const previewSinger = previewIsNotNext ? queue[previewIdx] : null
+
   const primaryLabel =
     transport.scene === 'idle'
-      ? 'Call → Stage'
+      ? previewIsNotNext
+        ? `Call #${previewIdx + 1} → Stage`
+        : 'Call → Stage'
       : transport.scene === 'call_to_stage'
         ? 'Start Singer ▶'
         : transport.is_playing
           ? 'Pause Stage'
           : 'Resume Stage'
+
+  const handlePrimaryClick = () => {
+    if (previewIsNotNext && previewSinger && onCallQueueItem) {
+      onCallQueueItem(previewSinger.id)
+    } else {
+      onAction('call_or_start_singer')
+    }
+  }
 
   return (
     <section class="stage-bridge sticker-card" aria-label="Stage Transition Bridge">
@@ -35,11 +55,16 @@ export function StageBridge({
       </div>
 
       <div class="bridge-actions">
+        {previewIsNotNext && (
+          <span class="status-chip status-chip--warn bridge-warn-chip" role="status">
+            ⚠ NOT NEXT (#{previewIdx + 1} {previewSinger?.singer_name})
+          </span>
+        )}
         <button
           type="button"
-          class="btn btn--accent bridge-btn"
-          disabled={!activeSinger}
-          onClick={() => onAction('call_or_start_singer')}
+          class={previewIsNotNext ? 'btn btn--danger bridge-btn' : 'btn btn--accent bridge-btn'}
+          disabled={!activeSinger && !previewSinger}
+          onClick={handlePrimaryClick}
         >
           {primaryLabel}
         </button>

@@ -4,6 +4,8 @@ import { formatDurationMs } from './queueHelpers.js'
 export function PreviewDeckPanel({
   preview,
   previewCdgRgba = null,
+  preppedQueuePos = null,
+  preppedSingerName = null,
   audioDevices = [],
   stageRouting = 'unified_stereo',
   onTogglePause,
@@ -12,7 +14,6 @@ export function PreviewDeckPanel({
   onStop,
   onSetPreviewDevice,
   onQueueWithSettings,
-  onApplyToQueueItem,
 }) {
   const canvasRef = useRef(null)
   const isActive = Boolean(preview?.active)
@@ -54,6 +55,11 @@ export function PreviewDeckPanel({
       <div class="deck-panel-head">
         <div class="deck-panel-title-wrap">
           <span class="status-chip status-chip--lock">PREVIEW (PFL)</span>
+          {preppedQueuePos != null && (
+            <span class="mono-pill">
+              #{preppedQueuePos} {preppedSingerName ?? ''} · Auto-saved
+            </span>
+          )}
           <span class="deck-track-title">
             {isActive ? `${preview.title} — ${preview.artist}` : 'Click Preview on any song'}
           </span>
@@ -63,9 +69,10 @@ export function PreviewDeckPanel({
             <button
               type="button"
               class="btn btn--xs btn--go"
-              onClick={() => onApplyToQueueItem?.(preview.queue_item_id)}
+              title="Settings are auto-saved to this queue item; return preview to standby"
+              onClick={() => onStop?.()}
             >
-              Apply to Singer
+              Return to Queue
             </button>
           ) : (
             <button

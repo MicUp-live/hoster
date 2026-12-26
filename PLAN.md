@@ -1,6 +1,6 @@
 # Implementation Plan — `micup.live/hoster`
 
-> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W17`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
+> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W18`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
 >
 > **Audit Note:** `W01`–`W09` delivered the headless `crates/hoster-core` engines, contract tests, and initial Tauri/UI scaffolding, but left core features unwired in `src-tauri/` and `ui/src/`. `W10`–`W14` close all remaining runtime, UI, persistence, and cloud-sync gaps.
 >
@@ -281,3 +281,18 @@
   - Studio Mode UI layout & intake tab tests (`US02`, `US05`, `US10`).
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
 - **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 35/35 including `w17_preview_output_setting_contract` and all 8 cross-repo wire fixtures; `test:ui` 6/6 including Studio Mode layout, `Duck Music`, `BG Music`, per-deck audio selectors, and tabbed intake; `ui:build` built `booth.html` & `stage.html` cleanly); zero-context read-only diff review completed with all High/Medium/Low findings resolved (fixed inverted Preview Pause/Play toggle, lock-free `PreviewOutputStream` mute/flush atomics, `SetOutputDevice` `shared_state` ordering + same-device short-circuit, removed superseded `WalkupDialog` & stale CSS, sequenced Capture Window→Monitor switch, full ARIA tabpanel + keyboard navigation, and `aria-valuetext` + `Home`/`End` scrubbers).
+
+---
+
+### [x] W18 — Queue Prep-in-Preview Workflow, Auto-Save DSP, Bridge `Not Next` Warning & Published Walkthroughs
+- **Covers:** `US02`, `US04`, `US05`, `US10`, `HC04`, `HC10`
+- **Deliverables:**
+  - Make **`Preview`** the primary safe action on queue cards (`ui/src/booth/QueuePane.jsx`), marking the active prepped card `IN PREVIEW` and moving out-of-order **`Call Now`** into the `⋯` overflow menu so stray clicks never yank a singer out of rotation.
+  - Auto-save Key, Tempo, and Multiplex tweaks made on a queued song in `PreviewDeckPanel.jsx` directly back to `queue_items` (showing `#N Singer · Auto-saved` and **`Return to Queue`**) so prepped settings are preserved automatically when returning to the queue.
+  - Add a clear **`⚠ NOT NEXT (#N Singer)`** warning chip and caution CTA (`Call #N → Stage`) on `StageBridge.jsx` whenever a non-`#1` queued song is loaded in Preview while Stage is Idle, and shorten `Complete & Next ✓` to **`Finish Turn ✓`** alongside 2-row deck controls and non-wrapping button layout.
+  - Add the `show-night` Playwright walkthrough (`scripts/vignettes/vignettes/show-night.mjs`), update `offline-night`, `connected-live-show`, and `stage-and-recovery` for Studio Mode, add `--publish-dir` static site generation (`mise run docs:walkthroughs` → `_site/index.html` with `file://`- and Pages-safe links), and add `.github/workflows/pages.yml` for GitHub Pages deployment.
+- **Sacred Contract Tests (Pets):**
+  - Booth UI tests covering `NOT NEXT` warning, `Auto-saved` / `Return to Queue`, `Finish Turn`, and `Call Now` overflow (`US02`, `US10`).
+  - All 4 end-to-end Playwright walkthroughs (`show-night`, `offline-night`, `connected-live-show`, `stage-and-recovery`) passing with 0 findings.
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run docs:walkthroughs`
+- **Evidence:** `mise run docs:walkthroughs` passed all 4 walkthroughs (`show-night` 7 beats, `offline-night` 5 beats, `connected-live-show` 4 beats, `stage-and-recovery` 2 beats — 0 findings); `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` and `mise run lint:sonar` passed.

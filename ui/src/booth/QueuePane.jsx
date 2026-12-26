@@ -14,6 +14,7 @@ export function QueuePane({
   conflict,
   queueTrackMeta = {},
   activePtsMs = 0,
+  previewQueueItemId = null,
   onCreateOfflineShow,
   onEditItem,
   onListTrackVersions,
@@ -213,6 +214,7 @@ export function QueuePane({
             <ol class="queue-list">
               {queue.map((item, idx) => {
                 const isUpNext = item.status === 'up_next'
+                const isPrepped = previewQueueItemId === item.id
                 const stageLocked = idx < 3
                 const keyBadge = item.key_change > 0 ? `+${item.key_change}` : `${item.key_change}`
                 const trackStatus = getTrackStatus(item, queueTrackMeta)
@@ -242,6 +244,7 @@ export function QueuePane({
                         <span class="mono-pill">#{idx + 1}</span>
                         <strong class="singer-name">{item.singer_name}</strong>
                         {isUpNext && <span class="status-chip status-chip--live">ON STAGE</span>}
+                        {isPrepped && <span class="status-chip status-chip--lock">IN PREVIEW</span>}
                         {!isUpNext && stageLocked && (
                           <span class="status-chip status-chip--lock">LOCKED</span>
                         )}
@@ -347,13 +350,13 @@ export function QueuePane({
                     </div>
 
                     <div class="queue-card-actions">
-                      {!isUpNext && (
+                      {trackStatus === 'ready' && onPreviewItem && (
                         <button
                           type="button"
-                          class="btn btn--xs btn--accent"
-                          onClick={() => onCallToStage(item.id)}
+                          class={isPrepped ? 'btn btn--xs btn--go' : 'btn btn--xs btn--accent'}
+                          onClick={() => onPreviewItem(item.id)}
                         >
-                          Call
+                          {isPrepped ? 'In Preview' : 'Preview'}
                         </button>
                       )}
                       {(trackStatus === 'missing' || trackStatus === 'unavailable') &&
@@ -366,15 +369,6 @@ export function QueuePane({
                             Link Track
                           </button>
                         )}
-                      {trackStatus === 'ready' && onPreviewItem && (
-                        <button
-                          type="button"
-                          class="btn btn--xs"
-                          onClick={() => onPreviewItem(item.id)}
-                        >
-                          Preview
-                        </button>
-                      )}
                       {item.video_url && (
                         <>
                           <button
@@ -427,6 +421,15 @@ export function QueuePane({
                       </button>
                       {isRowExpanded && (
                         <>
+                          {!isUpNext && (
+                            <button
+                              type="button"
+                              class="btn btn--xs"
+                              onClick={() => onCallToStage(item.id)}
+                            >
+                              Call Now
+                            </button>
+                          )}
                           {onEditItem && (
                             <button
                               type="button"

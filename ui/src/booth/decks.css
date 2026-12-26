@@ -253,6 +253,14 @@
   width: 100%;
 }
 
+.bridge-warn-chip {
+  justify-content: center;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .bridge-footer-row {
   display: flex;
   gap: var(--space-1);
