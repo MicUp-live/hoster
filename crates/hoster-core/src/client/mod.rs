@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
+use zeroize::Zeroize;
 
 pub use types::*;
 
@@ -43,6 +45,10 @@ pub enum ClientError {
     Decode(String),
     #[error("catalog manifest size {size_bytes} bytes exceeds 50 MiB limit")]
     ManifestTooLarge { size_bytes: usize },
+    #[error("catalog manifest must contain at least one song")]
+    EmptyManifest,
+    #[error("non-loopback base URL must use https://")]
+    InsecureBaseUrl,
     #[error("catalog import job {job_id} failed: {reason}")]
     ImportJobFailed { job_id: String, reason: String },
 }
@@ -75,11 +81,14 @@ impl MicupClient {
         base_url: impl Into<String>,
         token: Option<SecretToken>,
     ) -> Result<Self, ClientError> {
+        let base = base_url.into().trim().trim_end_matches('/').to_string();
+        if !is_allowed_base_url(&base) {
+            return Err(ClientError::InsecureBaseUrl);
+        }
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| ClientError::Transport(e.to_string()))?;
-        let base = base_url.into().trim_end_matches('/').to_string();
         Ok(Self {
             base_url: base,
             token,
@@ -175,20 +184,21 @@ impl MicupClient {
         request_id: &str,
         expected_queue_version: Option<i64>,
         idempotency_key: Option<&str>,
-    ) -> Result<MutationResult<serde_json::Value>, ClientError> {
+    ) -> Result<MutationResult<CloudRequest>, ClientError> {
         let url = format!(
             "{}/events/{event_id}/requests/{request_id}/defer",
             self.base_url
         );
-        let mut req = self.http.post(&url).json(&serde_json::json!({
-            "expected_queue_version": expected_queue_version,
-        }));
+        let payload = DeferPayload {
+            expected_queue_version,
+        };
+        let mut req = self.http.post(&url).json(&payload);
         if let Some(key) = idempotency_key {
             req = req.header("Idempotency-Key", key);
         }
         let resp = self.send_authed(req)?;
         let queue_version = parse_queue_version_header(&resp);
-        let body: serde_json::Value = decode_json_response(resp)?;
+        let body: CloudRequest = decode_json_response(resp)?;
         Ok(MutationResult {
             queue_version,
             body,
@@ -235,12 +245,7 @@ impl MicupClient {
         decode_json_response(resp)
     }
 
-    /// Executes the presigned S3 bulk catalog sync workflow (HC08):
-    /// 1. Enforces `<= 50 MiB` pre-upload limit.
-    /// 2. `POST /songbooks/{id}/import-uploads` -> presigned URL + `job_id`.
-    /// 3. `PUT` JSON manifest directly to presigned S3 URL (without Bearer token).
-    /// 4. `POST /songbooks/{id}/import-jobs/{job_id}/complete`.
-    /// 5. Polls `GET /songbooks/{id}/import-jobs/{job_id}` to terminal completion.
+    /// Executes the presigned S3 bulk catalog sync workflow matching `../server` (HC08).
     pub fn sync_songbook_catalog(
         &self,
         songbook_id: &str,
@@ -248,6 +253,9 @@ impl MicupClient {
         max_poll_attempts: usize,
         poll_interval: Duration,
     ) -> Result<ImportJobStatus, ClientError> {
+        if manifest.songs.is_empty() {
+            return Err(ClientError::EmptyManifest);
+        }
         let manifest_bytes =
             serde_json::to_vec(manifest).map_err(|e| ClientError::Decode(e.to_string()))?;
         if manifest_bytes.len() > MAX_CATALOG_MANIFEST_BYTES {
@@ -258,16 +266,18 @@ impl MicupClient {
 
         let init_url = format!("{}/songbooks/{songbook_id}/import-uploads", self.base_url);
         let init_resp = self.send_authed(self.http.post(&init_url).json(&serde_json::json!({
-            "content_type": "application/json",
+            "total_songs": manifest.songs.len(),
+            "size": manifest_bytes.len(),
             "prune_missing": manifest.prune_missing,
-            "size_bytes": manifest_bytes.len(),
         })))?;
         let upload: ImportUploadResponse = decode_json_response(init_resp)?;
+        let job_id = upload.job.id;
 
-        // Presigned S3 PUT must NOT carry our micup.live Bearer token.
+        // Presigned S3 PUT must NOT carry our micup.live Bearer token and uses a 180s upload timeout.
         let put_resp = self
             .http
             .put(&upload.upload_url)
+            .timeout(Duration::from_secs(180))
             .header("Content-Type", "application/json")
             .body(manifest_bytes)
             .send()
@@ -277,8 +287,8 @@ impl MicupClient {
         }
 
         let complete_url = format!(
-            "{}/songbooks/{songbook_id}/import-jobs/{}/complete",
-            self.base_url, upload.job_id
+            "{}/songbooks/{songbook_id}/import-jobs/{job_id}/complete",
+            self.base_url
         );
         let complete_resp =
             self.send_authed(self.http.post(&complete_url).json(&serde_json::json!({
@@ -289,8 +299,8 @@ impl MicupClient {
         }
 
         let status_url = format!(
-            "{}/songbooks/{songbook_id}/import-jobs/{}",
-            self.base_url, upload.job_id
+            "{}/songbooks/{songbook_id}/import-jobs/{job_id}",
+            self.base_url
         );
         for attempt in 0..max_poll_attempts.max(1) {
             let status_resp = self.send_authed(self.http.get(&status_url))?;
@@ -314,7 +324,7 @@ impl MicupClient {
         }
 
         Err(ClientError::ImportJobFailed {
-            job_id: upload.job_id,
+            job_id,
             reason: "timed out waiting for import job completion".to_string(),
         })
     }
@@ -326,11 +336,32 @@ impl MicupClient {
         if let Some(ref tok) = self.token
             && !tok.is_empty()
         {
-            req = req.header("Authorization", format!("Bearer {}", tok.expose()));
+            let mut raw = format!("Bearer {}", tok.expose());
+            let mut hv = HeaderValue::from_str(&raw)
+                .map_err(|e| ClientError::Transport(format!("invalid PAT header: {e}")))?;
+            hv.set_sensitive(true);
+            raw.zeroize();
+            req = req.header(AUTHORIZATION, hv);
         }
         req.send()
             .map_err(|e| ClientError::Transport(e.to_string()))
     }
+}
+
+fn is_allowed_base_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return host == "localhost"
+            || host.starts_with("localhost:")
+            || host == "127.0.0.1"
+            || host.starts_with("127.0.0.1:")
+            || host == "[::1]"
+            || host.starts_with("[::1]:");
+    }
+    false
 }
 
 /// Computes bounded exponential backoff with deterministic jitter (honoring `Retry-After`).
@@ -352,10 +383,25 @@ pub fn remap_location_prefix(location: &str, remote_prefix: &str, local_prefix: 
     let norm_loc = location.replace('\\', "/");
     let norm_remote = remote_prefix.replace('\\', "/");
     let norm_remote = norm_remote.trim_end_matches('/');
+    if norm_remote.is_empty() {
+        return location.to_string();
+    }
     let norm_local = local_prefix.replace('\\', "/");
     let norm_local = norm_local.trim_end_matches('/');
 
-    if let Some(rest) = norm_loc.strip_prefix(norm_remote)
+    let matched_rest = if let Some(rest) = norm_loc.strip_prefix(norm_remote) {
+        Some(rest)
+    } else if norm_loc.len() >= norm_remote.len()
+        && norm_loc.is_char_boundary(norm_remote.len())
+        && norm_remote.as_bytes().get(1) == Some(&b':')
+        && norm_loc[..norm_remote.len()].eq_ignore_ascii_case(norm_remote)
+    {
+        Some(&norm_loc[norm_remote.len()..])
+    } else {
+        None
+    };
+
+    if let Some(rest) = matched_rest
         && (rest.is_empty() || rest.starts_with('/'))
     {
         return format!("{norm_local}{rest}");

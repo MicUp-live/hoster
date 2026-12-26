@@ -97,7 +97,7 @@
 
 ---
 
-### [ ] W06 — `micup.live` Client, Cross-Repo Wire Fixtures & Songbook Sync
+### [x] W06 — `micup.live` Client, Cross-Repo Wire Fixtures & Songbook Sync
 - **Covers:** `US06`, `HC06`, `HC08`
 - **Deliverables:**
   - `hoster_core::client`: Typed HTTPS client targeting `https://micup.live/api/v1` (with local dev URL override), `Authorization: Bearer mk_live_...`, tolerant unknown-field deserialization, `?since=v` `200`/`204 No Content` handling, `expected_queue_version` + `Idempotency-Key` headers, `401` halt, `403 insufficient_scope` extraction, and `429`/`5xx` `Retry-After` jittered backoff.
@@ -108,7 +108,7 @@
   - Presigned S3 catalog sync contract tests (additive, prune-missing, `> 50 MiB` preflight rejection, failed compilation rollback safety, and multi-machine path-prefix remap) (`HC08`).
   - Credential hygiene assertions verifying zero PAT leakage in SQLite, debug formatting, or structured logs (`HC06`).
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check`
-- **Evidence:** _Pending_
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`test:rust` 22/22 contract tests including all 8 cross-repo wire fixtures in `hc06_wire_fixtures_contract` and presigned S3/50 MiB/remap checks in `hc08_catalog_sync_contract`; `check:fitness` clean; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all High/Medium/Low findings resolved (aligned `import-uploads` wire payload/response with `../server/internal/handlers/songbook.go`, enforced HTTPS for non-loopback hosts, sensitive `Authorization` header zeroize, 180s S3 PUT timeout, full `idempotent_replays` + `PATCH`/`POST` conflict coverage).
 
 ---
 

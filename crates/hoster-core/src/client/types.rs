@@ -208,6 +208,12 @@ pub struct ReorderPayload {
     pub expected_queue_version: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DeferPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_queue_version: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReorderResponse {
     pub status: String,
@@ -274,7 +280,7 @@ pub struct CloudSong {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ImportUploadResponse {
-    pub job_id: String,
+    pub job: ImportJobStatus,
     pub upload_url: String,
 }
 
@@ -285,7 +291,9 @@ pub struct ImportJobStatus {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    pub imported_count: Option<i64>,
+    pub total_songs: Option<i64>,
+    #[serde(default)]
+    pub processed_songs: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

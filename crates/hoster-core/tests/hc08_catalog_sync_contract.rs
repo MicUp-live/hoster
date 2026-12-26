@@ -71,9 +71,6 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
     let captured_prune = Arc::new(Mutex::new(Vec::<bool>::new()));
     let captured_prune_clone = Arc::clone(&captured_prune);
 
-    // Handle 2 full sync runs:
-    // Run 1 (additive, prune_missing=false): init -> PUT -> complete -> poll(pending) -> poll(completed)
-    // Run 2 (prune_missing=true, failed job): init -> PUT -> complete -> poll(failed)
     let server = thread::spawn(move || {
         let mut poll_calls = 0usize;
         for _ in 0..9 {
@@ -82,9 +79,10 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
             let first_line = headers.lines().next().unwrap_or("");
 
             if first_line.starts_with("POST /api/v1/songbooks/sb_1/import-uploads") {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
-                    && let Some(p) = v["prune_missing"].as_bool()
-                {
+                let v: serde_json::Value = serde_json::from_str(&body).expect("json body");
+                assert!(v["total_songs"].as_u64().unwrap_or(0) >= 1);
+                assert!(v["size"].as_u64().unwrap_or(0) >= 1);
+                if let Some(p) = v["prune_missing"].as_bool() {
                     captured_prune_clone.lock().unwrap().push(p);
                 }
                 let job_id = if captured_prune_clone.lock().unwrap().len() == 1 {
@@ -95,7 +93,9 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
                 write_json(
                     &mut stream,
                     200,
-                    &format!(r#"{{"job_id":"{job_id}","upload_url":"{s3_url_clone}"}}"#),
+                    &format!(
+                        r#"{{"job":{{"id":"{job_id}","status":"pending","total_songs":1,"processed_songs":0}},"upload_url":"{s3_url_clone}"}}"#
+                    ),
                 );
             } else if first_line.starts_with("PUT /s3-presigned/upload.json") {
                 if headers.to_ascii_lowercase().contains("authorization:") {
@@ -112,7 +112,7 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
                     write_json(
                         &mut stream,
                         200,
-                        r#"{"id":"job_ok","status":"completed","imported_count":1}"#,
+                        r#"{"id":"job_ok","status":"completed","total_songs":1,"processed_songs":1}"#,
                     );
                 }
             } else if first_line.starts_with("GET /api/v1/songbooks/sb_1/import-jobs/job_fail") {
@@ -125,7 +125,6 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
         }
     });
 
-    // Seed local SQLite track to confirm failed remote job leaves local library intact.
     let store = Store::open_in_memory().expect("open store");
     store
         .upsert_track(&NewTrack {
@@ -161,7 +160,6 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
         location: "/karaoke/SC8812-04 - Queen - Bohemian Rhapsody.zip".to_string(),
     };
 
-    // 1. Additive sync succeeds after polling pending -> completed
     let ok_job = client
         .sync_songbook_catalog(
             "sb_1",
@@ -174,13 +172,12 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
         )
         .expect("additive sync succeeds");
     assert_eq!(ok_job.status, "completed");
-    assert_eq!(ok_job.imported_count, Some(1));
+    assert_eq!(ok_job.processed_songs, Some(1));
     assert!(
         !*s3_had_auth.lock().unwrap(),
         "presigned S3 PUT must never send Bearer PAT"
     );
 
-    // 2. Replacement sync with failed remote job returns ImportJobFailed and preserves local SQLite
     let err = client
         .sync_songbook_catalog(
             "sb_1",
@@ -200,7 +197,6 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
 
 #[test]
 fn hc08_manifest_over_50_mib_is_rejected_preflight_and_prefix_remap_preserves_song_id() {
-    // 1. > 50 MiB preflight rejection (unreachable port proves zero HTTP requests sent)
     let client = MicupClient::new("http://127.0.0.1:1/api/v1", None).unwrap();
     let big_location = "x".repeat(MAX_CATALOG_MANIFEST_BYTES + 1024);
     let err = client
@@ -223,7 +219,6 @@ fn hc08_manifest_over_50_mib_is_rejected_preflight_and_prefix_remap_preserves_so
         .unwrap_err();
     assert!(matches!(err, ClientError::ManifestTooLarge { .. }));
 
-    // 2. Multi-machine path-prefix remap preserves canonical song_id
     let before_id = compute_song_id(
         "Queen",
         "Bohemian Rhapsody",
@@ -233,7 +228,7 @@ fn hc08_manifest_over_50_mib_is_rejected_preflight_and_prefix_remap_preserves_so
         "Sound Choice",
     );
     let remapped = remap_location_prefix(
-        "D:\\Karaoke\\Rock\\SC8812-04 - Queen - Bohemian Rhapsody.zip",
+        "d:\\Karaoke\\Rock\\SC8812-04 - Queen - Bohemian Rhapsody.zip",
         "D:/Karaoke",
         "/Volumes/BackupDrive/Karaoke",
     );
