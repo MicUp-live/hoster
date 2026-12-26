@@ -126,6 +126,9 @@ impl RubberBandR3 {
     }
 
     pub fn set_tempo_ratio(&mut self, tempo_ratio: f64) {
+        if !tempo_ratio.is_finite() {
+            return;
+        }
         let clamped = tempo_ratio.clamp(0.80, 1.20);
         self.tempo_ratio = clamped;
         let time_ratio = 1.0 / clamped;

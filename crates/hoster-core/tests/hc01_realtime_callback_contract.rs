@@ -38,24 +38,20 @@ fn hc01_realtime_mixer_render_performs_zero_heap_allocations_under_load_and_star
     };
     let (mut mixer, mut handles) = RealtimeMixer::create(cfg, 4096);
 
-    // Pre-fill ring buffers and queue live state/tempo transitions.
+    // Pre-fill stereo frame ring buffers and queue live state/tempo transitions.
     for _ in 0..1024 {
-        let _ = handles.vibe_tx.push(0.25);
-        let _ = handles.vibe_tx.push(-0.25);
-        let _ = handles.stage_tx.push(0.5);
-        let _ = handles.stage_tx.push(-0.5);
+        let _ = handles.vibe_tx.push([0.25, -0.25]);
+        let _ = handles.stage_tx.push([0.5, -0.5]);
     }
     let _ = handles.cmd_tx.push(MixerCommand::CallToStage);
     let _ = handles.cmd_tx.push(MixerCommand::StartStage);
     let _ = handles.cmd_tx.push(MixerCommand::SetTempoRatio(1.10));
 
-    // Pre-allocate the output callback slice before enabling allocation counting.
     let mut callback_buf = vec![0.0_f32; 256 * 4];
 
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     COUNTING_ENABLED.store(true, Ordering::SeqCst);
 
-    // Run 30 consecutive callbacks (including deliberate ring-buffer starvation on the tail).
     for i in 0..30 {
         if i == 15 {
             let _ = handles.cmd_tx.push(MixerCommand::StageDecodeError);
@@ -70,8 +66,6 @@ fn hc01_realtime_mixer_render_performs_zero_heap_allocations_under_load_and_star
         "HC01 violation: real-time mixer callback performed {allocs} heap allocation(s)"
     );
 
-    // Starvation must increment atomic xrun_count without panicking, and StageDecodeError
-    // must transition back to IdleVibe.
     assert!(handles.clock.xrun_count() > 0);
     assert_eq!(handles.clock.state(), BusState::IdleVibe);
 }

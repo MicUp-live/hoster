@@ -66,7 +66,7 @@
 
 ---
 
-### [ ] W04 — Dual-Bus Audio Engine, Rubber Band R3 DSP & Lock-Free `cpal` Mixer
+### [x] W04 — Dual-Bus Audio Engine, Rubber Band R3 DSP & Lock-Free `cpal` Mixer
 - **Covers:** `US03`, `US04`, `HC01`, `HC02`
 - **Deliverables:**
   - Safe Rust FFI wrapper around `librubberband` R3 (`RubberBandOptionProcessRealTime | RubberBandOptionEngineFiner | RubberBandOptionPitchHighConsistency`), supporting `-6..=+6` semitone key shifts and `0.80..=1.20` tempo ratios on the Stage producer thread.
@@ -78,7 +78,7 @@
   - Zero-allocation / non-blocking real-time callback harness exercising concurrent Stage + Vibe mixing, live key/tempo/multiplex mutations, and ring-buffer starvation (`HC01`).
   - Deterministic offline render suite verifying `-14.0 ± 0.5 LUFS` output normalization, `<= -1.0 dBTP` true-peak ceiling under `+6` semitone transposition, complementary crossfade envelope monotonicity (including decode-error fallback), and `<= 25ms` A/V PTS drift across a 6-minute tempo/pitch run (`HC02`).
 - **Verification:** `mise run check`
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 16/16 contract tests including `hc01_realtime_callback_contract` 0 heap allocations and `hc02_dual_bus_dsp_contract` verifying Rubber Band R3, `-14.0 ± 0.5 LUFS`, strict `<= -1.0 dBTP` under `+6st`, LeftMono multiplex guide-vocal stripping, 1.20x tempo stretch duration, VibePlaylist + VibeDspChain, monotonic crossfades + decode-error recovery, and 6-minute `<= 25ms` A/V sync; `check:fitness` clean; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all High/Medium/Low findings resolved.
 
 ---
 

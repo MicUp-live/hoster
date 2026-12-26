@@ -133,18 +133,19 @@ impl AudioClock {
     }
 }
 
-/// Producer-side handle for pushing Stage/Vibe PCM and lock-free mixer commands.
+/// Producer-side handle for pushing stereo `[L, R]` frames and lock-free mixer commands.
 pub struct MixerHandles {
-    pub stage_tx: Producer<f32>,
-    pub vibe_tx: Producer<f32>,
+    pub stage_tx: Producer<[f32; 2]>,
+    pub vibe_tx: Producer<[f32; 2]>,
     pub cmd_tx: Producer<MixerCommand>,
     pub clock: Arc<AudioClock>,
 }
 
 /// Strictly real-time, lock-free, zero-allocation dual-bus audio mixer (HC01, HC02).
+/// Stereo frames (`[f32; 2]`) cross ring buffers atomically so L/R can never desynchronize.
 pub struct RealtimeMixer {
-    stage_rx: Consumer<f32>,
-    vibe_rx: Consumer<f32>,
+    stage_rx: Consumer<[f32; 2]>,
+    vibe_rx: Consumer<[f32; 2]>,
     cmd_rx: Consumer<MixerCommand>,
     clock: Arc<AudioClock>,
     sample_rate: u32,
@@ -162,7 +163,6 @@ pub struct RealtimeMixer {
     fade_to_stage_frames: u32,
     fade_to_vibe_frames: u32,
     tempo_ratio: f64,
-    // Sub-nanosecond accumulators prevent quantization drift over long 6-minute+ runs.
     audio_pts_ns_f64: f64,
     visual_pts_ns_f64: f64,
 }
@@ -172,9 +172,9 @@ impl RealtimeMixer {
     /// SPSC lock-free ring buffers. All allocations happen here — zero allocations during `render`.
     #[must_use]
     pub fn create(cfg: MixerConfig, ring_frames: usize) -> (Self, MixerHandles) {
-        let cap_samples = ring_frames.max(256) * 2;
-        let (stage_tx, stage_rx) = RingBuffer::<f32>::new(cap_samples);
-        let (vibe_tx, vibe_rx) = RingBuffer::<f32>::new(cap_samples);
+        let cap_frames = ring_frames.max(256);
+        let (stage_tx, stage_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
+        let (vibe_tx, vibe_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(64);
         let clock = Arc::new(AudioClock::new());
 
@@ -183,7 +183,12 @@ impl RealtimeMixer {
             ((u64::from(sr) * u64::from(cfg.fade_to_stage_ms)) / 1_000).max(1) as u32;
         let fade_to_vibe_frames =
             ((u64::from(sr) * u64::from(cfg.fade_to_vibe_ms)) / 1_000).max(1) as u32;
-        let vibe_target_gain = db_to_linear(cfg.vibe_intermission_db);
+        let vibe_db = if cfg.vibe_intermission_db.is_finite() {
+            cfg.vibe_intermission_db.clamp(-30.0, 0.0)
+        } else {
+            -6.0
+        };
+        let vibe_target_gain = db_to_linear(vibe_db);
 
         let mixer = Self {
             stage_rx,
@@ -243,38 +248,48 @@ impl RealtimeMixer {
         for f in 0..frames {
             self.step_envelope();
 
-            let (s_l, s_r) = if self.env_stage > 0.0
+            let stage_active = self.env_stage > 0.0
                 || matches!(
                     self.state,
                     BusState::CrossfadeToStage | BusState::StageActive
-                ) {
-                match (self.stage_rx.pop(), self.stage_rx.pop()) {
-                    (Ok(l), Ok(r)) => (l, r),
-                    _ => {
+                );
+            let (stage_frame, stage_consumed) = if stage_active {
+                match self.stage_rx.pop() {
+                    Ok([l, r]) => (
+                        [
+                            if l.is_finite() { l } else { 0.0 },
+                            if r.is_finite() { r } else { 0.0 },
+                        ],
+                        true,
+                    ),
+                    Err(_) => {
                         xruns += 1;
-                        (0.0, 0.0)
+                        ([0.0, 0.0], false)
                     }
                 }
             } else {
-                (0.0, 0.0)
+                ([0.0, 0.0], false)
             };
 
-            let (v_l, v_r) = if self.env_vibe > 0.0 {
-                match (self.vibe_rx.pop(), self.vibe_rx.pop()) {
-                    (Ok(l), Ok(r)) => (l, r),
-                    _ => {
+            let vibe_frame = if self.env_vibe > 0.0 {
+                match self.vibe_rx.pop() {
+                    Ok([l, r]) => [
+                        if l.is_finite() { l } else { 0.0 },
+                        if r.is_finite() { r } else { 0.0 },
+                    ],
+                    Err(_) => {
                         xruns += 1;
-                        (0.0, 0.0)
+                        [0.0, 0.0]
                     }
                 }
             } else {
-                (0.0, 0.0)
+                [0.0, 0.0]
             };
 
-            let st_l = s_l * self.env_stage;
-            let st_r = s_r * self.env_stage;
-            let vb_l = v_l * self.env_vibe;
-            let vb_r = v_r * self.env_vibe;
+            let st_l = stage_frame[0] * self.env_stage;
+            let st_r = stage_frame[1] * self.env_stage;
+            let vb_l = vibe_frame[0] * self.env_vibe;
+            let vb_r = vibe_frame[1] * self.env_vibe;
 
             let base = f * out_channels;
             match (self.routing, out_channels) {
@@ -299,10 +314,13 @@ impl RealtimeMixer {
                 }
             }
 
-            if matches!(
-                self.state,
-                BusState::CrossfadeToStage | BusState::StageActive
-            ) {
+            // Only advance Stage PTS when an actual Stage frame was consumed (never during xrun silence).
+            if stage_consumed
+                && matches!(
+                    self.state,
+                    BusState::CrossfadeToStage | BusState::StageActive
+                )
+            {
                 self.audio_pts_ns_f64 += ns_per_frame;
                 self.visual_pts_ns_f64 += ns_per_frame * self.tempo_ratio;
             }
@@ -361,12 +379,31 @@ impl RealtimeMixer {
                     );
                 }
                 MixerCommand::SetVibeIntermissionDb(db) => {
+                    if !db.is_finite() {
+                        continue;
+                    }
                     self.vibe_target_gain = db_to_linear(db.clamp(-30.0, 0.0));
-                    if matches!(self.state, BusState::IdleVibe | BusState::CallToStage) {
-                        self.env_vibe = self.vibe_target_gain;
+                    match self.state {
+                        BusState::IdleVibe | BusState::CallToStage => {
+                            // Smooth 20ms ramp to avoid click artifacts on live trim adjustments.
+                            let ramp = (self.sample_rate / 50).max(1);
+                            self.begin_fade(
+                                self.state,
+                                self.env_stage,
+                                self.vibe_target_gain,
+                                ramp,
+                            );
+                        }
+                        BusState::CrossfadeToVibe => {
+                            self.fade_target_vibe = self.vibe_target_gain;
+                        }
+                        _ => {}
                     }
                 }
                 MixerCommand::SetTempoRatio(ratio) => {
+                    if !ratio.is_finite() {
+                        continue;
+                    }
                     let clamped = ratio.clamp(0.80, 1.20);
                     self.tempo_ratio = f64::from(clamped);
                     self.clock
@@ -404,7 +441,6 @@ impl RealtimeMixer {
         }
         self.fade_pos = (self.fade_pos + 1).min(self.fade_len);
         let t = (self.fade_pos as f32) / (self.fade_len as f32);
-        // Smooth monotonic S-curve (0.5 - 0.5 * cos(pi * t))
         let s = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
         self.env_stage =
             self.fade_start_stage + (self.fade_target_stage - self.fade_start_stage) * s;

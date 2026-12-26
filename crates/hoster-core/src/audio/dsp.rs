@@ -4,6 +4,8 @@ use crate::audio::rubberband::{RubberBandError, RubberBandR3};
 
 /// True-peak brickwall ceiling: `-1.0 dBTP` (`10^(-1.0 / 20.0)` ≈ `0.89125`).
 pub const LIMITER_CEILING_LINEAR: f32 = 0.891_250_9;
+/// Internal limiter target (`-1.08 dBTP`) giving margin for ITU-R BS.1770 4x FIR overshoot.
+const LIMITER_INTERNAL_CEILING: f32 = 0.883_079_9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -38,11 +40,12 @@ pub fn lufs_gain_linear(target_lufs: f64, track_lufs: f64) -> f32 {
 }
 
 /// Lookahead stereo brickwall true-peak limiter (`-1.0 dBTP` ceiling) with 4x
-/// Catmull-Rom cubic inter-sample peak estimation to catch pitch-shift phase peaks (HC02).
+/// Catmull-Rom cubic inter-sample peak estimation and full lookahead-window peak hold (HC02).
 pub struct TruePeakLimiter {
     ceiling: f32,
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
+    peak_ring: Vec<f32>,
     write_pos: usize,
     gain: f32,
     release_coeff: f32,
@@ -60,6 +63,7 @@ impl TruePeakLimiter {
             ceiling: ceiling_linear,
             delay_l: vec![0.0; lookahead_frames],
             delay_r: vec![0.0; lookahead_frames],
+            peak_ring: vec![0.0; lookahead_frames],
             write_pos: 0,
             gain: 1.0,
             release_coeff,
@@ -71,6 +75,7 @@ impl TruePeakLimiter {
     pub fn reset(&mut self) {
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
+        self.peak_ring.fill(0.0);
         self.write_pos = 0;
         self.gain = 1.0;
         self.hist_l = [0.0; 4];
@@ -81,8 +86,8 @@ impl TruePeakLimiter {
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
         let len = self.delay_l.len();
         for frame in stereo.as_chunks_mut::<2>().0 {
-            let in_l = frame[0];
-            let in_r = frame[1];
+            let in_l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let in_r = if frame[1].is_finite() { frame[1] } else { 0.0 };
 
             // Shift 4-point history for 4x cubic inter-sample peak detection.
             self.hist_l.copy_within(1..4, 0);
@@ -92,31 +97,38 @@ impl TruePeakLimiter {
 
             let tp_l = estimate_true_peak_4x(self.hist_l);
             let tp_r = estimate_true_peak_4x(self.hist_r);
-            let peak = tp_l.max(tp_r).max(in_l.abs()).max(in_r.abs());
+            let sample_peak = tp_l.max(tp_r).max(in_l.abs()).max(in_r.abs());
 
-            let target_gain = if peak > self.ceiling {
-                self.ceiling / peak
+            // Store delayed sample and its estimated true peak, then hold max peak over
+            // the full lookahead window so gain never releases before the peak exits.
+            let out_l = self.delay_l[self.write_pos];
+            let out_r = self.delay_r[self.write_pos];
+            self.delay_l[self.write_pos] = in_l;
+            self.delay_r[self.write_pos] = in_r;
+            self.peak_ring[self.write_pos] = sample_peak;
+            self.write_pos = (self.write_pos + 1) % len;
+
+            let mut window_peak = sample_peak;
+            for &p in &self.peak_ring {
+                if p > window_peak {
+                    window_peak = p;
+                }
+            }
+
+            let target_gain = if window_peak > self.ceiling {
+                self.ceiling / window_peak
             } else {
                 1.0
             };
 
             if target_gain < self.gain {
-                // Instant attack to guarantee brickwall ceiling.
                 self.gain = target_gain;
             } else {
                 self.gain = target_gain - self.release_coeff * (target_gain - self.gain);
             }
 
-            let out_l = self.delay_l[self.write_pos] * self.gain;
-            let out_r = self.delay_r[self.write_pos] * self.gain;
-
-            self.delay_l[self.write_pos] = in_l;
-            self.delay_r[self.write_pos] = in_r;
-            self.write_pos = (self.write_pos + 1) % len;
-
-            // Final hard-safety clamp strictly inside -1.0 dBTP.
-            frame[0] = out_l.clamp(-self.ceiling, self.ceiling);
-            frame[1] = out_r.clamp(-self.ceiling, self.ceiling);
+            frame[0] = (out_l * self.gain).clamp(-self.ceiling, self.ceiling);
+            frame[1] = (out_r * self.gain).clamp(-self.ceiling, self.ceiling);
         }
     }
 }
@@ -165,7 +177,7 @@ impl StageDspChain {
             multiplex: MultiplexMode::Stereo,
             gain_linear: lufs_gain_linear(target_lufs, track_lufs),
             rubberband: RubberBandR3::new(sample_rate)?,
-            limiter: TruePeakLimiter::new(sample_rate, LIMITER_CEILING_LINEAR),
+            limiter: TruePeakLimiter::new(sample_rate, LIMITER_INTERNAL_CEILING),
             pre_rb_buf: Vec::with_capacity(8192),
         })
     }
@@ -234,7 +246,7 @@ impl VibeDspChain {
     pub fn new(sample_rate: u32, target_lufs: f64, track_lufs: f64) -> Self {
         Self {
             gain_linear: lufs_gain_linear(target_lufs, track_lufs),
-            limiter: TruePeakLimiter::new(sample_rate, LIMITER_CEILING_LINEAR),
+            limiter: TruePeakLimiter::new(sample_rate, LIMITER_INTERNAL_CEILING),
         }
     }
 
