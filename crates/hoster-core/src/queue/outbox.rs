@@ -1,0 +1,431 @@
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::audio::mixer::{BusState, MixerCommand, MixerHandles};
+use crate::client::{ClientError, MicupClient, ReorderPayload, RequestStatusPatch};
+use crate::queue::sync::{
+    PatchOutboxPayload, PollSyncOutcome, ReorderOutboxPayload, SyncError,
+    poll_and_merge_cloud_queue, require_connected_show,
+};
+use crate::queue::types::{QueueError, now_rfc3339};
+use crate::store::Store;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub seq: i64,
+    pub show_id: i64,
+    pub idempotency_key: String,
+    pub op_kind: String,
+    pub target_cloud_id: Option<String>,
+    pub expected_queue_version: i64,
+    pub payload_json: String,
+    pub performed_at: Option<String>,
+    pub attempts: i64,
+    pub conflict_json: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Empty,
+    Applied {
+        seq: i64,
+        new_queue_version: i64,
+    },
+    RetiredIdempotent {
+        seq: i64,
+        current_queue_version: i64,
+    },
+    OfflineRetryable {
+        seq: i64,
+        attempts: i64,
+        retry_after_secs: Option<u64>,
+    },
+    AuthRequired,
+    ConflictRequiresChoice {
+        seq: i64,
+        expected_version: i64,
+        current_version: i64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictChoice {
+    AdoptCloudOrder,
+    ApplyLocalOrderAtCurrentVersion,
+}
+
+pub fn list_outbox(store: &Store, show_id: i64) -> Result<Vec<OutboxEntry>, SyncError> {
+    let mut stmt = store.conn().prepare(
+        "SELECT seq, show_id, idempotency_key, op_kind, target_cloud_id,
+                expected_queue_version, payload_json, performed_at, attempts,
+                conflict_json, created_at
+         FROM sync_outbox
+         WHERE show_id = ?1
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![show_id], |row| {
+        Ok(OutboxEntry {
+            seq: row.get(0)?,
+            show_id: row.get(1)?,
+            idempotency_key: row.get(2)?,
+            op_kind: row.get(3)?,
+            target_cloud_id: row.get(4)?,
+            expected_queue_version: row.get(5)?,
+            payload_json: row.get(6)?,
+            performed_at: row.get(7)?,
+            attempts: row.get(8)?,
+            conflict_json: row.get(9)?,
+            created_at: row.get(10)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+/// Drains the oldest durable `sync_outbox` entry with fenced `expected_queue_version`
+/// advancement and bounded `409` conflict reload/reconciliation (HC07).
+pub fn drain_outbox_once(
+    store: &mut Store,
+    client: &MicupClient,
+    show_id: i64,
+) -> Result<DrainOutcome, SyncError> {
+    let show = require_connected_show(store.conn(), show_id)?;
+    let event_id = show
+        .cloud_event_id
+        .clone()
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+
+    let entries = list_outbox(store, show_id)?;
+    let Some(entry) = entries.into_iter().next() else {
+        return Ok(DrainOutcome::Empty);
+    };
+    if entry.conflict_json.is_some() {
+        return Ok(DrainOutcome::ConflictRequiresChoice {
+            seq: entry.seq,
+            expected_version: entry.expected_queue_version,
+            current_version: show.queue_version,
+        });
+    }
+
+    match execute_outbox_entry(client, &event_id, &entry) {
+        Ok(new_ver_opt) => {
+            let new_ver = new_ver_opt
+                .unwrap_or(show.queue_version)
+                .max(show.queue_version);
+            commit_outbox_applied(store, show_id, &entry, new_ver)?;
+            Ok(DrainOutcome::Applied {
+                seq: entry.seq,
+                new_queue_version: new_ver,
+            })
+        }
+        Err(ClientError::Unauthorized) => Ok(DrainOutcome::AuthRequired),
+        Err(ClientError::Transport(_)) => {
+            let attempts = bump_outbox_attempts(store, entry.seq)?;
+            Ok(DrainOutcome::OfflineRetryable {
+                seq: entry.seq,
+                attempts,
+                retry_after_secs: None,
+            })
+        }
+        Err(ClientError::Retryable {
+            retry_after_secs, ..
+        }) => {
+            let attempts = bump_outbox_attempts(store, entry.seq)?;
+            Ok(DrainOutcome::OfflineRetryable {
+                seq: entry.seq,
+                attempts,
+                retry_after_secs,
+            })
+        }
+        Err(ClientError::QueueVersionConflict {
+            expected, current, ..
+        }) => handle_version_conflict(store, client, show_id, &event_id, &entry, expected, current),
+        Err(err) => Err(SyncError::Client(err)),
+    }
+}
+
+/// Atomically deletes the applied outbox entry, advances `shows.queue_version`,
+/// re-applies local rank if it was a reorder, and advances subsequent queued offline
+/// outbox rows that were fenced on the same prior version (preventing self-409s).
+fn commit_outbox_applied(
+    store: &mut Store,
+    show_id: i64,
+    entry: &OutboxEntry,
+    new_ver: i64,
+) -> Result<(), SyncError> {
+    let now = now_rfc3339();
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
+        params![entry.seq, show_id],
+    )?;
+    tx.execute(
+        "UPDATE shows SET queue_version = MAX(queue_version, ?1), updated_at = ?2 WHERE id = ?3",
+        params![new_ver, now, show_id],
+    )?;
+    tx.execute(
+        "UPDATE sync_outbox
+         SET expected_queue_version = ?1
+         WHERE show_id = ?2 AND conflict_json IS NULL AND expected_queue_version = ?3",
+        params![new_ver, show_id, entry.expected_queue_version],
+    )?;
+
+    if entry.op_kind == "reorder"
+        && let Ok(p) = serde_json::from_str::<ReorderOutboxPayload>(&entry.payload_json)
+    {
+        for (idx, cid) in p.order.iter().enumerate() {
+            tx.execute(
+                "UPDATE queue_items SET local_rank = ?1, updated_at = ?2
+                 WHERE show_id = ?3 AND cloud_request_id = ?4",
+                params![(idx + 1) as i64, now, show_id, cid],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn execute_outbox_entry(
+    client: &MicupClient,
+    event_id: &str,
+    entry: &OutboxEntry,
+) -> Result<Option<i64>, ClientError> {
+    match entry.op_kind.as_str() {
+        "patch_status" => {
+            let target = entry.target_cloud_id.as_deref().ok_or_else(|| {
+                ClientError::Decode("patch_status outbox row missing target_cloud_id".to_string())
+            })?;
+            let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)
+                .map_err(|e| ClientError::Decode(e.to_string()))?;
+            let patch = RequestStatusPatch {
+                status: p.status,
+                decline_reason: p.decline_reason,
+                played_disc: p.played_disc,
+                played_brand: p.played_brand,
+                performed_at: p.performed_at,
+                expected_queue_version: Some(entry.expected_queue_version),
+            };
+            let res = client.patch_request_status(
+                event_id,
+                target,
+                &patch,
+                Some(&entry.idempotency_key),
+            )?;
+            Ok(res.queue_version)
+        }
+        "reorder" => {
+            let p: ReorderOutboxPayload = serde_json::from_str(&entry.payload_json)
+                .map_err(|e| ClientError::Decode(e.to_string()))?;
+            let res = client.reorder_requests(
+                event_id,
+                &ReorderPayload {
+                    order: p.order,
+                    expected_queue_version: Some(entry.expected_queue_version),
+                },
+                Some(&entry.idempotency_key),
+            )?;
+            Ok(res.queue_version)
+        }
+        "defer" => {
+            let target = entry.target_cloud_id.as_deref().ok_or_else(|| {
+                ClientError::Decode("defer outbox row missing target_cloud_id".to_string())
+            })?;
+            let res = client.defer_request(
+                event_id,
+                target,
+                Some(entry.expected_queue_version),
+                Some(&entry.idempotency_key),
+            )?;
+            Ok(res.queue_version)
+        }
+        other => Err(ClientError::Decode(format!(
+            "unknown outbox op_kind: {other}"
+        ))),
+    }
+}
+
+fn handle_version_conflict(
+    store: &mut Store,
+    client: &MicupClient,
+    show_id: i64,
+    event_id: &str,
+    entry: &OutboxEntry,
+    expected: i64,
+    current: i64,
+) -> Result<DrainOutcome, SyncError> {
+    // 1. Reload authoritative cloud snapshot (no `since`).
+    let authoritative_ver = match poll_and_merge_cloud_queue(store, client, show_id, true)? {
+        PollSyncOutcome::Merged { queue_version, .. }
+        | PollSyncOutcome::Unchanged { queue_version } => queue_version.max(current),
+    };
+
+    // 2. Retire already-satisfied single-item status ops idempotently, or perform <= 1 bounded auto-rebase.
+    if entry.op_kind == "patch_status"
+        && let Some(ref cid) = entry.target_cloud_id
+    {
+        let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)?;
+        let cloud_status: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT status FROM queue_items WHERE show_id = ?1 AND cloud_request_id = ?2",
+                params![show_id, cid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if cloud_status.as_deref() == Some(p.status.as_str()) {
+            store.conn().execute(
+                "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
+                params![entry.seq, show_id],
+            )?;
+            return Ok(DrainOutcome::RetiredIdempotent {
+                seq: entry.seq,
+                current_queue_version: authoritative_ver,
+            });
+        }
+
+        // Bounded auto-rebase (<= 1 retry at authoritative_ver) independent of offline transport attempts.
+        let mut rebased = entry.clone();
+        rebased.expected_queue_version = authoritative_ver;
+        store.conn().execute(
+            "UPDATE sync_outbox SET expected_queue_version = ?1 WHERE seq = ?2 AND show_id = ?3",
+            params![authoritative_ver, entry.seq, show_id],
+        )?;
+        match execute_outbox_entry(client, event_id, &rebased) {
+            Ok(new_ver_opt) => {
+                let final_ver = new_ver_opt
+                    .unwrap_or(authoritative_ver)
+                    .max(authoritative_ver);
+                commit_outbox_applied(store, show_id, &rebased, final_ver)?;
+                return Ok(DrainOutcome::Applied {
+                    seq: entry.seq,
+                    new_queue_version: final_ver,
+                });
+            }
+            Err(ClientError::Unauthorized) => return Ok(DrainOutcome::AuthRequired),
+            Err(ClientError::Transport(_)) => {
+                let attempts = bump_outbox_attempts(store, entry.seq)?;
+                return Ok(DrainOutcome::OfflineRetryable {
+                    seq: entry.seq,
+                    attempts,
+                    retry_after_secs: None,
+                });
+            }
+            Err(ClientError::Retryable {
+                retry_after_secs, ..
+            }) => {
+                let attempts = bump_outbox_attempts(store, entry.seq)?;
+                return Ok(DrainOutcome::OfflineRetryable {
+                    seq: entry.seq,
+                    attempts,
+                    retry_after_secs,
+                });
+            }
+            Err(ClientError::QueueVersionConflict { .. }) => {
+                // Exhausted bounded 1-retry budget; fall through to explicit host choice.
+            }
+            Err(err) => return Err(SyncError::Client(err)),
+        }
+    }
+
+    // 3. Reorder conflicts or exhausted retries pause for explicit 1-click host choice.
+    let conflict_json = serde_json::json!({
+        "expected_queue_version": expected,
+        "current_queue_version": authoritative_ver,
+    })
+    .to_string();
+    store.conn().execute(
+        "UPDATE sync_outbox SET conflict_json = ?1, expected_queue_version = ?2
+         WHERE seq = ?3 AND show_id = ?4",
+        params![conflict_json, authoritative_ver, entry.seq, show_id],
+    )?;
+
+    Ok(DrainOutcome::ConflictRequiresChoice {
+        seq: entry.seq,
+        expected_version: expected,
+        current_version: authoritative_ver,
+    })
+}
+
+/// Applies the KJ's explicit 1-click conflict resolution choice (HC07).
+pub fn resolve_outbox_conflict(
+    store: &mut Store,
+    client: &MicupClient,
+    show_id: i64,
+    seq: i64,
+    choice: ConflictChoice,
+) -> Result<DrainOutcome, SyncError> {
+    match choice {
+        ConflictChoice::AdoptCloudOrder => {
+            let deleted = store.conn().execute(
+                "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
+                params![seq, show_id],
+            )?;
+            if deleted == 0 {
+                return Err(SyncError::OutboxNotFound(seq));
+            }
+            let ver = match poll_and_merge_cloud_queue(store, client, show_id, true)? {
+                PollSyncOutcome::Merged { queue_version, .. }
+                | PollSyncOutcome::Unchanged { queue_version } => queue_version,
+            };
+            Ok(DrainOutcome::RetiredIdempotent {
+                seq,
+                current_queue_version: ver,
+            })
+        }
+        ConflictChoice::ApplyLocalOrderAtCurrentVersion => {
+            let show = require_connected_show(store.conn(), show_id)?;
+            let updated = store.conn().execute(
+                "UPDATE sync_outbox SET conflict_json = NULL, expected_queue_version = ?1
+                 WHERE seq = ?2 AND show_id = ?3",
+                params![show.queue_version, seq, show_id],
+            )?;
+            if updated == 0 {
+                return Err(SyncError::OutboxNotFound(seq));
+            }
+            drain_outbox_once(store, client, show_id)
+        }
+    }
+}
+
+/// External `video_url` handoff helper (US09): validates `http://`/`https://` URL,
+/// ducks Vibe Bus (`ExternalStageActive`), and restores Vibe Bus on completion.
+pub fn start_external_video_handoff(
+    handles: &mut MixerHandles,
+    video_url: &str,
+) -> Result<(), QueueError> {
+    let trimmed = video_url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err(QueueError::InvalidState(
+            "external video_url must use http:// or https://",
+        ));
+    }
+    handles
+        .cmd_tx
+        .push(MixerCommand::StartExternalStage)
+        .map_err(|_| QueueError::InvalidState("audio mixer command queue is full"))?;
+    Ok(())
+}
+
+pub fn finish_external_video_handoff(handles: &mut MixerHandles) -> Result<BusState, QueueError> {
+    handles
+        .cmd_tx
+        .push(MixerCommand::FinishExternalStage)
+        .map_err(|_| QueueError::InvalidState("audio mixer command queue is full"))?;
+    Ok(handles.clock.state())
+}
+
+fn bump_outbox_attempts(store: &Store, seq: i64) -> Result<i64, SyncError> {
+    store.conn().execute(
+        "UPDATE sync_outbox SET attempts = attempts + 1 WHERE seq = ?1",
+        params![seq],
+    )?;
+    let attempts: i64 = store.conn().query_row(
+        "SELECT attempts FROM sync_outbox WHERE seq = ?1",
+        params![seq],
+        |row| row.get(0),
+    )?;
+    Ok(attempts)
+}

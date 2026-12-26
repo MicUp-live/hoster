@@ -1,0 +1,408 @@
+use std::collections::HashSet;
+
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::client::{ClientError, CloudEvent, CloudRequest, MicupClient, PollOutcome};
+pub use crate::queue::connected_ops::{
+    connected_add_walkup_after_stage_lock, connected_call_up_next, connected_complete_item,
+    connected_defer_item, connected_reorder_active, connected_triage_request,
+};
+use crate::queue::get_show;
+use crate::queue::types::{QueueError, ShowMode, ShowRecord, map_show_row, now_rfc3339};
+use crate::store::Store;
+
+/// Stage Lock Buffer size enforced by `micup.live` rotation (HC05).
+pub const STAGE_LOCK_BUFFER_SIZE: usize = 3;
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("queue error: {0}")]
+    Queue(#[from] QueueError),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("client error: {0}")]
+    Client(#[from] ClientError),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("show {0} is not a connected micup.live show")]
+    NotConnectedShow(i64),
+    #[error("outbox entry {0} not found")]
+    OutboxNotFound(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollSyncOutcome {
+    Unchanged { queue_version: i64 },
+    Merged { queue_version: i64, count: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PatchOutboxPayload {
+    pub status: String,
+    #[serde(default)]
+    pub decline_reason: Option<String>,
+    #[serde(default)]
+    pub played_disc: Option<String>,
+    #[serde(default)]
+    pub played_brand: Option<String>,
+    #[serde(default)]
+    pub performed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReorderOutboxPayload {
+    pub order: Vec<String>,
+}
+
+/// Attaches or updates a Connected `micup.live` show in SQLite (`mode = 'connected'`).
+pub fn attach_connected_show(store: &Store, event: &CloudEvent) -> Result<ShowRecord, SyncError> {
+    let now = now_rfc3339();
+    let existing_id: Option<i64> = store
+        .conn()
+        .query_row(
+            "SELECT id FROM shows WHERE mode = 'connected' AND cloud_event_id = ?1",
+            params![event.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let announcement = event.announcement.as_deref().unwrap_or("");
+    let id = if let Some(id) = existing_id {
+        store.conn().execute(
+            "UPDATE shows
+             SET cloud_songbook_id = ?1, join_code = ?2, venue_name = ?3, name = ?4,
+                 status = ?5, rotation_mode = ?6,
+                 queue_version = MAX(queue_version, ?7),
+                 current_round = ?8, announcement = ?9, updated_at = ?10
+             WHERE id = ?11",
+            params![
+                event.songbook_id,
+                event.join_code,
+                event.venue_name,
+                event.name,
+                event.status,
+                event.rotation_mode,
+                event.queue_version,
+                event.current_round,
+                announcement,
+                now,
+                id,
+            ],
+        )?;
+        id
+    } else {
+        store.conn().execute(
+            "INSERT INTO shows (
+                mode, cloud_event_id, cloud_songbook_id, join_code, venue_name,
+                name, status, rotation_mode, queue_version, current_round,
+                announcement, created_at, updated_at
+             ) VALUES ('connected', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                event.id,
+                event.songbook_id,
+                event.join_code,
+                event.venue_name,
+                event.name,
+                event.status,
+                event.rotation_mode,
+                event.queue_version,
+                event.current_round,
+                announcement,
+                now,
+            ],
+        )?;
+        store.conn().last_insert_rowid()
+    };
+
+    Ok(get_show(store, id)?)
+}
+
+pub fn connected_pause_show(
+    store: &Store,
+    client: &MicupClient,
+    show_id: i64,
+) -> Result<ShowRecord, SyncError> {
+    let show = require_connected_show(store.conn(), show_id)?;
+    let event_id = show
+        .cloud_event_id
+        .as_deref()
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+    client.pause_event(event_id)?;
+    store.conn().execute(
+        "UPDATE shows SET status = 'paused', updated_at = ?1 WHERE id = ?2",
+        params![now_rfc3339(), show_id],
+    )?;
+    Ok(get_show(store, show_id)?)
+}
+
+pub fn connected_resume_show(
+    store: &Store,
+    client: &MicupClient,
+    show_id: i64,
+) -> Result<ShowRecord, SyncError> {
+    let show = require_connected_show(store.conn(), show_id)?;
+    let event_id = show
+        .cloud_event_id
+        .as_deref()
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+    client.resume_event(event_id)?;
+    store.conn().execute(
+        "UPDATE shows SET status = 'active', updated_at = ?1 WHERE id = ?2",
+        params![now_rfc3339(), show_id],
+    )?;
+    Ok(get_show(store, show_id)?)
+}
+
+pub fn connected_end_show(
+    store: &Store,
+    client: &MicupClient,
+    show_id: i64,
+) -> Result<ShowRecord, SyncError> {
+    let show = require_connected_show(store.conn(), show_id)?;
+    let event_id = show
+        .cloud_event_id
+        .as_deref()
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+    let sb_id = show
+        .cloud_songbook_id
+        .as_deref()
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+    client.end_event(sb_id, event_id)?;
+    store.conn().execute(
+        "UPDATE shows SET status = 'ended', updated_at = ?1 WHERE id = ?2",
+        params![now_rfc3339(), show_id],
+    )?;
+    Ok(get_show(store, show_id)?)
+}
+
+/// Conditional poll (`?since=queue_version`) merging authoritative cloud queue state
+/// into SQLite while preserving items with unpushed local outbox mutations (HC05, HC07).
+pub fn poll_and_merge_cloud_queue(
+    store: &mut Store,
+    client: &MicupClient,
+    show_id: i64,
+    force_full: bool,
+) -> Result<PollSyncOutcome, SyncError> {
+    let show = require_connected_show(store.conn(), show_id)?;
+    let event_id = show
+        .cloud_event_id
+        .as_deref()
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+    let since = if force_full {
+        None
+    } else {
+        Some(show.queue_version)
+    };
+
+    match client.poll_host_requests(event_id, since)? {
+        PollOutcome::Unchanged { queue_version } => {
+            if queue_version > show.queue_version {
+                store.conn().execute(
+                    "UPDATE shows SET queue_version = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![queue_version, now_rfc3339(), show_id],
+                )?;
+            }
+            Ok(PollSyncOutcome::Unchanged {
+                queue_version: queue_version.max(show.queue_version),
+            })
+        }
+        PollOutcome::Updated {
+            queue_version,
+            body,
+        } => {
+            let effective_ver = queue_version
+                .max(body.queue_version)
+                .max(show.queue_version);
+            let count = merge_cloud_requests(
+                store,
+                show_id,
+                effective_ver,
+                body.current_round,
+                &body.requests,
+                force_full,
+            )?;
+            Ok(PollSyncOutcome::Merged {
+                queue_version: effective_ver,
+                count,
+            })
+        }
+    }
+}
+
+fn merge_cloud_requests(
+    store: &mut Store,
+    show_id: i64,
+    queue_version: i64,
+    current_round: i64,
+    requests: &[CloudRequest],
+    overwrite_pending: bool,
+) -> Result<usize, SyncError> {
+    let now = now_rfc3339();
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let pending_cloud_ids: HashSet<String> = if overwrite_pending {
+        HashSet::new()
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT target_cloud_id FROM sync_outbox
+             WHERE show_id = ?1 AND target_cloud_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![show_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<HashSet<_>, _>>()?
+    };
+
+    for req in requests {
+        if pending_cloud_ids.contains(&req.id) {
+            continue;
+        }
+        let existing: Option<(i64, Option<i64>, String)> = tx
+            .query_row(
+                "SELECT id, track_id, song_id FROM queue_items WHERE show_id = ?1 AND cloud_request_id = ?2",
+                params![show_id, req.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let incoming_song_id = req.song_id.as_deref().unwrap_or("");
+        let resolved_track_id = if let Some((_, Some(local_override), ref prev_sid)) = existing
+            && prev_sid == incoming_song_id
+        {
+            Some(local_override)
+        } else if !incoming_song_id.is_empty() {
+            resolve_preferred_track_id(&tx, incoming_song_id)?
+        } else {
+            None
+        };
+
+        let notes = req.notes.as_deref().unwrap_or("");
+        let decline = req.decline_reason.as_deref().unwrap_or("");
+        let video_url = req.video_url.as_deref().unwrap_or("");
+        let played_disc = req.played_disc.as_deref().unwrap_or("");
+        let played_brand = req.played_brand.as_deref().unwrap_or("");
+
+        if let Some((local_id, _, _)) = existing {
+            tx.execute(
+                "UPDATE queue_items
+                 SET singer_name = ?1, track_id = ?2, song_id = ?3, song_title = ?4,
+                     song_artist = ?5, video_url = ?6, key_change = ?7, notes = ?8,
+                     decline_reason = ?9, played_disc = ?10, played_brand = ?11,
+                     status = ?12, local_rank = ?13, round = ?14, singer_turn = ?15,
+                     updated_at = ?16, performed_at = COALESCE(?17, performed_at)
+                 WHERE id = ?18",
+                params![
+                    req.singer_name,
+                    resolved_track_id,
+                    incoming_song_id,
+                    req.song_title,
+                    req.song_artist,
+                    video_url,
+                    i64::from(req.key_change.clamp(-6, 6)),
+                    notes,
+                    decline,
+                    played_disc,
+                    played_brand,
+                    req.status,
+                    req.rank,
+                    req.round,
+                    req.singer_turn,
+                    now,
+                    req.performed_at,
+                    local_id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO queue_items (
+                    show_id, cloud_request_id, singer_name, track_id, song_id,
+                    song_title, song_artist, video_url, key_change, notes,
+                    decline_reason, played_disc, played_brand, status, local_rank,
+                    round, singer_turn, created_at, updated_at, performed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                params![
+                    show_id,
+                    req.id,
+                    req.singer_name,
+                    resolved_track_id,
+                    incoming_song_id,
+                    req.song_title,
+                    req.song_artist,
+                    video_url,
+                    i64::from(req.key_change.clamp(-6, 6)),
+                    notes,
+                    decline,
+                    played_disc,
+                    played_brand,
+                    req.status,
+                    req.rank,
+                    req.round,
+                    req.singer_turn,
+                    req.created_at,
+                    now,
+                    req.performed_at,
+                ],
+            )?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE shows
+         SET queue_version = MAX(queue_version, ?1), current_round = ?2, updated_at = ?3
+         WHERE id = ?4",
+        params![queue_version, current_round, now, show_id],
+    )?;
+    tx.commit()?;
+    Ok(requests.len())
+}
+
+fn resolve_preferred_track_id(
+    conn: &rusqlite::Connection,
+    song_id: &str,
+) -> Result<Option<i64>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT t.id
+         FROM tracks t
+         LEFT JOIN brand_preferences bp ON LOWER(t.brand) = LOWER(bp.brand)
+         WHERE t.song_id = ?1 AND t.is_available = 1
+         ORDER BY COALESCE(bp.priority, 999999) ASC, t.id ASC
+         LIMIT 1",
+        params![song_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub(crate) fn require_connected_show(
+    conn: &rusqlite::Connection,
+    show_id: i64,
+) -> Result<ShowRecord, SyncError> {
+    let show = conn
+        .query_row(
+            "SELECT id, mode, cloud_event_id, cloud_songbook_id, join_code,
+                    venue_name, name, status, rotation_mode, queue_version,
+                    current_round, announcement, created_at, updated_at
+             FROM shows WHERE id = ?1",
+            params![show_id],
+            map_show_row,
+        )
+        .optional()?
+        .ok_or(QueueError::ShowNotFound(show_id))?;
+    if show.mode != ShowMode::Connected {
+        return Err(SyncError::NotConnectedShow(show_id));
+    }
+    Ok(show)
+}
+
+pub(crate) fn require_mutable_connected_show(
+    conn: &rusqlite::Connection,
+    show_id: i64,
+) -> Result<ShowRecord, SyncError> {
+    let show = require_connected_show(conn, show_id)?;
+    if show.status == "ended" {
+        return Err(QueueError::InvalidState("cannot mutate an ended connected show").into());
+    }
+    Ok(show)
+}

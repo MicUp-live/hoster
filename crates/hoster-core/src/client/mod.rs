@@ -223,6 +223,19 @@ impl MicupClient {
         decode_json_response(resp)
     }
 
+    pub fn end_event(
+        &self,
+        songbook_id: &str,
+        event_id: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        let url = format!(
+            "{}/songbooks/{songbook_id}/events/{event_id}/end",
+            self.base_url
+        );
+        let resp = self.send_authed(self.http.post(&url))?;
+        decode_json_response(resp)
+    }
+
     pub fn list_songbooks(&self) -> Result<SongbooksListResponse, ClientError> {
         let url = format!("{}/songbooks", self.base_url);
         let resp = self.send_authed(self.http.get(&url))?;

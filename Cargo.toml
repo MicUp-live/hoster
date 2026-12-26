@@ -28,6 +28,7 @@ sha2 = "0.10"
 symphonia = { version = "0.5", features = ["mp3", "ogg", "vorbis", "wav", "flac", "aac", "isomp4", "pcm"] }
 tempfile = "3"
 thiserror = "2.0"
+uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 zeroize = { version = "1.8", features = ["derive"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -112,7 +112,7 @@
 
 ---
 
-### [ ] W07 — Connected Live Show Sync, Offline Outbox & `409` Reconciliation
+### [x] W07 — Connected Live Show Sync, Offline Outbox & `409` Reconciliation
 - **Covers:** `US07`, `US08`, `US09`, `HC05`, `HC07`, `HC10`
 - **Deliverables:**
   - Connected show lifecycle in `hoster_core::queue`: list/attach/create/pause/resume/restart/end `micup.live` events, update show announcements and policies.
@@ -125,7 +125,7 @@
   - Crash-mid-outbox restart test verifying zero duplicate cloud mutations on reboot (`HC10`).
   - External `video_url` handoff dual-bus duck/restore state test (`US09`).
 - **Verification:** `mise run check`
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 24/24 contract tests including `us07_us08_hc07_connected_sync_wifi_blackout_idempotent_replay_and_409_reconcile` and `hc10_crash_mid_outbox_preserves_idempotency_key_and_us09_external_video_ducks_vibe`; `check:fitness` clean; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all High/Medium/Low findings resolved (`queue/sync.rs` split with `queue/outbox.rs` well under 600 lines, multi-entry offline version-fence advancement, bounded 409 auto-rebase separated from offline retries, `connected_defer_item` & connected show lifecycle, local rank restoration on `ApplyLocalOrderAtCurrentVersion`, and `http(s)://` URL validation).
 
 ---
 
