@@ -42,57 +42,25 @@ pub fn enumerate_monitors(app: &AppHandle) -> Vec<MonitorDescriptor> {
         .collect()
 }
 
-fn is_window_on_monitor(win: &tauri::WebviewWindow, target: &MonitorDescriptor) -> bool {
-    let Ok(Some(cur)) = win.current_monitor() else {
-        return false;
-    };
-    let pos = cur.position();
-    if cur.name().is_some_and(|n| n == &target.name) {
-        return true;
-    }
-    pos.x == target.x && pos.y == target.y
-}
-
-/// Applies `StageDisplayManager`'s status to the isolated `stage` WebView window.
-/// Shows the window BEFORE moving (required on GTK/X11/Wayland) and verifies the window
-/// actually landed on the target monitor before entering borderless fullscreen so Wayland
-/// compositors can NEVER trap the user's primary monitor (US05, HC04).
+/// Applies `StageDisplayManager`'s status to the `stage` WebView as a normal,
+/// movable, decorated OS window (never auto-forcing fullscreen). Users drag it
+/// to any display and press `F11` or double-click to enter/exit fullscreen.
 pub fn apply_stage_window_binding(app: &AppHandle, manager: &StageDisplayManager) {
     let Some(win) = app.get_webview_window("stage") else {
         return;
     };
     match manager.status() {
         DisplayStatus::Attached { monitor } => {
-            let target = monitor.clone();
-            let _ = win.set_fullscreen(false);
-            let _ = win.set_decorations(true);
-            let _ = win.set_cursor_visible(true);
-            let _ = win.show();
-            let _ = win.set_position(PhysicalPosition::new(target.x, target.y));
-            let _ = win.set_size(PhysicalSize::new(target.width, target.height));
-
-            // Wait briefly off-thread for the WM to complete the cross-monitor move, then
-            // only fullscreen if the window actually landed on the target monitor.
-            let win_clone = win.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(120));
-                if is_window_on_monitor(&win_clone, &target) {
-                    let _ = win_clone.set_decorations(false);
-                    let _ = win_clone.set_cursor_visible(false);
-                    let _ = win_clone.set_fullscreen(true);
-                } else {
-                    // Wayland or strict WM blocked programmatic cross-monitor move:
-                    // keep it movable & decorated so the user can drag it to the Stage TV
-                    // and press F11 (or double-click) to fullscreen it there.
-                    let _ = win_clone.set_fullscreen(false);
-                    let _ = win_clone.set_decorations(true);
-                    let _ = win_clone.set_cursor_visible(true);
-                    let _ = win_clone.set_size(PhysicalSize::new(960, 540));
-                }
-            });
+            if !win.is_fullscreen().unwrap_or(false) {
+                let _ = win.set_decorations(true);
+                let _ = win.set_cursor_visible(true);
+                let _ = win.show();
+                let _ = win.set_position(PhysicalPosition::new(monitor.x + 40, monitor.y + 40));
+            }
         }
         DisplayStatus::Detached { .. } => {
             let _ = win.set_fullscreen(false);
+            let _ = win.set_decorations(true);
             let _ = win.set_cursor_visible(true);
             let _ = win.hide();
         }
@@ -110,14 +78,12 @@ pub fn toggle_stage_fullscreen(app: &AppHandle) {
         let _ = win.set_decorations(true);
         let _ = win.set_cursor_visible(true);
     } else {
-        let _ = win.set_decorations(false);
         let _ = win.set_cursor_visible(false);
         let _ = win.set_fullscreen(true);
     }
 }
 
-/// Escape hatch on the Stage window (`Escape` key): exits fullscreen (restoring titlebar/cursor),
-/// or hides the Stage window if already windowed.
+/// Exits fullscreen on the Stage window (`Escape` key), returning it to a normal movable window.
 pub fn escape_stage_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("stage") else {
         return;
@@ -126,14 +92,10 @@ pub fn escape_stage_window(app: &AppHandle) {
         let _ = win.set_fullscreen(false);
         let _ = win.set_decorations(true);
         let _ = win.set_cursor_visible(true);
-    } else {
-        let _ = win.set_cursor_visible(true);
-        let _ = win.hide();
     }
 }
 
-/// Opens or hides the Stage window in movable windowed mode (for OBS/splitters, Wayland drag-to-TV,
-/// or single-monitor setups, US05).
+/// Shows or hides the Stage window as a normal movable window (1280x720).
 pub fn set_stage_capture_window(app: &AppHandle, open: bool) {
     let Some(win) = app.get_webview_window("stage") else {
         return;
@@ -146,6 +108,7 @@ pub fn set_stage_capture_window(app: &AppHandle, open: bool) {
         let _ = win.show();
     } else {
         let _ = win.set_fullscreen(false);
+        let _ = win.set_decorations(true);
         let _ = win.set_cursor_visible(true);
         let _ = win.hide();
     }

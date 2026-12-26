@@ -155,6 +155,17 @@ pub fn run() {
             });
 
             let handle = app.handle().clone();
+            if let Some(stage_win) = app.get_webview_window("stage") {
+                let stage_ref = stage_win.clone();
+                stage_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = stage_ref.set_fullscreen(false);
+                        let _ = stage_ref.set_cursor_visible(true);
+                        let _ = stage_ref.hide();
+                    }
+                });
+            }
             monitors::reconcile_and_sync(&handle, true);
             monitors::spawn_hotplug_watcher(handle.clone());
             cloud::spawn_sync_loop(handle, db_path, sync_auth_reset);

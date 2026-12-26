@@ -28,7 +28,7 @@
         "width": 1280,
         "height": 720,
         "visible": false,
-        "decorations": false,
+        "decorations": true,
         "resizable": true
       }
     ],
