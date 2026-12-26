@@ -1,15 +1,20 @@
 pub mod cloud;
+pub mod cloud_extra;
 pub mod commands;
 pub mod keyring;
+pub mod library_runtime;
 pub mod monitors;
 pub mod playback;
+pub mod playback_stage;
 pub mod playback_vibe;
 pub mod protocol;
 pub mod transport_commands;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, mpsc};
 
+use hoster_core::audio::mixer::{MixerConfig, OutputRouting};
 use hoster_core::control::{BoothActionDispatcher, MidiControllerListener};
 use hoster_core::library::search::SearchIndex;
 use hoster_core::profile::CustomizationProfile;
@@ -29,6 +34,8 @@ pub struct ShellState {
     pub transport: Mutex<TransportState>,
     pub playback: PlaybackRuntime,
     pub dispatcher: Arc<BoothActionDispatcher>,
+    pub watcher_reload_tx: mpsc::Sender<()>,
+    pub sync_auth_reset: Arc<AtomicBool>,
     pub _midi_listener: Mutex<Option<MidiControllerListener>>,
 }
 
@@ -53,6 +60,39 @@ pub fn run() {
             let brands = store.list_brand_preferences().unwrap_or_default();
             let search_index = SearchIndex::build(tracks, &brands);
 
+            let saved_audio_dev = store
+                .get_setting("audio_output_device")
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<String>(&v).ok())
+                .filter(|s| !s.trim().is_empty());
+            let saved_routing_str = store
+                .get_setting("audio_routing")
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<String>(&v).ok())
+                .unwrap_or_else(|| "unified_stereo".to_string());
+            let saved_vibe_db = store
+                .get_setting("vibe_intermission_db")
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<f32>(&v).ok())
+                .unwrap_or(profile.transitions.vibe_intermission_db)
+                .clamp(-30.0, 0.0);
+            let saved_vibe = store.load_latest_vibe_source().ok().flatten();
+
+            let initial_mixer_cfg = MixerConfig {
+                fade_to_stage_ms: profile.transitions.fade_to_stage_ms,
+                fade_to_vibe_ms: profile.transitions.fade_to_vibe_ms,
+                vibe_intermission_db: saved_vibe_db,
+                routing: if saved_routing_str == "split_four_channel" {
+                    OutputRouting::SplitFourChannel
+                } else {
+                    OutputRouting::UnifiedStereo
+                },
+                ..MixerConfig::default()
+            };
+
             let midi_handle = app.handle().clone();
             let midi_listener = MidiControllerListener::connect_all(
                 Arc::clone(&dispatcher),
@@ -62,25 +102,62 @@ pub fn run() {
             )
             .ok();
 
-            let playback =
-                PlaybackRuntime::start(app.handle().clone(), Arc::clone(&media_registry));
+            let playback = PlaybackRuntime::start(
+                app.handle().clone(),
+                Arc::clone(&media_registry),
+                db_path.clone(),
+                saved_audio_dev.clone(),
+                initial_mixer_cfg,
+            );
+            let mut initial_transport = TransportState {
+                vibe_intermission_db: saved_vibe_db,
+                audio_device: saved_audio_dev,
+                audio_routing: saved_routing_str,
+                ..TransportState::default()
+            };
+            if let Some((folder, shuffle, cursor)) = saved_vibe {
+                initial_transport.vibe_shuffle = shuffle;
+                let p = PathBuf::from(&folder);
+                if p.is_dir() {
+                    playback.load_vibe_folder(p, shuffle, cursor);
+                }
+            }
+
+            let saved_stage_monitor = store
+                .get_setting("preferred_stage_monitor")
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<String>(&v).ok())
+                .filter(|s| !s.trim().is_empty());
+
+            let sync_auth_reset = Arc::new(AtomicBool::new(false));
+            let watcher_reload_tx =
+                library_runtime::spawn_library_watcher(app.handle().clone(), db_path.clone());
+
+            let mut display_mgr = StageDisplayManager::new();
+            if let Some(mon_id) = saved_stage_monitor {
+                let avail = monitors::enumerate_monitors(app.handle());
+                display_mgr.assign_monitor(mon_id, &avail);
+            }
 
             app.manage(ShellState {
                 db_path: db_path.clone(),
                 store: Mutex::new(store),
                 search_index: Mutex::new(search_index),
                 media_registry,
-                display_manager: Mutex::new(StageDisplayManager::new()),
-                transport: Mutex::new(TransportState::default()),
+                display_manager: Mutex::new(display_mgr),
+                transport: Mutex::new(initial_transport),
                 playback,
                 dispatcher,
+                watcher_reload_tx,
+                sync_auth_reset: Arc::clone(&sync_auth_reset),
                 _midi_listener: Mutex::new(midi_listener),
             });
 
             let handle = app.handle().clone();
             monitors::reconcile_and_sync(&handle, true);
             monitors::spawn_hotplug_watcher(handle.clone());
-            cloud::spawn_sync_loop(handle, db_path);
+            cloud::spawn_sync_loop(handle, db_path, sync_auth_reset);
             Ok(())
         })
         .register_uri_scheme_protocol("stage-media", move |_ctx, request| {
@@ -93,6 +170,10 @@ pub fn run() {
             transport_commands::clear_pat,
             transport_commands::list_stage_monitors,
             transport_commands::assign_stage_monitor,
+            transport_commands::toggle_stage_capture_window_cmd,
+            transport_commands::get_stage_projection_cmd,
+            transport_commands::edit_queue_item_cmd,
+            transport_commands::list_track_versions_cmd,
             commands::get_booth_snapshot,
             commands::create_offline_show_cmd,
             commands::set_show_status_cmd,
@@ -106,15 +187,25 @@ pub fn run() {
             commands::update_queue_item_key_cmd,
             commands::swap_queue_item_version_cmd,
             commands::requeue_from_history_cmd,
-            commands::search_library_cmd,
-            commands::scan_library_root_cmd,
-            commands::set_brand_preferences_cmd,
+            library_runtime::search_library_cmd,
+            library_runtime::scan_library_root_cmd,
+            library_runtime::remove_library_root_cmd,
+            library_runtime::pick_folder_cmd,
+            library_runtime::set_brand_preferences_cmd,
             transport_commands::set_tempo_cmd,
+            transport_commands::seek_stage_cmd,
+            transport_commands::list_audio_devices_cmd,
+            transport_commands::set_audio_output_cmd,
             transport_commands::load_vibe_folder_cmd,
+            transport_commands::set_vibe_trim_cmd,
+            transport_commands::set_vibe_shuffle_cmd,
             transport_commands::dispatch_booth_action_cmd,
             cloud::list_cloud_events_cmd,
             cloud::attach_cloud_event_cmd,
             cloud::create_cloud_event_cmd,
+            cloud_extra::validate_pat_cmd,
+            cloud_extra::restart_cloud_event_cmd,
+            cloud_extra::pull_songbook_cmd,
             cloud::cloud_triage_request_cmd,
             cloud::resolve_queue_conflict_cmd,
             cloud::list_cloud_songbooks_cmd,

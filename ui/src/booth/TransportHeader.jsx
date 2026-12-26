@@ -11,28 +11,55 @@ export function TransportHeader({
   transport,
   activeSinger,
   displayStatus,
+  stageProjection = null,
   monitors,
+  audioDevices = [],
   onAction,
+  onToggleCaptureWindow,
   onSetTempo,
+  onSeekStage,
+  onSetAudioOutput,
   onLoadVibeFolder,
+  onSetVibeTrim,
+  onSetVibeShuffle,
+  onPickFolder,
   onSelectMonitor,
   onOpenWalkup,
   onOpenSync,
   patConfigured,
   outboxPending,
+  syncHealth = null,
 }) {
   const [vibeOpen, setVibeOpen] = useState(false)
   const [vibeDraft, setVibeDraft] = useState('')
+  const [captureOpen, setCaptureOpen] = useState(false)
 
   const keyChange = activeSinger?.key_change ?? 0
   const keyLabel = keyChange > 0 ? `+${keyChange}` : `${keyChange}`
   const tempoRatio = transport.tempo_ratio ?? 1.0
   const attached = displayStatus?.status === 'attached'
   const currentMonitorId = attached ? displayStatus.monitor?.id : ''
+  const durationMs = transport.duration_ms ?? 0
   const pct =
-    transport.duration_ms > 0
-      ? Math.min(100, Math.round((transport.audio_pts_ms / transport.duration_ms) * 100))
+    durationMs > 0
+      ? Math.min(100, Math.round((transport.audio_pts_ms / durationMs) * 100))
       : 0
+  const leadPct =
+    durationMs > 0 && transport.cue?.lead_in_ms > 0
+      ? Math.min(100, (transport.cue.lead_in_ms / durationMs) * 100)
+      : 0
+  const tailPct =
+    durationMs > 0 && transport.cue?.tail_out_ms > 0 && transport.cue.tail_out_ms < durationMs
+      ? Math.min(100, (transport.cue.tail_out_ms / durationMs) * 100)
+      : 0
+  const peaks = transport.cue?.waveform_peaks ?? []
+
+  const handleWaveformClick = (e) => {
+    if (!durationMs || !onSeekStage) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    onSeekStage(Math.round(frac * durationMs))
+  }
 
   const handleVibeSubmit = (e) => {
     e.preventDefault()
@@ -146,10 +173,16 @@ export function TransportHeader({
         </div>
 
         <div class="transport-stage-vibe">
-          <label class="monitor-select-wrap">
+          <div class="stage-confidence-pill" aria-label="Stage Display Confidence Preview">
             <span class={attached ? 'status-chip status-chip--live' : 'status-chip status-chip--warn'}>
-              {attached ? 'Stage TV Attached' : 'Stage TV Detached'}
+              {attached ? 'Stage TV Attached' : captureOpen ? 'Stage Capture' : 'Stage Detached'}
             </span>
+            <span class="mono-pill">
+              TV: {stageProjection?.scene ?? transport.scene}
+              {stageProjection?.on_stage ? ` · ${stageProjection.on_stage.singer_name}` : ''}
+            </span>
+          </div>
+          <label class="monitor-select-wrap">
             <select
               class="field-select"
               aria-label="Stage monitor"
@@ -164,6 +197,19 @@ export function TransportHeader({
               ))}
             </select>
           </label>
+          {onToggleCaptureWindow && (
+            <button
+              type="button"
+              class="btn btn--sm"
+              onClick={() => {
+                const next = !captureOpen
+                setCaptureOpen(next)
+                onToggleCaptureWindow(next)
+              }}
+            >
+              {captureOpen ? 'Hide Stage Win' : 'Stage Window'}
+            </button>
+          )}
 
           <button
             type="button"
@@ -185,44 +231,160 @@ export function TransportHeader({
             class="btn btn--sm"
             onClick={() => setVibeOpen((v) => !v)}
           >
-            Vibe Folder
+            Audio &amp; Vibe
           </button>
 
           <button type="button" class="btn btn--sm" onClick={onOpenSync}>
-            {patConfigured
-              ? outboxPending > 0
-                ? `micup.live (${outboxPending} queued)`
-                : 'micup.live'
-              : 'Connect micup.live'}
+            {!patConfigured
+              ? 'Connect micup.live'
+              : syncHealth?.status === 'offline'
+                ? `Offline — Queuing Sync (${outboxPending})`
+                : syncHealth?.status === 'auth_error' || syncHealth?.status === 'scope_error'
+                  ? 'micup.live Auth Error'
+                  : outboxPending > 0
+                    ? `micup.live (${outboxPending} queued)`
+                    : 'micup.live'}
           </button>
         </div>
       </div>
 
       {vibeOpen && (
-        <form class="inline-form" onSubmit={handleVibeSubmit}>
-          <label for="vibe-folder-input" class="sr-only">
-            Vibe intermission music folder path
-          </label>
-          <input
-            id="vibe-folder-input"
-            class="field-input"
-            type="text"
-            placeholder="/path/to/intermission-music-folder"
-            value={vibeDraft}
-            onInput={(e) => setVibeDraft(e.currentTarget.value)}
-          />
-          <button type="submit" class="btn btn--accent btn--sm">
-            Load Vibe Folder
-          </button>
-        </form>
+        <div class="audio-vibe-panel">
+          <form class="inline-form" onSubmit={handleVibeSubmit}>
+            <label for="vibe-folder-input" class="sr-only">
+              Vibe intermission music folder path
+            </label>
+            <input
+              id="vibe-folder-input"
+              class="field-input"
+              type="text"
+              placeholder="/path/to/intermission-music-folder"
+              value={vibeDraft}
+              onInput={(e) => setVibeDraft(e.currentTarget.value)}
+            />
+            {onPickFolder && (
+              <button
+                type="button"
+                class="btn btn--sm"
+                onClick={async () => {
+                  const picked = await onPickFolder('Select Vibe Intermission Music Folder').catch(
+                    () => null
+                  )
+                  if (picked) {
+                    setVibeDraft(picked)
+                    onLoadVibeFolder(picked)
+                    setVibeOpen(false)
+                  }
+                }}
+              >
+                Browse…
+              </button>
+            )}
+            <button type="submit" class="btn btn--accent btn--sm">
+              Load Vibe Folder
+            </button>
+            <button
+              type="button"
+              class="btn btn--sm"
+              onClick={() => onSetVibeShuffle?.(!transport.vibe_shuffle)}
+            >
+              Shuffle: {transport.vibe_shuffle ? 'On' : 'Off'}
+            </button>
+            <label class="dsp-group">
+              <span class="dsp-label">TRIM {Math.round(transport.vibe_intermission_db ?? -6)}dB</span>
+              <input
+                type="range"
+                min="-30"
+                max="0"
+                step="1"
+                aria-label="Vibe intermission volume trim dB"
+                value={transport.vibe_intermission_db ?? -6}
+                onInput={(e) => onSetVibeTrim?.(Number(e.currentTarget.value))}
+              />
+            </label>
+          </form>
+
+          <div class="inline-form">
+            <select
+              class="field-select"
+              aria-label="Audio output device"
+              value={transport.audio_device ?? ''}
+              onChange={(e) =>
+                onSetAudioOutput?.(e.currentTarget.value || null, transport.audio_routing ?? 'unified_stereo')
+              }
+            >
+              <option value="">Default System Audio Output</option>
+              {audioDevices.map((d) => (
+                <option key={d.name} value={d.name}>
+                  {d.name} ({d.max_channels} ch)
+                </option>
+              ))}
+            </select>
+            <select
+              class="field-select"
+              aria-label="Audio output routing"
+              value={transport.audio_routing ?? 'unified_stereo'}
+              onChange={(e) =>
+                onSetAudioOutput?.(transport.audio_device ?? null, e.currentTarget.value)
+              }
+            >
+              <option value="unified_stereo">Unified Stereo (Ch 1/2)</option>
+              <option value="split_four_channel">Split 4-Ch (Stage 1/2 · Vibe 3/4)</option>
+            </select>
+          </div>
+        </div>
       )}
 
       <div class="waveform-strip" aria-label="Track cue overview">
         <span class="cue-marker cue-marker--lead">{formatTime(transport.audio_pts_ms)}</span>
-        <div class="waveform-track">
+        <div
+          class="waveform-track"
+          role="slider"
+          aria-label="Seek stage playback"
+          aria-valuemin={0}
+          aria-valuemax={durationMs}
+          aria-valuenow={transport.audio_pts_ms}
+          tabIndex={0}
+          onClick={handleWaveformClick}
+          onKeyDown={(e) => {
+            if (!durationMs || !onSeekStage) return
+            if (e.key === 'ArrowRight') {
+              e.preventDefault()
+              onSeekStage(Math.min(durationMs, (transport.audio_pts_ms ?? 0) + 5000))
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault()
+              onSeekStage(Math.max(0, (transport.audio_pts_ms ?? 0) - 5000))
+            }
+          }}
+        >
+          {peaks.length > 0 && (
+            <div class="waveform-bars" aria-hidden="true">
+              {peaks.map((amp, i) => (
+                <span
+                  key={i}
+                  class="waveform-bar"
+                  style={{ height: `${Math.max(12, amp)}%` }}
+                />
+              ))}
+            </div>
+          )}
           <div class="waveform-playhead" style={{ width: `${pct}%` }} />
+          {leadPct > 0 && (
+            <span
+              class="waveform-cue waveform-cue--lead"
+              title={`Lead-in cue: ${formatTime(transport.cue.lead_in_ms)}`}
+              style={{ left: `${leadPct}%` }}
+            />
+          )}
+          {tailPct > 0 && (
+            <span
+              class="waveform-cue waveform-cue--tail"
+              title={`Tail-out cue: ${formatTime(transport.cue.tail_out_ms)}`}
+              style={{ left: `${tailPct}%` }}
+            />
+          )}
         </div>
-        <span class="cue-marker cue-marker--tail">{formatTime(transport.duration_ms)}</span>
+        <span class="cue-marker cue-marker--tail">{formatTime(durationMs)}</span>
       </div>
     </header>
   )

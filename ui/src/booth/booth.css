@@ -55,6 +55,12 @@
   gap: var(--space-2);
 }
 
+.stage-confidence-pill {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .dsp-label {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -72,18 +78,61 @@
   border-radius: var(--radius-card);
 }
 
+.audio-vibe-panel {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--color-surface-alt);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+}
+
 .waveform-track {
   position: relative;
-  height: 10px;
+  height: 28px;
   background-color: var(--color-bg);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-btn);
   overflow: hidden;
+  cursor: pointer;
+}
+
+.waveform-bars {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px 0;
+}
+
+.waveform-bar {
+  flex: 1;
+  background-color: var(--color-border-strong);
+  border-radius: 1px;
 }
 
 .waveform-playhead {
-  width: 24%;
+  position: relative;
   height: 100%;
-  background-color: var(--color-accent);
+  background-color: var(--color-accent-tint-strong);
+  border-right: var(--border-width) solid var(--color-accent);
+  pointer-events: none;
+}
+
+.waveform-cue {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  pointer-events: none;
+}
+
+.waveform-cue--lead {
+  background-color: var(--color-go);
+}
+
+.waveform-cue--tail {
+  background-color: var(--color-warning);
 }
 
 .cue-marker {

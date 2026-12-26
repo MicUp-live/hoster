@@ -52,6 +52,7 @@ pub enum MixerCommand {
     SetVibeIntermissionDb(f32),
     SetTempoRatio(f32),
     ResetStageClock,
+    SeekStagePtsMs(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -413,6 +414,12 @@ impl RealtimeMixer {
                 MixerCommand::ResetStageClock => {
                     self.audio_pts_ns_f64 = 0.0;
                     self.visual_pts_ns_f64 = 0.0;
+                }
+                MixerCommand::SeekStagePtsMs(target_ms) => {
+                    while self.stage_rx.pop().is_ok() {}
+                    let ns = (target_ms as f64) * 1_000_000.0;
+                    self.audio_pts_ns_f64 = ns;
+                    self.visual_pts_ns_f64 = ns;
                 }
             }
         }

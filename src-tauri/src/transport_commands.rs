@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use hoster_core::audio::dsp::MultiplexMode;
-use hoster_core::audio::mixer::MixerCommand;
+use hoster_core::audio::mixer::{MixerCommand, MixerConfig, OutputRouting};
+use hoster_core::audio::output::{AudioDeviceInfo, list_output_devices};
 use hoster_core::client::SecretToken;
 use hoster_core::profile::BoothAction;
 use hoster_core::queue::connected_ops::{
@@ -11,13 +12,14 @@ use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode};
 use hoster_core::queue::{
     call_to_stage, complete_item, defer_three, edit_queue_item, list_active_queue, recover_session,
 };
-use hoster_core::stage::{DisplayStatus, MonitorDescriptor, StageScene};
+use hoster_core::stage::{DisplayStatus, MonitorDescriptor, StageProjection, StageScene};
 use hoster_core::store::Store;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::commands::{
-    TransportState, build_and_emit_projection, find_track_for_item, require_booth,
-    resolve_played_disc_brand,
+    TransportState, build_and_emit_projection, build_projection, find_track_for_item,
+    require_booth, resolve_played_disc_brand,
 };
 use crate::playback::StageTrackLoad;
 use crate::{ShellState, keyring, monitors};
@@ -29,9 +31,17 @@ pub fn has_pat_configured(window: WebviewWindow) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub fn save_pat(window: WebviewWindow, pat: String) -> Result<(), String> {
+pub fn save_pat(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    pat: String,
+) -> Result<(), String> {
     require_booth(&window)?;
-    keyring::save_pat(&SecretToken::new(pat)).map_err(|e| e.to_string())
+    keyring::save_pat(&SecretToken::new(pat)).map_err(|e| e.to_string())?;
+    state
+        .sync_auth_reset
+        .store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 #[tauri::command]
@@ -58,6 +68,12 @@ pub fn assign_stage_monitor(
 ) -> Result<DisplayStatus, String> {
     require_booth(&window)?;
     let available = monitors::enumerate_monitors(&app);
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(json) = serde_json::to_string(&monitor_id) {
+            let _ = store.set_setting("preferred_stage_monitor", &json);
+        }
+    }
     let mut mgr = state
         .display_manager
         .lock()
@@ -66,6 +82,107 @@ pub fn assign_stage_monitor(
     monitors::apply_stage_window_binding(&app, &mgr);
     let _ = app.emit_to("booth", "stage:display-status", &status);
     Ok(status)
+}
+
+#[tauri::command]
+pub fn toggle_stage_capture_window_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    open: bool,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    monitors::set_stage_capture_window(&app, open);
+    if open {
+        let _ = build_and_emit_projection(&app, &state);
+    }
+    Ok(())
+}
+
+/// Read-only public StageProjection fetch allowed from both `stage` and `booth` windows (HC04).
+#[tauri::command]
+pub fn get_stage_projection_cmd(state: State<'_, ShellState>) -> Result<StageProjection, String> {
+    build_projection(&state).map_err(|_| "stage projection unavailable".to_string())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditQueueItemDto {
+    pub item_id: i64,
+    pub singer_name: Option<String>,
+    pub song_title: Option<String>,
+    pub song_artist: Option<String>,
+    pub key_change: Option<i8>,
+    pub notes: Option<String>,
+}
+
+#[tauri::command]
+pub fn edit_queue_item_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    patch: EditQueueItemDto,
+) -> Result<QueueItem, String> {
+    require_booth(&window)?;
+    let item = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let existing =
+            hoster_core::queue::get_queue_item(&store, patch.item_id).map_err(|e| e.to_string())?;
+        let show =
+            hoster_core::queue::get_show(&store, existing.show_id).map_err(|e| e.to_string())?;
+        let is_cloud_owned =
+            show.mode == ShowMode::Connected && existing.cloud_request_id.is_some();
+        edit_queue_item(
+            &store,
+            patch.item_id,
+            QueueItemPatch {
+                singer_name: (!is_cloud_owned).then_some(patch.singer_name).flatten(),
+                song_title: (!is_cloud_owned).then_some(patch.song_title).flatten(),
+                song_artist: (!is_cloud_owned).then_some(patch.song_artist).flatten(),
+                key_change: patch.key_change,
+                notes: patch.notes,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+    if item.status == "up_next" {
+        state.playback.set_semitones(item.key_change);
+    }
+    let _ = build_and_emit_projection(&app, &state);
+    Ok(item)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackVersionOption {
+    pub id: i64,
+    pub brand: String,
+    pub disc: String,
+    pub format: String,
+}
+
+#[tauri::command]
+pub fn list_track_versions_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    song_title: String,
+    song_artist: String,
+) -> Result<Vec<TrackVersionOption>, String> {
+    require_booth(&window)?;
+    let key = hoster_core::library::identity::canonical_key(&song_artist, &song_title);
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
+    let mut versions: Vec<TrackVersionOption> = tracks
+        .into_iter()
+        .filter(|t| t.is_available && t.canonical_key == key)
+        .map(|t| TrackVersionOption {
+            id: t.id,
+            brand: t.brand,
+            disc: t.disc,
+            format: t.format,
+        })
+        .collect();
+    versions.sort_by(|a, b| a.brand.cmp(&b.brand).then(a.disc.cmp(&b.disc)));
+    Ok(versions)
 }
 
 fn parse_multiplex(mode: &str) -> MultiplexMode {
@@ -86,12 +203,15 @@ fn start_stage_audio_for_item(
         return;
     };
     state.playback.load_and_play_stage(StageTrackLoad {
+        track_id: Some(track.id),
         path: PathBuf::from(&track.file_path),
         format: track.format,
         semitones: item.key_change,
         tempo_ratio: tr.tempo_ratio,
         multiplex: parse_multiplex(&tr.multiplex_mode),
-        track_lufs: track.integrated_lufs.unwrap_or(-14.0),
+        cached_lufs: track.integrated_lufs,
+        cached_lead_in_ms: track.lead_in_ms.map(|v| v.max(0) as u64),
+        cached_tail_out_ms: track.tail_out_ms.map(|v| v.max(0) as u64),
     });
 }
 
@@ -115,6 +235,76 @@ pub fn set_tempo_cmd(
 }
 
 #[tauri::command]
+pub fn seek_stage_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    target_ms: u64,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    state.playback.seek_stage_ms(target_ms);
+    let _ = build_and_emit_projection(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_audio_devices_cmd(window: WebviewWindow) -> Result<Vec<AudioDeviceInfo>, String> {
+    require_booth(&window)?;
+    list_output_devices().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_audio_output_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    device_name: Option<String>,
+    routing: String,
+) -> Result<TransportState, String> {
+    require_booth(&window)?;
+    let cleaned_dev = device_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let parsed_routing = if routing == "split_four_channel" {
+        OutputRouting::SplitFourChannel
+    } else {
+        OutputRouting::UnifiedStereo
+    };
+    let routing_str = if parsed_routing == OutputRouting::SplitFourChannel {
+        "split_four_channel".to_string()
+    } else {
+        "unified_stereo".to_string()
+    };
+
+    let vibe_db = state
+        .transport
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .vibe_intermission_db;
+    let cfg = MixerConfig {
+        vibe_intermission_db: vibe_db,
+        routing: parsed_routing,
+        ..MixerConfig::default()
+    };
+    state.playback.reconfigure_audio(cleaned_dev.clone(), cfg)?;
+
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let dev_json = serde_json::to_string(&cleaned_dev.clone().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let routing_json = serde_json::to_string(&routing_str).map_err(|e| e.to_string())?;
+        let _ = store.set_setting("audio_output_device", &dev_json);
+        let _ = store.set_setting("audio_routing", &routing_json);
+    }
+
+    let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+    tr.audio_device = cleaned_dev;
+    tr.audio_routing = routing_str;
+    tr.scene = StageScene::Idle;
+    tr.is_playing = false;
+    Ok(tr.clone())
+}
+
+#[tauri::command]
 pub fn load_vibe_folder_cmd(
     window: WebviewWindow,
     state: State<'_, ShellState>,
@@ -125,8 +315,62 @@ pub fn load_vibe_folder_cmd(
     if !path.is_dir() {
         return Err("vibe folder does not exist or is not a directory".to_string());
     }
-    state.playback.load_vibe_folder(path);
+    let shuffle = state
+        .transport
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .vibe_shuffle;
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = store.save_vibe_source(&path.to_string_lossy(), shuffle, 0);
+    }
+    state.playback.load_vibe_folder(path, shuffle, 0);
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_vibe_trim_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    db: f32,
+) -> Result<TransportState, String> {
+    require_booth(&window)?;
+    let clamped = if db.is_finite() {
+        db.clamp(-30.0, 0.0)
+    } else {
+        -6.0
+    };
+    state
+        .playback
+        .send_mixer_cmd(MixerCommand::SetVibeIntermissionDb(clamped));
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(json) = serde_json::to_string(&clamped) {
+            let _ = store.set_setting("vibe_intermission_db", &json);
+        }
+    }
+    let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+    tr.vibe_intermission_db = clamped;
+    Ok(tr.clone())
+}
+
+#[tauri::command]
+pub fn set_vibe_shuffle_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    shuffle: bool,
+) -> Result<TransportState, String> {
+    require_booth(&window)?;
+    state.playback.set_vibe_shuffle(shuffle);
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(Some((folder, _, cursor))) = store.load_latest_vibe_source() {
+            let _ = store.save_vibe_source(&folder, shuffle, cursor);
+        }
+    }
+    let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+    tr.vibe_shuffle = shuffle;
+    Ok(tr.clone())
 }
 
 #[tauri::command]

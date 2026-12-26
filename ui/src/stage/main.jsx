@@ -31,6 +31,13 @@ function StageApp() {
     let unlistenCdg = null
     let unlistenTick = null
     if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+      window.__TAURI_INTERNALS__
+        .invoke('get_stage_projection_cmd')
+        .then((proj) => {
+          if (!disposed && proj) stageProjectionSignal.value = proj
+        })
+        .catch(() => {})
+
       import('@tauri-apps/api/event')
         .then(async ({ listen }) => {
           const [u1, u2, u3] = await Promise.all([

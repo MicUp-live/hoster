@@ -236,6 +236,30 @@ impl MicupClient {
         decode_json_response(resp)
     }
 
+    pub fn update_event(
+        &self,
+        event_id: &str,
+        patch: &serde_json::Value,
+    ) -> Result<CloudEvent, ClientError> {
+        let url = format!("{}/events/{event_id}", self.base_url);
+        let resp = self.send_authed(self.http.patch(&url).json(patch))?;
+        decode_json_response(resp)
+    }
+
+    pub fn restart_event(
+        &self,
+        event_id: &str,
+        clear_session: bool,
+    ) -> Result<serde_json::Value, ClientError> {
+        let url = format!("{}/events/{event_id}/restart", self.base_url);
+        let resp = self.send_authed(
+            self.http
+                .post(&url)
+                .json(&serde_json::json!({ "clear_session": clear_session })),
+        )?;
+        decode_json_response(resp)
+    }
+
     pub fn list_songbooks(&self) -> Result<SongbooksListResponse, ClientError> {
         let url = format!("{}/songbooks", self.base_url);
         let resp = self.send_authed(self.http.get(&url))?;

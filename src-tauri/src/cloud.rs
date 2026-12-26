@@ -1,26 +1,37 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hoster_core::client::{
-    CatalogImportManifest, CatalogImportTrack, CloudEvent, CloudSongbook, CreateEventPayload,
-    DEFAULT_API_BASE_URL, ImportJobStatus, MicupClient,
+    CatalogImportManifest, CatalogImportTrack, ClientError, CloudEvent, CloudSongbook,
+    CreateEventPayload, DEFAULT_API_BASE_URL, ImportJobStatus, MicupClient, compute_backoff_ms,
 };
-use hoster_core::queue::connected_ops::connected_triage_request;
+use hoster_core::queue::connected_ops::{
+    connected_call_up_next, connected_complete_item, connected_triage_request,
+};
 use hoster_core::queue::outbox::{
     ConflictChoice, DrainOutcome, drain_outbox_once, list_outbox, resolve_outbox_conflict,
 };
-use hoster_core::queue::recover_session;
 use hoster_core::queue::sync::{
-    PollSyncOutcome, attach_connected_show, poll_and_merge_cloud_queue,
+    PollSyncOutcome, SyncError, attach_connected_show, poll_and_merge_cloud_queue,
 };
 use hoster_core::queue::types::{QueueItem, ShowMode, ShowRecord};
+use hoster_core::queue::{call_to_stage, complete_item, get_queue_item, get_show, recover_session};
+use hoster_core::stage::StageScene;
 use hoster_core::store::Store;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use crate::commands::{build_and_emit_projection, require_booth};
+use crate::commands::{build_and_emit_projection, require_booth, resolve_played_disc_brand};
 use crate::{ShellState, keyring};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncHealthNotice {
+    pub status: String,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConflictNotice {
@@ -105,10 +116,9 @@ pub fn find_active_conflict(store: &Store, show_id: i64) -> Option<ConflictNotic
     None
 }
 
-/// Spawns the 5-second background conditional `?since=v` poll & outbox drainer using
-/// its own WAL SQLite connection so network I/O NEVER holds `ShellState.store` or
-/// blocks local playback (HC07, HC10).
-pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>) {
+/// Spawns the 2.5s conditional `?since=v` poll & outbox drainer with `Retry-After`
+/// jittered backoff and explicit `Offline` / `401` / `403` health reporting (HC06, HC07, US08).
+pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>, auth_reset: Arc<AtomicBool>) {
     let Some(path) = db_path else {
         return;
     };
@@ -118,21 +128,37 @@ pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>) {
             let Ok(mut bg_store) = Store::open(&path) else {
                 return;
             };
+            let mut fail_streak: u32 = 0;
+            let mut auth_halted = false;
+            let mut next_sleep_ms: u64 = 2_500;
             loop {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(next_sleep_ms));
+                next_sleep_ms = 2_500;
+
+                if auth_reset.swap(false, Ordering::AcqRel) {
+                    auth_halted = false;
+                    fail_streak = 0;
+                }
+
                 let active_connected_id = recover_session(&bg_store)
                     .ok()
                     .and_then(|r| r.active_show)
                     .filter(|s| s.mode == ShowMode::Connected && s.status != "ended")
                     .map(|s| s.id);
                 let Some(show_id) = active_connected_id else {
+                    fail_streak = 0;
+                    auth_halted = false;
                     continue;
                 };
                 let Ok(client) = build_client() else {
                     continue;
                 };
+                if auth_halted {
+                    continue;
+                }
 
                 let mut changed = false;
+                let mut sync_err: Option<ClientError> = None;
                 for _ in 0..8 {
                     match drain_outbox_once(&mut bg_store, &client, show_id) {
                         Ok(
@@ -157,13 +183,94 @@ pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>) {
                             );
                             break;
                         }
-                        _ => break,
+                        Ok(_) => break,
+                        Err(SyncError::Client(ce)) => {
+                            sync_err = Some(ce);
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
-                if let Ok(PollSyncOutcome::Merged { .. }) =
-                    poll_and_merge_cloud_queue(&mut bg_store, &client, show_id, false)
-                {
-                    changed = true;
+
+                if sync_err.is_none() {
+                    match poll_and_merge_cloud_queue(&mut bg_store, &client, show_id, false) {
+                        Ok(PollSyncOutcome::Merged { .. }) => changed = true,
+                        Ok(PollSyncOutcome::Unchanged { .. }) => {}
+                        Err(SyncError::Client(ce)) => sync_err = Some(ce),
+                        Err(_) => {}
+                    }
+                }
+
+                match sync_err {
+                    None => {
+                        if fail_streak > 0 {
+                            fail_streak = 0;
+                            let _ = app.emit_to(
+                                "booth",
+                                "booth:sync-health",
+                                SyncHealthNotice {
+                                    status: "online".to_string(),
+                                    message: String::new(),
+                                },
+                            );
+                        }
+                    }
+                    Some(ClientError::Unauthorized) => {
+                        auth_halted = true;
+                        let _ = app.emit_to(
+                            "booth",
+                            "booth:sync-health",
+                            SyncHealthNotice {
+                                status: "auth_error".to_string(),
+                                message: "micup.live PAT expired or revoked (401) — reconnect in Sync dialog.".to_string(),
+                            },
+                        );
+                    }
+                    Some(ClientError::InsufficientScope {
+                        required_scope,
+                        detail,
+                    }) => {
+                        auth_halted = true;
+                        let _ = app.emit_to(
+                            "booth",
+                            "booth:sync-health",
+                            SyncHealthNotice {
+                                status: "scope_error".to_string(),
+                                message: format!("PAT missing scope `{required_scope}`: {detail}"),
+                            },
+                        );
+                    }
+                    Some(ClientError::Retryable {
+                        retry_after_secs, ..
+                    }) => {
+                        fail_streak = fail_streak.saturating_add(1);
+                        next_sleep_ms = compute_backoff_ms(
+                            fail_streak,
+                            retry_after_secs,
+                            u64::from(fail_streak) * 137,
+                        );
+                        let _ = app.emit_to(
+                            "booth",
+                            "booth:sync-health",
+                            SyncHealthNotice {
+                                status: "offline".to_string(),
+                                message: "Offline — Queuing Sync (server busy, backing off)".to_string(),
+                            },
+                        );
+                    }
+                    Some(_) => {
+                        fail_streak = fail_streak.saturating_add(1);
+                        next_sleep_ms =
+                            compute_backoff_ms(fail_streak, None, u64::from(fail_streak) * 137);
+                        let _ = app.emit_to(
+                            "booth",
+                            "booth:sync-health",
+                            SyncHealthNotice {
+                                status: "offline".to_string(),
+                                message: "Offline — Queuing Sync".to_string(),
+                            },
+                        );
+                    }
                 }
 
                 if changed {
@@ -395,8 +502,11 @@ fn validate_external_video_url(raw: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub fn launch_external_video_cmd(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, ShellState>,
+    show_id: Option<i64>,
+    item_id: Option<i64>,
     video_url: String,
 ) -> Result<(), String> {
     require_booth(&window)?;
@@ -412,16 +522,55 @@ pub fn launch_external_video_cmd(
         .spawn();
 
     spawn_res.map_err(|e| format!("failed to launch external browser: {e}"))?;
+
+    if let (Some(sid), Some(iid)) = (show_id, item_id) {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let show = get_show(&store, sid).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            connected_call_up_next(&mut store, sid, iid).map_err(|e| e.to_string())?;
+        } else {
+            call_to_stage(&mut store, sid, iid).map_err(|e| e.to_string())?;
+        }
+    }
+
     state.playback.start_external_stage();
+    {
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = StageScene::Performance;
+        tr.vibe_playing = false;
+    }
+    let _ = build_and_emit_projection(&app, &state);
     Ok(())
 }
 
 #[tauri::command]
 pub fn finish_external_video_cmd(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, ShellState>,
+    show_id: Option<i64>,
+    item_id: Option<i64>,
 ) -> Result<(), String> {
     require_booth(&window)?;
+    if let (Some(sid), Some(iid)) = (show_id, item_id) {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let show = get_show(&store, sid).map_err(|e| e.to_string())?;
+        let existing = get_queue_item(&store, iid).map_err(|e| e.to_string())?;
+        let (disc, brand) = resolve_played_disc_brand(&store, &existing, "", "");
+        if show.mode == ShowMode::Connected {
+            connected_complete_item(&mut store, sid, iid, &disc, &brand)
+                .map_err(|e| e.to_string())?;
+        } else {
+            complete_item(&store, sid, iid, &disc, &brand).map_err(|e| e.to_string())?;
+        }
+    }
     state.playback.finish_external_stage();
+    {
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = StageScene::Idle;
+        tr.is_playing = false;
+        tr.vibe_playing = true;
+    }
+    let _ = build_and_emit_projection(&app, &state);
     Ok(())
 }

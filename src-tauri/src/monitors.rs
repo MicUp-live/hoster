@@ -66,6 +66,24 @@ pub fn apply_stage_window_binding(app: &AppHandle, manager: &StageDisplayManager
     }
 }
 
+/// Opens or hides the borderless Stage window in windowed capture mode (for OBS/splitters
+/// or single-monitor setups, US05).
+pub fn set_stage_capture_window(app: &AppHandle, open: bool) {
+    let Some(win) = app.get_webview_window("stage") else {
+        return;
+    };
+    if open {
+        let _ = win.set_fullscreen(false);
+        let _ = win.set_decorations(false);
+        let _ = win.set_size(PhysicalSize::new(1280, 720));
+        let _ = win.set_cursor_visible(false);
+        let _ = win.show();
+    } else {
+        let _ = win.set_fullscreen(false);
+        let _ = win.hide();
+    }
+}
+
 /// Reconciles monitors once, updates the stage window, and emits status to the booth window if changed.
 pub fn reconcile_and_sync(app: &AppHandle, emit_always: bool) {
     let available = enumerate_monitors(app);

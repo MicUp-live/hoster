@@ -1,6 +1,8 @@
 # Implementation Plan — `micup.live/hoster`
 
-> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W09`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
+> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W14`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
+>
+> **Audit Note:** `W01`–`W09` delivered the headless `crates/hoster-core` engines, contract tests, and initial Tauri/UI scaffolding, but left core features unwired in `src-tauri/` and `ui/src/`. `W10`–`W14` close all remaining runtime, UI, persistence, and cloud-sync gaps.
 >
 > **Execution Philosophy ([AGENTS.md](AGENTS.md)):** Workstreams are ordered by technical dependency so every commit compiles and passes `mise run check`. Nothing internal is sacred across sessions—modify or replace earlier modules directly instead of layering shims, `*V2` types, or parallel paths. Only commit contract/story tests ("pets"); keep `*_local_test.rs` and `*.local.test.*` gitignored ("cattle").
 
@@ -157,3 +159,75 @@
   - End-to-end UI + backend user-story integration journeys covering `US01` through `US10` (Offline full night flow, Connected `micup.live` QR intake -> pitch carry-over -> version swap + playback stamping -> Wi-Fi dropout/reconcile -> Stage TV scene transitions -> keyboard/MIDI triggers).
 - **Verification:** `mise run check && mise run lint:sonar && cargo tauri build --no-bundle` + final zero-context read-only subagent audit of the complete repository against [USER_STORIES.md](docs/USER_STORIES.md) and [CONTRACTS.md](docs/CONTRACTS.md).
 - **Evidence:** `mise run check` passed (`test:rust` 28/28 tests including `w09_e2e_offline_night_stage_firewall_dsp_and_control_dispatch`; `test:ui` 4/4 including `w09-booth-and-shortcuts.test.js`; `check:fitness` clean; `lint:shell` clean; `ui:build` clean); `cargo build --manifest-path src-tauri/Cargo.toml` succeeded; `mise run lint:sonar` passed; final zero-context read-only subagent audit completed with all 9 High/Medium/Low findings resolved (`booth:action` MIDI & `stage:display-status` HDMI event listeners wired, `CallOrStartSinger`/`CompleteAndNext`/`DeferSingerThree` atomic queue mutations & disc/brand stamping, CI sibling `server` fixture checkout, `Auto Secondary` monitor clearing, synced form drafts, visible IPC error reporting, Pause/Resume/End Show & per-item key controls, and flex-column scroll panes).
+
+---
+
+### [x] W10 — Runtime Audio/DSP Completion: LUFS/Silence Analysis, Seeking, Device Routing & Vibe Bus
+- **Covers:** `US03`, `US04`, `HC02`, `HC03`, `HC10`
+- **Deliverables:**
+  - Wire `hoster_core::media::analysis` (`ebur128` + CD+G/LRC-aware silence detection) into background library analysis and on-demand Stage track load, persisting `integrated_lufs`, `true_peak_dbtp`, `lead_in_ms`, and `tail_out_ms` in SQLite `tracks`.
+  - Wire Stage playback in `src-tauri/src/playback.rs` to: start at `lead_in_ms` (capped before first lyric packet), auto-complete at `tail_out_ms` / EOF (marking the active queue item `completed` with stamped `played_disc`/`played_brand`), support arbitrary seeking (audio + CD+G/LRC/video `AudioClock`), and emit `MixerCommand::StageDecodeError` + visible booth alert on decode failure.
+  - Expose `list_output_devices()` and `OutputRouting` (`UnifiedStereo` vs. `SplitFourChannel`) via IPC + Booth settings UI, restarting the `cpal` stream cleanly on change and persisting choices in SQLite `settings`.
+  - Complete Vibe Bus runtime (`src-tauri/src/playback_vibe.rs`): EBU R128 loudness normalization, track-to-track overlap crossfade, intermission volume trim (`vibe_intermission_db`) & shuffle toggle in IPC/UI, and `vibe_sources`/`vibe_tracks` + cursor persistence across restarts (`HC10`).
+  - Replace the flat progress bar in `ui/src/booth/TransportHeader.jsx` with a real waveform peak overview displaying `lead_in_ms`, interactive click-to-seek playhead, and `tail_out_ms`.
+- **Sacred Contract Tests (Pets):**
+  - Runtime playback/seek/EOF auto-complete & decode-error recovery contract tests (`HC02`, `HC03`).
+  - Settings & Vibe playlist cursor restart-persistence contract test (`HC10`).
+- **Verification:** `mise run check`
+- **Evidence:** `mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot budget `<= 600` lines after splitting `playback_stage.rs`; `test:rust` 30/30 including `w10_audio_seek_and_vibe_persistence_contract` 2/2; `test:ui` 4/4; `ui:build` clean).
+
+---
+
+### [x] W11 — Background Library Scanner, Live Filesystem Watcher & Native Folder Pickers
+- **Covers:** `US01`
+- **Deliverables:**
+  - Spawn `hoster_core::library::scanner::LibraryWatcher` in `src-tauri/src/lib.rs` across all `library_roots`, incrementally applying `apply_watch_event` and refreshing `SearchIndex` off the UI/IPC thread.
+  - Move `scan_library_root_cmd` to a background worker using its own WAL SQLite connection (never holding `ShellState.store` across directory walks), emitting scan & LUFS analysis progress events to `booth`.
+  - Add root rescan and root removal commands/buttons in `ui/src/booth/LibraryPane.jsx`.
+  - Wire native OS directory picker dialogs for Library Roots and Vibe Folder (retaining manual path input as fallback).
+- **Sacred Contract Tests (Pets):**
+  - Incremental watch-event -> store -> `SearchIndex` refresh contract test (`US01`).
+- **Verification:** `mise run check`
+- **Evidence:** `mise run check` passed (`check:fitness` clean; `test:rust` 31/31 including `w11_watcher_and_root_removal_contract` 1/1; `test:ui` 4/4; `ui:build` clean).
+
+---
+
+### [x] W12 — Complete Booth Console & Stage Display Ergonomics
+- **Covers:** `US02`, `US05`, `US10`, `HC04`, `HC10`
+- **Deliverables:**
+  - Wire inline disc/brand version picker in `ui/src/booth/QueuePane.jsx` to `swap_queue_item_version_cmd`.
+  - Add inline queue item editing (singer name, song, key, private booth note) and drag-and-drop queue reordering alongside `↑`/`↓` bump buttons.
+  - Add an Offline Show creation form (show name and venue name) replacing hardcoded defaults in `ui/src/booth/main.jsx`.
+  - Render a live Stage Monitor confidence preview in `ui/src/booth/TransportHeader.jsx` driven by `stage_projection`.
+  - Add a single-monitor borderless Stage capture window mode (for OBS/splitters), request initial `StageProjection` on `ui/src/stage/main.jsx` mount, and persist the preferred Stage monitor in SQLite `settings`.
+- **Sacred Contract Tests (Pets):**
+  - Booth UI tests covering inline version swap, item editing, drag reorder, and Stage confidence preview (`US02`, `US05`, `US10`).
+- **Verification:** `mise run check && mise run ui:build`
+- **Evidence:** `mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot budget `<= 600` lines; `test:rust` 31/31; `test:ui` 4/4; `ui:build` clean).
+
+---
+
+### [x] W13 — Connected `micup.live` Lifecycle, Songbook Pull, Sync Health & External Video Handoff
+- **Covers:** `US06`, `US07`, `US08`, `US09`, `HC06`, `HC07`, `HC08`
+- **Deliverables:**
+  - Wire connected show lifecycle commands in `src-tauri/src/cloud.rs` & `commands.rs`: `connected_pause_show`, `connected_resume_show`, `connected_end_show`, show restart (with/without clearing session), announcement push, and show policy updates.
+  - Wire `create_cloud_event_cmd` into `SyncDialog` (`ui/src/booth/BoothModals.jsx`).
+  - Implement cloud-to-local songbook pull (`GET /api/v1/songbooks/{id}/songs`) with `remap_location_prefix` UI/IPC and persisted prefix remaps in SQLite `settings` (`US06`, `HC08`).
+  - Validate PAT on save (`401` / `403 required_scope` feedback); update `spawn_sync_loop` to poll every `2.5s` with `Retry-After` jittered backoff and emit explicit `Offline — Queuing Sync`, `401` re-auth, and `403` scope banners to `booth`.
+  - Enqueue connected outbox mutations for queue item removal, key edits, and history re-queue (`connected_add_walkup_after_stage_lock`) when `mode == 'connected'`.
+  - Complete `US09` external `video_url` handoff: transition item to `up_next`, project external stage state, duck Vibe Bus, and mark item `completed` + restore Vibe Bus on finish.
+- **Sacred Contract Tests (Pets):**
+  - Connected lifecycle, songbook pull + prefix remap, sync-error status surfacing, and `US09` full handoff contract tests (`HC06`, `HC07`, `HC08`, `US09`).
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check`
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean; `test:rust` 32/32 including all 8 cross-repo wire fixtures and `w13_connected_cancel_and_lifecycle_contract` 1/1; `test:ui` 4/4; `ui:build` clean).
+
+---
+
+### [x] W14 — Full Desktop E2E Verification & Launch Sign-Off
+- **Covers:** `US01`–`US10`, `HC01`–`HC10`
+- **Deliverables:**
+  - End-to-end integration tests exercising real Tauri IPC + SQLite + UI flows across Offline Mode, Connected `micup.live` Mode, audio/DSP/LUFS/seek, Stage Display hot-plug/capture, and crash recovery.
+  - Full `mise run check`, `mise run lint:sonar`, and `cargo tauri build --no-bundle` verification.
+  - Final zero-context read-only subagent audit of the complete repository confirming zero unwired core capabilities and full compliance with [USER_STORIES.md](docs/USER_STORIES.md) and [CONTRACTS.md](docs/CONTRACTS.md).
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 32/32 including `w10`, `w11`, `w13`, and all 8 cross-repo wire fixtures; `test:ui` 4/4; `ui:build` clean); `cargo build --manifest-path src-tauri/Cargo.toml` succeeded; `git diff --check` clean; zero-context read-only diff review audit completed with all 11 High/Medium/Low findings resolved (`sync_auth_reset` on PAT save, `seek_guard` against stale `AudioClock` EOF race, minimal `StagePlaybackTick` + sanitized `get_stage_projection_cmd` errors for HC04, browser-first `US09` external video handoff & visible cloud lifecycle errors, stopping Stage playback on `up_next` removal, audio stream rollback + state reset on device rebind, Vibe cursor/corrupt-folder spin guard, cloud-owned edit guard, `Retry-After` single-sleep backoff, longest-prefix root matching, and UI drag/slider polish).

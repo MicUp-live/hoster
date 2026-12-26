@@ -1,0 +1,378 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use hoster_core::library::scanner::{LibraryWatcher, apply_watch_event, scan_root};
+use hoster_core::library::search::{SearchIndex, SongGroup};
+use hoster_core::media::analysis::{AnalysisConfig, analyze_pcm};
+use hoster_core::media::cdg::CdgPlayer;
+use hoster_core::media::decoder::{decode_audio_bytes, decode_audio_file};
+use hoster_core::media::lrc::LrcDocument;
+use hoster_core::media::zip_archive::load_cdg_zip_from_path;
+use hoster_core::store::{Store, TrackRecord};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+
+use crate::ShellState;
+use crate::commands::require_booth;
+use crate::playback_vibe::find_companion_audio;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LibraryScanProgress {
+    pub root_path: String,
+    pub phase: String,
+    pub discovered: usize,
+    pub indexed: usize,
+    pub analyzed: usize,
+    pub total_to_analyze: usize,
+}
+
+fn rebuild_search_index(app: &AppHandle, store: &Store) {
+    let Ok(tracks) = store.list_tracks() else {
+        return;
+    };
+    let brands = store.list_brand_preferences().unwrap_or_default();
+    let state = app.state::<ShellState>();
+    let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
+    *index = SearchIndex::build(tracks, &brands);
+}
+
+fn analyze_single_track(track: &TrackRecord) -> Option<(u64, f64, f64, u64, u64)> {
+    let path = Path::new(&track.file_path);
+    let (decoded, first_lyric_ms, last_lyric_ms) = match track.format.as_str() {
+        "cdg_zip" => {
+            let zip = load_cdg_zip_from_path(path).ok()?;
+            let dec = decode_audio_bytes(zip.audio_bytes, Some(&zip.audio_ext)).ok()?;
+            let cdg = CdgPlayer::from_bytes(&zip.cdg_bytes);
+            (dec, cdg.first_draw_ms(), cdg.last_draw_ms())
+        }
+        "cdg_pair" => {
+            let cdg_bytes = fs::read(path).ok()?;
+            let audio_path = find_companion_audio(path)?;
+            let dec = decode_audio_file(&audio_path).ok()?;
+            let cdg = CdgPlayer::from_bytes(&cdg_bytes);
+            (dec, cdg.first_draw_ms(), cdg.last_draw_ms())
+        }
+        "audio_lrc" => {
+            let lrc_text = fs::read_to_string(path).ok()?;
+            let lrc = LrcDocument::parse(&lrc_text);
+            let audio_path = find_companion_audio(path)?;
+            let dec = decode_audio_file(&audio_path).ok()?;
+            (dec, lrc.first_lyric_ms(), lrc.last_lyric_ms())
+        }
+        _ => {
+            let dec = decode_audio_file(path).ok()?;
+            (dec, None, None)
+        }
+    };
+
+    let cfg = AnalysisConfig {
+        first_lyric_ms,
+        last_lyric_ms,
+        ..AnalysisConfig::default()
+    };
+    let analysis = analyze_pcm(&decoded, &cfg).ok()?;
+    Some((
+        analysis.duration_ms,
+        analysis.integrated_lufs,
+        analysis.true_peak_dbtp,
+        analysis.lead_in_ms,
+        analysis.tail_out_ms,
+    ))
+}
+
+/// Spawns the incremental filesystem watcher for all `library_roots` using its own
+/// WAL SQLite connection so UI/IPC and audio never block (US01).
+pub fn spawn_library_watcher(app: AppHandle, db_path: Option<PathBuf>) -> mpsc::Sender<()> {
+    let (reload_tx, reload_rx) = mpsc::channel::<()>();
+    let Some(path) = db_path else {
+        return reload_tx;
+    };
+
+    let _ = std::thread::Builder::new()
+        .name("library-fs-watcher".to_string())
+        .spawn(move || {
+            let Ok(bg_store) = Store::open(&path) else {
+                return;
+            };
+            let mut roots_meta: Vec<(i64, PathBuf)> = Vec::new();
+            let mut watcher: Option<LibraryWatcher> = None;
+
+            let reload = |store: &Store,
+                          roots_out: &mut Vec<(i64, PathBuf)>,
+                          watcher_out: &mut Option<LibraryWatcher>| {
+                let roots = store.list_library_roots().unwrap_or_default();
+                roots_out.clear();
+                let mut valid_paths = Vec::new();
+                for r in roots {
+                    let p = PathBuf::from(&r.path);
+                    if p.is_dir() {
+                        roots_out.push((r.id, p.clone()));
+                        valid_paths.push(p);
+                    }
+                }
+                *watcher_out = if valid_paths.is_empty() {
+                    None
+                } else {
+                    LibraryWatcher::watch_roots(&valid_paths).ok()
+                };
+            };
+
+            reload(&bg_store, &mut roots_meta, &mut watcher);
+
+            loop {
+                let mut need_reload = false;
+                while reload_rx.try_recv().is_ok() {
+                    need_reload = true;
+                }
+                if need_reload {
+                    reload(&bg_store, &mut roots_meta, &mut watcher);
+                }
+
+                let mut any_mutated = false;
+                if let Some(ref w) = watcher {
+                    while let Ok(ev) = w.receiver().try_recv() {
+                        let ev_path = match &ev {
+                            hoster_core::library::scanner::WatchEvent::Changed(p)
+                            | hoster_core::library::scanner::WatchEvent::Removed(p) => p,
+                        };
+                        let owner = roots_meta
+                            .iter()
+                            .filter(|(_, root_p)| ev_path.starts_with(root_p))
+                            .max_by_key(|(_, root_p)| root_p.as_os_str().len())
+                            .map(|(id, _)| *id);
+                        if let Some(root_id) = owner
+                            && apply_watch_event(&bg_store, root_id, &ev).unwrap_or(false)
+                        {
+                            any_mutated = true;
+                        }
+                    }
+                }
+
+                if any_mutated {
+                    rebuild_search_index(&app, &bg_store);
+                    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+                }
+
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+
+    reload_tx
+}
+
+#[tauri::command]
+pub async fn scan_library_root_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    root_path: String,
+) -> Result<usize, String> {
+    require_booth(&window)?;
+    let trimmed = root_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("library root path is empty".to_string());
+    }
+    let db_path = state.db_path.clone();
+    let app_clone = app.clone();
+    let reload_tx = state.watcher_reload_tx.clone();
+
+    let indexed = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let Some(db) = db_path else {
+            return Err("persistent SQLite store unavailable for background scan".to_string());
+        };
+        let mut bg_store = Store::open(&db).map_err(|e| e.to_string())?;
+        let _ = app_clone.emit_to(
+            "booth",
+            "library:scan-progress",
+            LibraryScanProgress {
+                root_path: trimmed.clone(),
+                phase: "scanning".to_string(),
+                discovered: 0,
+                indexed: 0,
+                analyzed: 0,
+                total_to_analyze: 0,
+            },
+        );
+
+        let report = scan_root(&mut bg_store, Path::new(&trimmed)).map_err(|e| e.to_string())?;
+        rebuild_search_index(&app_clone, &bg_store);
+        let _ = reload_tx.send(());
+        let _ = app_clone.emit_to("booth", "booth:snapshot-updated", ());
+
+        // Background EBU R128 + silence analysis for newly scanned tracks missing loudness metadata.
+        let unanalyzed: Vec<TrackRecord> = bg_store
+            .list_tracks()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| {
+                t.root_id == Some(report.root_id) && t.is_available && t.integrated_lufs.is_none()
+            })
+            .collect();
+        let total = unanalyzed.len();
+        for (idx, track) in unanalyzed.iter().enumerate() {
+            if let Some((dur, lufs, peak, lead, tail)) = analyze_single_track(track) {
+                let _ = bg_store.update_track_analysis(track.id, dur, lufs, peak, lead, tail);
+            }
+            if idx % 5 == 0 || idx + 1 == total {
+                let _ = app_clone.emit_to(
+                    "booth",
+                    "library:scan-progress",
+                    LibraryScanProgress {
+                        root_path: trimmed.clone(),
+                        phase: "analyzing".to_string(),
+                        discovered: report.discovered,
+                        indexed: report.indexed,
+                        analyzed: idx + 1,
+                        total_to_analyze: total,
+                    },
+                );
+            }
+        }
+
+        let _ = app_clone.emit_to(
+            "booth",
+            "library:scan-progress",
+            LibraryScanProgress {
+                root_path: trimmed,
+                phase: "done".to_string(),
+                discovered: report.discovered,
+                indexed: report.indexed,
+                analyzed: total,
+                total_to_analyze: total,
+            },
+        );
+        let _ = app_clone.emit_to("booth", "booth:snapshot-updated", ());
+        Ok(report.indexed)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(indexed)
+}
+
+#[tauri::command]
+pub fn search_library_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<SongGroup>, String> {
+    require_booth(&window)?;
+    let index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(index.search(&query, limit.unwrap_or(50)))
+}
+
+#[tauri::command]
+pub fn set_brand_preferences_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    brands: Vec<String>,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .set_brand_preferences(&brands)
+        .map_err(|e| e.to_string())?;
+    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
+    let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
+    *index = SearchIndex::build(tracks, &brands);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remove_library_root_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    root_id: i64,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .remove_library_root(root_id)
+            .map_err(|e| e.to_string())?;
+        let tracks = store.list_tracks().map_err(|e| e.to_string())?;
+        let brands = store.list_brand_preferences().map_err(|e| e.to_string())?;
+        let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
+        *index = SearchIndex::build(tracks, &brands);
+    }
+    let _ = state.watcher_reload_tx.send(());
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(())
+}
+
+/// Opens a native OS folder picker dialog off the main thread without pulling extra GUI crates.
+#[tauri::command]
+pub async fn pick_folder_cmd(
+    window: WebviewWindow,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    require_booth(&window)?;
+    let dialog_title = title.unwrap_or_else(|| "Select Folder".to_string());
+    tauri::async_runtime::spawn_blocking(move || pick_folder_native(&dialog_title))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn pick_folder_native(title: &str) -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title", title])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then_some(p));
+            }
+            return Ok(None);
+        }
+        if let Ok(out) = Command::new("kdialog")
+            .args(["--getexistingdirectory", ".", "--title", title])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Ok((!p.is_empty()).then_some(p));
+            }
+            return Ok(None);
+        }
+        Err(
+            "no native folder picker found (install zenity or kdialog, or type path manually)"
+                .to_string(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "POSIX path of (choose folder with prompt \"{}\")",
+            title.replace('"', "\\\"")
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok((!p.is_empty()).then_some(p));
+        }
+        Ok(None)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ps = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", ps])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok((!p.is_empty()).then_some(p));
+        }
+        Ok(None)
+    }
+}

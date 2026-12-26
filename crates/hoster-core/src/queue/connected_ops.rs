@@ -387,3 +387,63 @@ pub fn connected_add_walkup_after_stage_lock(
     tx.commit()?;
     Ok(get_queue_item(store, id)?)
 }
+
+/// Atomically cancels an active connected item locally and enqueues `PATCH -> cancelled` (HC07).
+pub fn connected_cancel_item(
+    store: &mut Store,
+    show_id: i64,
+    item_id: i64,
+) -> Result<Option<i64>, SyncError> {
+    let now = now_rfc3339();
+    let idempotency_key = Uuid::new_v4().to_string();
+
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let show = require_mutable_connected_show(&tx, show_id)?;
+    let (cloud_id, status): (Option<String>, String) = tx
+        .query_row(
+            "SELECT cloud_request_id, status FROM queue_items WHERE id = ?1 AND show_id = ?2",
+            params![item_id, show_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(QueueError::ItemNotFound(item_id))?;
+    if !matches!(status.as_str(), "up_next" | "accepted") {
+        return Err(QueueError::InvalidState("cannot remove a completed or cancelled item").into());
+    }
+
+    tx.execute(
+        "UPDATE queue_items SET status = 'cancelled', updated_at = ?1 WHERE id = ?2",
+        params![now, item_id],
+    )?;
+
+    let seq = if let Some(cid) = cloud_id {
+        let payload = serde_json::to_string(&PatchOutboxPayload {
+            status: "cancelled".to_string(),
+            decline_reason: None,
+            played_disc: None,
+            played_brand: None,
+            performed_at: None,
+        })?;
+        tx.execute(
+            "INSERT INTO sync_outbox (
+                show_id, idempotency_key, op_kind, target_cloud_id,
+                expected_queue_version, payload_json, created_at
+             ) VALUES (?1, ?2, 'patch_status', ?3, ?4, ?5, ?6)",
+            params![
+                show_id,
+                idempotency_key,
+                cid,
+                show.queue_version,
+                payload,
+                now
+            ],
+        )?;
+        Some(tx.last_insert_rowid())
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(seq)
+}

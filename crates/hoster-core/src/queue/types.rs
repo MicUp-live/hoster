@@ -103,6 +103,7 @@ pub struct WalkupInput {
 
 #[derive(Debug, Clone, Default)]
 pub struct QueueItemPatch {
+    pub singer_name: Option<String>,
     pub track_id: Option<Option<i64>>,
     pub song_id: Option<String>,
     pub song_title: Option<String>,

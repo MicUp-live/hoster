@@ -1,12 +1,8 @@
-use std::path::Path;
-
 use hoster_core::audio::mixer::MixerCommand;
-use hoster_core::library::scanner::scan_root;
-use hoster_core::library::search::{SearchIndex, SongGroup};
 use hoster_core::profile::CustomizationProfile;
 use hoster_core::queue::connected_ops::{
-    connected_add_walkup_after_stage_lock, connected_call_up_next, connected_complete_item,
-    connected_defer_item, connected_reorder_active,
+    connected_add_walkup_after_stage_lock, connected_call_up_next, connected_cancel_item,
+    connected_complete_item, connected_defer_item, connected_reorder_active,
 };
 use hoster_core::queue::outbox::list_outbox;
 use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode, ShowRecord, WalkupInput};
@@ -21,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::cloud::{ConflictNotice, find_active_conflict, list_staging_items};
+use crate::playback::StageCueOverview;
 use crate::{ShellState, keyring};
 
 pub fn require_booth(window: &WebviewWindow) -> Result<(), String> {
@@ -54,9 +51,14 @@ pub struct TransportState {
     pub tempo_ratio: f32,
     pub multiplex_mode: String,
     pub vibe_playing: bool,
+    pub vibe_shuffle: bool,
+    pub vibe_intermission_db: f32,
+    pub audio_device: Option<String>,
+    pub audio_routing: String,
     pub audio_pts_ms: u64,
     pub duration_ms: u64,
     pub vibe_now_playing: Option<String>,
+    pub cue: StageCueOverview,
 }
 
 impl Default for TransportState {
@@ -67,9 +69,14 @@ impl Default for TransportState {
             tempo_ratio: 1.0,
             multiplex_mode: "stereo".to_string(),
             vibe_playing: true,
+            vibe_shuffle: true,
+            vibe_intermission_db: -6.0,
+            audio_device: None,
+            audio_routing: "unified_stereo".to_string(),
             audio_pts_ms: 0,
             duration_ms: 0,
             vibe_now_playing: None,
+            cue: StageCueOverview::default(),
         }
     }
 }
@@ -186,6 +193,7 @@ pub fn get_booth_snapshot(
     transport.audio_pts_ms = state.playback.audio_pts_ms();
     transport.duration_ms = state.playback.duration_ms();
     transport.vibe_now_playing = state.playback.vibe_now_playing();
+    transport.cue = state.playback.cue_overview();
 
     Ok(BoothSnapshot {
         active_show: recovered.active_show,
@@ -233,6 +241,14 @@ pub fn set_show_status_cmd(
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?
     };
+    if show.mode == ShowMode::Connected {
+        crate::cloud_extra::sync_connected_status_bg(
+            app.clone(),
+            state.db_path.clone(),
+            show_id,
+            status.clone(),
+        );
+    }
     if status == "ended" {
         state.playback.stop_stage();
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,6 +273,11 @@ pub fn update_announcement_cmd(
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         update_show_announcement(&store, show_id, &announcement).map_err(|e| e.to_string())?
     };
+    if show.mode == ShowMode::Connected
+        && let Some(ref eid) = show.cloud_event_id
+    {
+        crate::cloud_extra::sync_connected_announcement_bg(app.clone(), eid.clone(), announcement);
+    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)
 }
@@ -442,9 +463,24 @@ pub fn remove_queue_item_cmd(
     item_id: i64,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        remove_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+    let was_on_stage = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let item = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+        let was_on_stage = item.status == "up_next";
+        let show = get_show(&store, item.show_id).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            connected_cancel_item(&mut store, show.id, item_id).map_err(|e| e.to_string())?;
+        } else {
+            remove_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+        }
+        was_on_stage
+    };
+    if was_on_stage {
+        state.playback.stop_stage();
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = StageScene::Idle;
+        tr.is_playing = false;
+        tr.vibe_playing = true;
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(())
@@ -521,53 +557,27 @@ pub fn requeue_from_history_cmd(
     require_booth(&window)?;
     let item = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        requeue_from_history(&mut store, show_id, history_item_id).map_err(|e| e.to_string())?
+        let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            let hist = get_queue_item(&store, history_item_id).map_err(|e| e.to_string())?;
+            connected_add_walkup_after_stage_lock(
+                &mut store,
+                show_id,
+                WalkupInput {
+                    singer_name: hist.singer_name,
+                    track_id: hist.track_id,
+                    song_id: hist.song_id,
+                    song_title: hist.song_title,
+                    song_artist: hist.song_artist,
+                    key_change: hist.key_change,
+                    notes: hist.notes,
+                },
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            requeue_from_history(&mut store, show_id, history_item_id).map_err(|e| e.to_string())?
+        }
     };
     let _ = build_and_emit_projection(&app, &state);
     Ok(item)
-}
-
-#[tauri::command]
-pub fn search_library_cmd(
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    query: String,
-    limit: Option<usize>,
-) -> Result<Vec<SongGroup>, String> {
-    require_booth(&window)?;
-    let index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(index.search(&query, limit.unwrap_or(50)))
-}
-
-#[tauri::command]
-pub fn scan_library_root_cmd(
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    root_path: String,
-) -> Result<usize, String> {
-    require_booth(&window)?;
-    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let report = scan_root(&mut store, Path::new(&root_path)).map_err(|e| e.to_string())?;
-    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
-    let brands = store.list_brand_preferences().map_err(|e| e.to_string())?;
-    let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    *index = SearchIndex::build(tracks, &brands);
-    Ok(report.indexed)
-}
-
-#[tauri::command]
-pub fn set_brand_preferences_cmd(
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    brands: Vec<String>,
-) -> Result<(), String> {
-    require_booth(&window)?;
-    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    store
-        .set_brand_preferences(&brands)
-        .map_err(|e| e.to_string())?;
-    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
-    let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    *index = SearchIndex::build(tracks, &brands);
-    Ok(())
 }

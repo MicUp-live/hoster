@@ -141,11 +141,14 @@ export function SyncDialog({
   patConfigured,
   onClose,
   onSavePat,
+  onValidatePat,
   onClearPat,
   onListEvents,
   onAttachEvent,
+  onCreateEvent,
   onListSongbooks,
   onSyncSongbook,
+  onPullSongbook,
 }) {
   const dialogRef = useRef(null)
   const [patInput, setPatInput] = useState('')
@@ -155,6 +158,10 @@ export function SyncDialog({
   const [songbooks, setSongbooks] = useState([])
   const [selectedSongbook, setSelectedSongbook] = useState('')
   const [pruneMissing, setPruneMissing] = useState(false)
+  const [newEventName, setNewEventName] = useState('')
+  const [newEventVenue, setNewEventVenue] = useState('')
+  const [remotePrefix, setRemotePrefix] = useState('')
+  const [localPrefix, setLocalPrefix] = useState('')
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -190,8 +197,48 @@ export function SyncDialog({
     try {
       await onSavePat(patInput.trim())
       setPatInput('')
-      setStatusMsg('PAT saved securely to OS Keyring.')
+      if (onValidatePat) {
+        const check = await onValidatePat()
+        if (check?.valid) {
+          setStatusMsg(check.message)
+        } else if (check?.message) {
+          setErrorMsg(check.message)
+        }
+      } else {
+        setStatusMsg('PAT saved securely to OS Keyring.')
+      }
     } catch (err) {
+      setErrorMsg(String(err))
+    }
+  }
+
+  const handleCreateEvent = async (e) => {
+    e.preventDefault()
+    if (!newEventName.trim() || !selectedSongbook || !onCreateEvent) return
+    setErrorMsg('')
+    setStatusMsg('Creating cloud event on micup.live...')
+    try {
+      await onCreateEvent(newEventName.trim(), newEventVenue.trim(), selectedSongbook)
+      setNewEventName('')
+      setNewEventVenue('')
+      onClose()
+    } catch (err) {
+      setStatusMsg('')
+      setErrorMsg(String(err))
+    }
+  }
+
+  const handlePull = async () => {
+    if (!selectedSongbook || !onPullSongbook) return
+    setErrorMsg('')
+    setStatusMsg('Pulling cloud songbook songs to local library...')
+    try {
+      const report = await onPullSongbook(selectedSongbook, remotePrefix.trim(), localPrefix.trim())
+      setStatusMsg(
+        `Pulled ${report?.imported ?? 0} tracks (${report?.remapped ?? 0} paths remapped).`
+      )
+    } catch (err) {
+      setStatusMsg('')
       setErrorMsg(String(err))
     }
   }
@@ -331,6 +378,65 @@ export function SyncDialog({
                 Prune missing tracks on cloud (replacement sync)
               </label>
             </div>
+
+            {onCreateEvent && (
+              <form class="stack-form" onSubmit={handleCreateEvent}>
+                <span class="field-label">Create New Cloud Event</span>
+                <div class="inline-form">
+                  <input
+                    class="field-input"
+                    type="text"
+                    placeholder="Event name (e.g. Saturday Night)"
+                    value={newEventName}
+                    onInput={(e) => setNewEventName(e.currentTarget.value)}
+                  />
+                  <input
+                    class="field-input"
+                    type="text"
+                    placeholder="Venue (optional)"
+                    value={newEventVenue}
+                    onInput={(e) => setNewEventVenue(e.currentTarget.value)}
+                  />
+                  <button
+                    type="submit"
+                    class="btn btn--go btn--sm"
+                    disabled={!selectedSongbook || !newEventName.trim()}
+                  >
+                    Create
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {onPullSongbook && (
+              <div class="stack-form">
+                <span class="field-label">Pull Cloud Songbook (Secondary Booth Laptop)</span>
+                <div class="inline-form">
+                  <input
+                    class="field-input"
+                    type="text"
+                    placeholder="Remote prefix (e.g. D:/Karaoke)"
+                    value={remotePrefix}
+                    onInput={(e) => setRemotePrefix(e.currentTarget.value)}
+                  />
+                  <input
+                    class="field-input"
+                    type="text"
+                    placeholder="Local prefix (e.g. /Volumes/Karaoke)"
+                    value={localPrefix}
+                    onInput={(e) => setLocalPrefix(e.currentTarget.value)}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    disabled={!selectedSongbook}
+                    onClick={handlePull}
+                  >
+                    Pull Songs
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         )}
       </div>

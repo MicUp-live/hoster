@@ -8,7 +8,12 @@ export function QueuePane({
   history,
   conflict,
   onCreateOfflineShow,
+  onEditItem,
+  onListTrackVersions,
+  onSwapVersion,
+  onReorderIds,
   onSetShowStatus,
+  onRestartShow,
   onUpdateAnnouncement,
   onTriageStaging,
   onCallToStage,
@@ -24,6 +29,14 @@ export function QueuePane({
   const [announcementDraft, setAnnouncementDraft] = useState(show?.announcement ?? '')
   const [showHistory, setShowHistory] = useState(false)
   const [rejectReasons, setRejectReasons] = useState({})
+  const [offlineFormOpen, setOfflineFormOpen] = useState(false)
+  const [showNameDraft, setShowNameDraft] = useState('Karaoke Night')
+  const [venueDraft, setVenueDraft] = useState('')
+  const [editingId, setEditingId] = useState(null)
+  const [editDraft, setEditDraft] = useState({ singer_name: '', song_title: '', song_artist: '', notes: '' })
+  const [versionMenuId, setVersionMenuId] = useState(null)
+  const [versionOptions, setVersionOptions] = useState([])
+  const [dragIdx, setDragIdx] = useState(null)
 
   useEffect(() => {
     setAnnouncementDraft(show?.announcement ?? '')
@@ -47,7 +60,11 @@ export function QueuePane({
         </div>
         <div class="pane-header-actions">
           {!show ? (
-            <button type="button" class="btn btn--accent btn--sm" onClick={onCreateOfflineShow}>
+            <button
+              type="button"
+              class="btn btn--accent btn--sm"
+              onClick={() => setOfflineFormOpen((v) => !v)}
+            >
               Start Offline Show
             </button>
           ) : (
@@ -59,6 +76,15 @@ export function QueuePane({
               >
                 {show.status === 'paused' ? 'Resume Show' : 'Pause Show'}
               </button>
+              {show.mode === 'connected' && onRestartShow && (
+                <button
+                  type="button"
+                  class="btn btn--sm"
+                  onClick={() => onRestartShow(false)}
+                >
+                  Restart
+                </button>
+              )}
               <button
                 type="button"
                 class="btn btn--sm btn--danger"
@@ -77,6 +103,38 @@ export function QueuePane({
           </button>
         </div>
       </div>
+
+      {!show && offlineFormOpen && (
+        <form
+          class="inline-form"
+          onSubmit={(e) => {
+            e.preventDefault()
+            onCreateOfflineShow(showNameDraft, venueDraft)
+            setOfflineFormOpen(false)
+          }}
+        >
+          <input
+            class="field-input"
+            type="text"
+            aria-label="Show name"
+            placeholder="Show name (e.g. Friday Karaoke)"
+            value={showNameDraft}
+            onInput={(e) => setShowNameDraft(e.currentTarget.value)}
+            required
+          />
+          <input
+            class="field-input"
+            type="text"
+            aria-label="Venue name"
+            placeholder="Venue (optional)"
+            value={venueDraft}
+            onInput={(e) => setVenueDraft(e.currentTarget.value)}
+          />
+          <button type="submit" class="btn btn--accent btn--sm">
+            Launch
+          </button>
+        </form>
+      )}
 
       {conflict && (
         <div class="conflict-banner" role="alert">
@@ -185,9 +243,23 @@ export function QueuePane({
                 const isUpNext = item.status === 'up_next'
                 const stageLocked = idx < 3
                 const keyBadge = item.key_change > 0 ? `+${item.key_change}` : `${item.key_change}`
+                const isEditing = editingId === item.id
+                const isPickingVersion = versionMenuId === item.id
                 return (
                   <li
                     key={item.id}
+                    draggable
+                    onDragStart={() => setDragIdx(idx)}
+                    onDragEnd={() => setDragIdx(null)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (dragIdx === null || dragIdx === idx || !onReorderIds) return
+                      const ids = queue.map((q) => q.id)
+                      const [moved] = ids.splice(dragIdx, 1)
+                      ids.splice(idx, 0, moved)
+                      setDragIdx(null)
+                      onReorderIds(ids)
+                    }}
                     class={isUpNext ? 'queue-card queue-card--onstage' : 'queue-card'}
                   >
                     <div class="queue-card-main">
@@ -206,6 +278,81 @@ export function QueuePane({
                         {item.song_title} — <span class="muted">{item.song_artist}</span>
                       </p>
                       {item.notes && <p class="private-note">Booth note: {item.notes}</p>}
+
+                      {isEditing && onEditItem && (
+                        <form
+                          class="inline-form"
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            onEditItem({
+                              item_id: item.id,
+                              singer_name: editDraft.singer_name,
+                              song_title: editDraft.song_title,
+                              song_artist: editDraft.song_artist,
+                              notes: editDraft.notes,
+                            })
+                            setEditingId(null)
+                          }}
+                        >
+                          <input
+                            class="field-input field-input--compact"
+                            type="text"
+                            aria-label="Edit singer name"
+                            value={editDraft.singer_name}
+                            onInput={(e) =>
+                              setEditDraft((d) => ({ ...d, singer_name: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="field-input field-input--compact"
+                            type="text"
+                            aria-label="Edit song title"
+                            value={editDraft.song_title}
+                            onInput={(e) =>
+                              setEditDraft((d) => ({ ...d, song_title: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="field-input field-input--compact"
+                            type="text"
+                            aria-label="Edit private booth note"
+                            placeholder="Booth note"
+                            value={editDraft.notes}
+                            onInput={(e) =>
+                              setEditDraft((d) => ({ ...d, notes: e.currentTarget.value }))
+                            }
+                          />
+                          <button type="submit" class="btn btn--sm btn--accent">
+                            Save
+                          </button>
+                        </form>
+                      )}
+
+                      {isPickingVersion && onSwapVersion && (
+                        <div class="inline-form">
+                          {versionOptions.length === 0 ? (
+                            <span class="pane-meta">No alternate local versions found.</span>
+                          ) : (
+                            <select
+                              class="field-select"
+                              aria-label={`Select disc version for ${item.singer_name}`}
+                              value={item.track_id ?? ''}
+                              onChange={(e) => {
+                                const tid = Number(e.currentTarget.value)
+                                if (tid) onSwapVersion(item.id, tid)
+                                setVersionMenuId(null)
+                              }}
+                            >
+                              <option value="">Choose rendition...</option>
+                              {versionOptions.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.brand || 'Unknown'} · {v.disc || v.format}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div class="queue-card-actions">
@@ -216,21 +363,67 @@ export function QueuePane({
                       >
                         Call
                       </button>
+                      {onEditItem && (
+                        <button
+                          type="button"
+                          class="btn btn--sm"
+                          onClick={() => {
+                            if (isEditing) {
+                              setEditingId(null)
+                            } else {
+                              setEditingId(item.id)
+                              setEditDraft({
+                                singer_name: item.singer_name,
+                                song_title: item.song_title,
+                                song_artist: item.song_artist,
+                                notes: item.notes ?? '',
+                              })
+                            }
+                          }}
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {onListTrackVersions && (
+                        <button
+                          type="button"
+                          class="btn btn--sm"
+                          onClick={async () => {
+                            if (isPickingVersion) {
+                              setVersionMenuId(null)
+                              return
+                            }
+                            try {
+                              const opts = await onListTrackVersions(
+                                item.song_title,
+                                item.song_artist
+                              )
+                              setVersionOptions(Array.isArray(opts) ? opts : [])
+                              setVersionMenuId(item.id)
+                            } catch {
+                              setVersionOptions([])
+                              setVersionMenuId(item.id)
+                            }
+                          }}
+                        >
+                          Ver
+                        </button>
+                      )}
                       {item.video_url && (
                         <>
                           <button
                             type="button"
                             class="btn btn--sm btn--go"
-                            onClick={() => onLaunchExternalVideo(item.video_url)}
+                            onClick={() => onLaunchExternalVideo(item.id, item.video_url)}
                           >
                             External Video
                           </button>
                           <button
                             type="button"
                             class="btn btn--sm"
-                            onClick={onFinishExternalVideo}
+                            onClick={() => onFinishExternalVideo(item.id)}
                           >
-                            Restore Vibe
+                            Complete &amp; Vibe
                           </button>
                         </>
                       )}

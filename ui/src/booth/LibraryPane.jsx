@@ -7,9 +7,12 @@ export function LibraryPane({
   results,
   libraryRoots,
   brandPreferences,
+  scanProgress = null,
   onQueryChange,
   onQueueTrack,
   onScanRoot,
+  onRemoveRoot,
+  onPickFolder,
   onSaveBrands,
 }) {
   const [expandedKey, setExpandedKey] = useState(null)
@@ -168,10 +171,34 @@ export function LibraryPane({
                 value={rootDraft}
                 onInput={(e) => setRootDraft(e.currentTarget.value)}
               />
+              {onPickFolder && (
+                <button
+                  type="button"
+                  class="btn btn--sm"
+                  onClick={async () => {
+                    const picked = await onPickFolder('Select Karaoke Library Folder').catch(
+                      () => null
+                    )
+                    if (picked) {
+                      setRootDraft(picked)
+                      onScanRoot(picked)
+                    }
+                  }}
+                >
+                  Browse…
+                </button>
+              )}
               <button type="submit" class="btn btn--accent btn--sm">
                 Scan
               </button>
             </div>
+            {scanProgress && (
+              <p class="pane-meta" role="status">
+                {scanProgress.phase === 'analyzing'
+                  ? `Analyzing loudness/silence: ${scanProgress.analyzed}/${scanProgress.total_to_analyze} tracks...`
+                  : `Scanning ${scanProgress.root_path}...`}
+              </p>
+            )}
           </form>
 
           <form class="stack-form" onSubmit={handleBrandsSubmit}>
@@ -197,7 +224,25 @@ export function LibraryPane({
             {libraryRoots.map((root) => (
               <li key={root.id} class="root-item">
                 <span class="mono-text">{root.path}</span>
-                <span class="mono-pill">{root.track_count} tracks</span>
+                <div class="library-group-actions">
+                  <span class="mono-pill">{root.track_count} tracks</span>
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    onClick={() => onScanRoot(root.path)}
+                  >
+                    Rescan
+                  </button>
+                  {onRemoveRoot && (
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--danger"
+                      onClick={() => onRemoveRoot(root.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               </li>
             ))}
           </ul>

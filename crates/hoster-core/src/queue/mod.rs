@@ -253,6 +253,12 @@ pub fn edit_queue_item(
     if let Some(track_id) = patch.track_id {
         item.track_id = track_id;
     }
+    if let Some(singer) = patch.singer_name {
+        if singer.trim().is_empty() {
+            return Err(QueueError::EmptyRequiredField);
+        }
+        item.singer_name = singer.trim().to_string();
+    }
     if let Some(song_id) = patch.song_id {
         item.song_id = song_id.trim().to_string();
     }
@@ -274,10 +280,11 @@ pub fn edit_queue_item(
 
     store.conn().execute(
         "UPDATE queue_items
-         SET track_id = ?1, song_id = ?2, song_title = ?3, song_artist = ?4,
-             key_change = ?5, notes = ?6, updated_at = ?7
-         WHERE id = ?8 AND status IN ('up_next', 'accepted')",
+         SET singer_name = ?1, track_id = ?2, song_id = ?3, song_title = ?4, song_artist = ?5,
+             key_change = ?6, notes = ?7, updated_at = ?8
+         WHERE id = ?9 AND status IN ('up_next', 'accepted')",
         params![
+            item.singer_name,
             item.track_id,
             item.song_id,
             item.song_title,

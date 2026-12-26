@@ -146,3 +146,32 @@ pub fn analyze_pcm(
         tail_out_ms,
     })
 }
+
+/// Downsamples interleaved stereo PCM into `buckets` peak-amplitude bars (`0..=100`)
+/// for lightweight Booth waveform rendering.
+#[must_use]
+pub fn compute_waveform_peaks(stereo_samples: &[f32], buckets: usize) -> Vec<u8> {
+    if buckets == 0 || stereo_samples.len() < 2 {
+        return Vec::new();
+    }
+    let total_frames = stereo_samples.len() / 2;
+    let mut peaks = Vec::with_capacity(buckets);
+    for b in 0..buckets {
+        let start_f = (b * total_frames) / buckets;
+        let end_f = (((b + 1) * total_frames) / buckets)
+            .max(start_f + 1)
+            .min(total_frames);
+        let mut max_abs = 0.0_f32;
+        for f in start_f..end_f {
+            let l = stereo_samples[f * 2].abs();
+            let r = stereo_samples[f * 2 + 1].abs();
+            let v = l.max(r);
+            if v > max_abs {
+                max_abs = v;
+            }
+        }
+        let pct = (max_abs.min(1.0) * 100.0).round() as u8;
+        peaks.push(pct);
+    }
+    peaks
+}

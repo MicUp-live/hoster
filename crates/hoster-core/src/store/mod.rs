@@ -288,6 +288,95 @@ impl Store {
             .optional()
             .map_err(Into::into)
     }
+
+    pub fn update_track_analysis(
+        &self,
+        track_id: i64,
+        duration_ms: u64,
+        integrated_lufs: f64,
+        true_peak_dbtp: f64,
+        lead_in_ms: u64,
+        tail_out_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE tracks
+             SET duration_ms = ?1, integrated_lufs = ?2, true_peak_dbtp = ?3,
+                 lead_in_ms = ?4, tail_out_ms = ?5
+             WHERE id = ?6",
+            params![
+                duration_ms as i64,
+                integrated_lufs,
+                true_peak_dbtp,
+                lead_in_ms as i64,
+                tail_out_ms as i64,
+                track_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_vibe_source(
+        &self,
+        folder_path: &str,
+        shuffle: bool,
+        cursor_idx: usize,
+    ) -> Result<i64, StoreError> {
+        let name = Path::new(folder_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Vibe Folder");
+        self.conn.execute(
+            "INSERT INTO vibe_sources (name, path, is_shuffle, cursor_idx)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+                is_shuffle = excluded.is_shuffle,
+                cursor_idx = excluded.cursor_idx",
+            params![name, folder_path, i64::from(shuffle), cursor_idx as i64],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM vibe_sources WHERE path = ?1",
+            params![folder_path],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn update_vibe_cursor(
+        &self,
+        folder_path: &str,
+        cursor_idx: usize,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE vibe_sources SET cursor_idx = ?1 WHERE path = ?2",
+            params![cursor_idx as i64, folder_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_latest_vibe_source(&self) -> Result<Option<(String, bool, usize)>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT path, is_shuffle, cursor_idx FROM vibe_sources ORDER BY id DESC LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)?.max(0) as usize,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn remove_library_root(&mut self, root_id: i64) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM tracks WHERE root_id = ?1", params![root_id])?;
+        tx.execute("DELETE FROM library_roots WHERE id = ?1", params![root_id])?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn sha256_hex(input: &str) -> String {

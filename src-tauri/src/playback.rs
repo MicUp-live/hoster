@@ -1,42 +1,18 @@
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
+use hoster_core::audio::dsp::MultiplexMode;
 use hoster_core::audio::mixer::{AudioClock, MixerCommand, MixerConfig};
 use hoster_core::audio::output::AudioOutputStream;
-use hoster_core::media::cdg::{CDG_HEIGHT, CDG_WIDTH, CdgPlayer};
-use hoster_core::media::decoder::{DecodedAudio, decode_audio_bytes, decode_audio_file};
-use hoster_core::media::lrc::LrcDocument;
-use hoster_core::media::zip_archive::load_cdg_zip_from_path;
 use hoster_core::stage::{StageMediaRegistry, StageVisualMode};
 use rtrb::Producer;
-use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use crate::playback_vibe::{
-    VibeWorkerMsg, find_companion_audio, resample_stereo, spawn_vibe_worker,
-};
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PlaybackTick {
-    pub audio_pts_ms: u64,
-    pub duration_ms: u64,
-    pub is_playing: bool,
-    pub visual_mode: StageVisualMode,
-    pub vibe_now_playing: Option<String>,
-}
-
-pub struct StageTrackLoad {
-    pub path: PathBuf,
-    pub format: String,
-    pub semitones: i8,
-    pub tempo_ratio: f32,
-    pub multiplex: MultiplexMode,
-    pub track_lufs: f64,
-}
+use crate::playback_stage::{ActiveStageDecode, emit_playback_ticks, prepare_stage_track};
+pub use crate::playback_stage::{StageCueOverview, StageTrackLoad};
+use crate::playback_vibe::{VibeWorkerMsg, spawn_vibe_worker};
 
 enum StageWorkerMsg {
     LoadAndPlay(StageTrackLoad),
@@ -44,62 +20,106 @@ enum StageWorkerMsg {
     SetSemitones(i8),
     SetTempo(f32),
     SetMultiplex(MultiplexMode),
+    SeekMs(u64),
     Stop,
+    RebindMixer {
+        output_sr: u32,
+        clock: Arc<AudioClock>,
+        stage_tx: Option<Producer<[f32; 2]>>,
+    },
 }
 
-/// Live dual-bus audio + stage visual playback runtime owning the `cpal` stream
-/// (hosted on a dedicated thread so `PlaybackRuntime` is `Send + Sync`),
+type AudioReconfigReq = (
+    Option<String>,
+    MixerConfig,
+    mpsc::SyncSender<Result<(u32, hoster_core::audio::mixer::MixerHandles), String>>,
+);
+
+/// Live dual-bus audio + stage visual playback runtime owning the `cpal` stream,
 /// Stage DSP/decode worker, and Vibe filler worker.
 pub struct PlaybackRuntime {
-    clock: Arc<AudioClock>,
+    clock: Arc<Mutex<Arc<AudioClock>>>,
     cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
+    audio_reconfig_tx: mpsc::Sender<AudioReconfigReq>,
     stage_ctrl: mpsc::Sender<StageWorkerMsg>,
     vibe_ctrl: mpsc::Sender<VibeWorkerMsg>,
     active_visual: Arc<Mutex<StageVisualMode>>,
+    cue_overview: Arc<Mutex<StageCueOverview>>,
     duration_ms: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
     vibe_now_playing: Arc<Mutex<Option<String>>>,
 }
 
 impl PlaybackRuntime {
-    pub fn start(app: AppHandle, media_registry: Arc<StageMediaRegistry>) -> Self {
+    pub fn start(
+        app: AppHandle,
+        media_registry: Arc<StageMediaRegistry>,
+        db_path: Option<PathBuf>,
+        initial_device: Option<String>,
+        initial_cfg: MixerConfig,
+    ) -> Self {
+        let (reconfig_tx, reconfig_rx) = mpsc::channel::<AudioReconfigReq>();
         let (init_tx, init_rx) = mpsc::sync_channel(1);
         let _ = std::thread::Builder::new()
             .name("audio-output-host".to_string())
             .spawn(move || {
-                match AudioOutputStream::start(None, MixerConfig::default()) {
-                    Ok((stream, handles)) => {
-                        let sr = stream.sample_rate;
-                        let _ = init_tx.send(Some((sr, handles)));
-                        // Keep `cpal::Stream` alive on this thread for the lifetime of the app.
-                        loop {
-                            std::thread::park();
+                let mut active_dev = initial_device;
+                let mut active_cfg = initial_cfg;
+                let mut _active_stream =
+                    match AudioOutputStream::start(active_dev.as_deref(), active_cfg) {
+                        Ok((stream, handles)) => {
+                            let sr = stream.sample_rate;
+                            let _ = init_tx.send(Some((sr, handles)));
+                            Some(stream)
                         }
-                    }
-                    Err(_) => {
-                        let _ = init_tx.send(None);
+                        Err(_) => {
+                            let _ = init_tx.send(None);
+                            None
+                        }
+                    };
+                while let Ok((dev, cfg, reply)) = reconfig_rx.recv() {
+                    _active_stream = None;
+                    match AudioOutputStream::start(dev.as_deref(), cfg) {
+                        Ok((stream, handles)) => {
+                            let sr = stream.sample_rate;
+                            active_dev = dev;
+                            active_cfg = cfg;
+                            _active_stream = Some(stream);
+                            let _ = reply.send(Ok((sr, handles)));
+                        }
+                        Err(e) => {
+                            if let Ok((fallback, _)) =
+                                AudioOutputStream::start(active_dev.as_deref(), active_cfg)
+                            {
+                                _active_stream = Some(fallback);
+                            }
+                            let _ = reply.send(Err(e.to_string()));
+                        }
                     }
                 }
             });
 
-        let (output_sr, clock, cmd_tx, stage_tx, vibe_tx) = match init_rx.recv().ok().flatten() {
-            Some((sr, handles)) => (
-                sr,
-                handles.clock,
-                Arc::new(Mutex::new(Some(handles.cmd_tx))),
-                Some(handles.stage_tx),
-                Some(handles.vibe_tx),
-            ),
-            None => (
-                48_000,
-                Arc::new(AudioClock::new()),
-                Arc::new(Mutex::new(None)),
-                None,
-                None,
-            ),
-        };
+        let (output_sr, initial_clock, cmd_tx, stage_tx, vibe_tx) =
+            match init_rx.recv().ok().flatten() {
+                Some((sr, handles)) => (
+                    sr,
+                    handles.clock,
+                    Arc::new(Mutex::new(Some(handles.cmd_tx))),
+                    Some(handles.stage_tx),
+                    Some(handles.vibe_tx),
+                ),
+                None => (
+                    48_000,
+                    Arc::new(AudioClock::new()),
+                    Arc::new(Mutex::new(None)),
+                    None,
+                    None,
+                ),
+            };
 
+        let clock = Arc::new(Mutex::new(Arc::clone(&initial_clock)));
         let active_visual = Arc::new(Mutex::new(StageVisualMode::IdleBackdrop));
+        let cue_overview = Arc::new(Mutex::new(StageCueOverview::default()));
         let duration_ms = Arc::new(AtomicU64::new(0));
         let is_playing = Arc::new(AtomicBool::new(false));
         let vibe_now_playing = Arc::new(Mutex::new(None));
@@ -108,31 +128,66 @@ impl PlaybackRuntime {
         let (vibe_ctrl, vibe_rx) = mpsc::channel();
 
         spawn_stage_worker(
-            app.clone(),
+            app,
             media_registry,
+            db_path.clone(),
             output_sr,
-            Arc::clone(&clock),
+            initial_clock,
             Arc::clone(&cmd_tx),
             stage_tx,
             stage_rx,
             Arc::clone(&active_visual),
+            Arc::clone(&cue_overview),
             Arc::clone(&duration_ms),
             Arc::clone(&is_playing),
             Arc::clone(&vibe_now_playing),
         );
 
-        spawn_vibe_worker(output_sr, vibe_tx, vibe_rx, Arc::clone(&vibe_now_playing));
+        spawn_vibe_worker(
+            output_sr,
+            db_path,
+            vibe_tx,
+            vibe_rx,
+            Arc::clone(&vibe_now_playing),
+        );
 
         Self {
             clock,
             cmd_tx,
+            audio_reconfig_tx: reconfig_tx,
             stage_ctrl,
             vibe_ctrl,
             active_visual,
+            cue_overview,
             duration_ms,
             is_playing,
             vibe_now_playing,
         }
+    }
+
+    pub fn reconfigure_audio(
+        &self,
+        device_name: Option<String>,
+        cfg: MixerConfig,
+    ) -> Result<u32, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.audio_reconfig_tx
+            .send((device_name, cfg, reply_tx))
+            .map_err(|_| "audio output host thread stopped".to_string())?;
+        let (sr, handles) = reply_rx
+            .recv()
+            .map_err(|_| "audio reconfigure cancelled".to_string())??;
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&handles.clock);
+        *self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(handles.cmd_tx);
+        let _ = self.stage_ctrl.send(StageWorkerMsg::RebindMixer {
+            output_sr: sr,
+            clock: handles.clock,
+            stage_tx: Some(handles.stage_tx),
+        });
+        let _ = self
+            .vibe_ctrl
+            .send(VibeWorkerMsg::RebindTx(Some(handles.vibe_tx), sr));
+        Ok(sr)
     }
 
     pub fn send_mixer_cmd(&self, cmd: MixerCommand) {
@@ -167,17 +222,29 @@ impl PlaybackRuntime {
         let _ = self.stage_ctrl.send(StageWorkerMsg::SetMultiplex(mode));
     }
 
+    pub fn seek_stage_ms(&self, target_ms: u64) {
+        let _ = self.stage_ctrl.send(StageWorkerMsg::SeekMs(target_ms));
+    }
+
     pub fn stop_stage(&self) {
         let _ = self.stage_ctrl.send(StageWorkerMsg::Stop);
         self.send_mixer_cmd(MixerCommand::FinishStage);
     }
 
-    pub fn load_vibe_folder(&self, folder: PathBuf) {
-        let _ = self.vibe_ctrl.send(VibeWorkerMsg::LoadFolder(folder));
+    pub fn load_vibe_folder(&self, folder: PathBuf, shuffle: bool, cursor: usize) {
+        let _ = self.vibe_ctrl.send(VibeWorkerMsg::LoadFolder {
+            folder,
+            shuffle,
+            cursor,
+        });
     }
 
     pub fn set_vibe_playing(&self, playing: bool) {
         let _ = self.vibe_ctrl.send(VibeWorkerMsg::SetPlaying(playing));
+    }
+
+    pub fn set_vibe_shuffle(&self, shuffle: bool) {
+        let _ = self.vibe_ctrl.send(VibeWorkerMsg::SetShuffle(shuffle));
     }
 
     pub fn skip_vibe(&self) {
@@ -194,7 +261,10 @@ impl PlaybackRuntime {
     }
 
     pub fn audio_pts_ms(&self) -> u64 {
-        self.clock.visual_pts_ms()
+        self.clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .visual_pts_ms()
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -212,6 +282,13 @@ impl PlaybackRuntime {
             .clone()
     }
 
+    pub fn cue_overview(&self) -> StageCueOverview {
+        self.cue_overview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn vibe_now_playing(&self) -> Option<String> {
         self.vibe_now_playing
             .lock()
@@ -220,28 +297,18 @@ impl PlaybackRuntime {
     }
 }
 
-struct ActiveStageDecode {
-    samples: Vec<f32>,
-    cursor: usize,
-    pending_frames: Vec<[f32; 2]>,
-    pending_cursor: usize,
-    dsp: StageDspChain,
-    cdg: Option<CdgPlayer>,
-    lrc: Option<LrcDocument>,
-    last_lrc_idx: Option<usize>,
-    dsp_out: Vec<f32>,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_stage_worker(
     app: AppHandle,
     media_registry: Arc<StageMediaRegistry>,
-    output_sr: u32,
-    clock: Arc<AudioClock>,
+    db_path: Option<PathBuf>,
+    initial_sr: u32,
+    mut clock: Arc<AudioClock>,
     cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
     mut stage_tx: Option<Producer<[f32; 2]>>,
     rx: mpsc::Receiver<StageWorkerMsg>,
     active_visual: Arc<Mutex<StageVisualMode>>,
+    cue_overview: Arc<Mutex<StageCueOverview>>,
     duration_ms: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
     vibe_now_playing: Arc<Mutex<Option<String>>>,
@@ -249,32 +316,67 @@ fn spawn_stage_worker(
     let _ = std::thread::Builder::new()
         .name("stage-dsp-worker".to_string())
         .spawn(move || {
+            let mut output_sr = initial_sr.max(8_000);
             let mut active: Option<ActiveStageDecode> = None;
             let mut paused = false;
+            let mut seek_guard: Option<(u64, Instant)> = None;
             let mut last_tick = Instant::now();
             let mut last_cdg = Instant::now();
-            let block_samples = ((output_sr as usize) / 100).max(256) * 2; // ~10ms stereo
 
             loop {
+                let block_samples = ((output_sr as usize) / 100).max(256) * 2;
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
                         StageWorkerMsg::LoadAndPlay(load) => {
-                            active = prepare_stage_track(
+                            match prepare_stage_track(
                                 &load,
                                 output_sr,
+                                db_path.as_ref(),
                                 &media_registry,
                                 &active_visual,
+                                &cue_overview,
                                 &duration_ms,
-                            );
-                            paused = false;
-                            is_playing.store(active.is_some(), Ordering::Relaxed);
-                            if let Ok(mut guard) = cmd_tx.lock()
-                                && let Some(tx) = guard.as_mut()
-                            {
-                                let _ = tx.push(MixerCommand::ResetStageClock);
-                                let _ = tx.push(MixerCommand::SetTempoRatio(load.tempo_ratio));
-                                if active.is_some() {
-                                    let _ = tx.push(MixerCommand::StartStage);
+                            ) {
+                                Ok(mut prepared) => {
+                                    let start_ms = prepared.lead_in_ms;
+                                    if let Some(cdg) = prepared.cdg.as_mut()
+                                        && cdg.seek_ms(start_ms)
+                                    {
+                                        let _ = app.emit_to(
+                                            "stage",
+                                            "stage:cdg-frame",
+                                            cdg.render_rgba(),
+                                        );
+                                    }
+                                    active = Some(prepared);
+                                    paused = false;
+                                    seek_guard = Some((
+                                        start_ms,
+                                        Instant::now() + Duration::from_millis(300),
+                                    ));
+                                    is_playing.store(true, Ordering::Relaxed);
+                                    if let Ok(mut guard) = cmd_tx.lock()
+                                        && let Some(tx) = guard.as_mut()
+                                    {
+                                        let _ = tx.push(MixerCommand::SeekStagePtsMs(start_ms));
+                                        let _ =
+                                            tx.push(MixerCommand::SetTempoRatio(load.tempo_ratio));
+                                        let _ = tx.push(MixerCommand::StartStage);
+                                    }
+                                }
+                                Err(err_msg) => {
+                                    active = None;
+                                    paused = false;
+                                    is_playing.store(false, Ordering::Relaxed);
+                                    duration_ms.store(0, Ordering::Relaxed);
+                                    *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        StageCueOverview::default();
+                                    if let Ok(mut guard) = cmd_tx.lock()
+                                        && let Some(tx) = guard.as_mut()
+                                    {
+                                        let _ = tx.push(MixerCommand::StageDecodeError);
+                                    }
+                                    let _ = app.emit_to("booth", "playback:error", err_msg);
                                 }
                             }
                         }
@@ -297,6 +399,30 @@ fn spawn_stage_worker(
                                 a.dsp.set_multiplex(m);
                             }
                         }
+                        StageWorkerMsg::SeekMs(target_ms) => {
+                            if let Some(a) = active.as_mut() {
+                                let clamped = target_ms.min(duration_ms.load(Ordering::Relaxed));
+                                let frame_idx = ((clamped * u64::from(output_sr)) / 1_000) as usize;
+                                a.cursor = (frame_idx * 2).min(a.samples.len() & !1);
+                                a.pending_frames.clear();
+                                a.pending_cursor = 0;
+                                a.dsp.reset();
+                                a.last_lrc_idx = None;
+                                if let Some(cdg) = a.cdg.as_mut()
+                                    && cdg.seek_ms(clamped)
+                                {
+                                    let _ =
+                                        app.emit_to("stage", "stage:cdg-frame", cdg.render_rgba());
+                                }
+                                if let Ok(mut guard) = cmd_tx.lock()
+                                    && let Some(tx) = guard.as_mut()
+                                {
+                                    let _ = tx.push(MixerCommand::SeekStagePtsMs(clamped));
+                                }
+                                seek_guard =
+                                    Some((clamped, Instant::now() + Duration::from_millis(300)));
+                            }
+                        }
                         StageWorkerMsg::Stop => {
                             active = None;
                             paused = false;
@@ -305,14 +431,33 @@ fn spawn_stage_worker(
                             media_registry.clear();
                             *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
                                 StageVisualMode::IdleBackdrop;
+                            *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
+                                StageCueOverview::default();
+                        }
+                        StageWorkerMsg::RebindMixer {
+                            output_sr: new_sr,
+                            clock: new_clock,
+                            stage_tx: new_tx,
+                        } => {
+                            output_sr = new_sr.max(8_000);
+                            clock = new_clock;
+                            stage_tx = new_tx;
+                            active = None;
+                            paused = false;
+                            seek_guard = None;
+                            is_playing.store(false, Ordering::Relaxed);
+                            duration_ms.store(0, Ordering::Relaxed);
+                            media_registry.clear();
+                            *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
+                                StageVisualMode::IdleBackdrop;
+                            *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
+                                StageCueOverview::default();
                         }
                     }
                 }
 
                 let mut progressed = false;
                 if !paused && let Some(a) = active.as_mut() {
-                    // 1. Drain any buffered DSP frames before running the next Rubber Band block
-                    //    so tempo < 1.0 or is_final flushes never drop tail frames.
                     if let Some(tx) = stage_tx.as_mut() {
                         while a.pending_cursor < a.pending_frames.len() {
                             if tx.push(a.pending_frames[a.pending_cursor]).is_ok() {
@@ -326,7 +471,6 @@ fn spawn_stage_worker(
                         a.pending_cursor = a.pending_frames.len();
                     }
 
-                    // 2. Decode/DSP next block only once pending_frames is fully pushed.
                     if a.pending_cursor >= a.pending_frames.len() && a.cursor < a.samples.len() {
                         let end = (a.cursor + block_samples).min(a.samples.len());
                         let is_final = end >= a.samples.len();
@@ -342,14 +486,32 @@ fn spawn_stage_worker(
                     }
 
                     let pts_ms = clock.visual_pts_ms();
+                    let seek_settling = match seek_guard {
+                        Some((target, deadline))
+                            if pts_ms > target.saturating_add(250) && Instant::now() < deadline =>
+                        {
+                            true
+                        }
+                        Some(_) => {
+                            seek_guard = None;
+                            false
+                        }
+                        None => false,
+                    };
                     let track_dur = duration_ms.load(Ordering::Relaxed);
-                    let ring_drained = stage_tx.as_ref().is_none_or(|tx| {
-                        tx.slots() + 64 >= tx.buffer().capacity() || pts_ms >= track_dur
-                    });
+                    let tail_reached = !seek_settling
+                        && a.tail_out_ms > 0
+                        && a.tail_out_ms < track_dur
+                        && pts_ms >= a.tail_out_ms;
+                    let ring_drained = !seek_settling
+                        && stage_tx.as_ref().is_none_or(|tx| {
+                            tx.slots() + 64 >= tx.buffer().capacity() || pts_ms >= track_dur
+                        });
 
-                    if a.cursor >= a.samples.len()
-                        && a.pending_cursor >= a.pending_frames.len()
-                        && ring_drained
+                    if tail_reached
+                        || (a.cursor >= a.samples.len()
+                            && a.pending_cursor >= a.pending_frames.len()
+                            && ring_drained)
                     {
                         active = None;
                         is_playing.store(false, Ordering::Relaxed);
@@ -357,6 +519,8 @@ fn spawn_stage_worker(
                         media_registry.clear();
                         *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
                             StageVisualMode::IdleBackdrop;
+                        *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
+                            StageCueOverview::default();
                         if let Ok(mut guard) = cmd_tx.lock()
                             && let Some(tx) = guard.as_mut()
                         {
@@ -371,8 +535,7 @@ fn spawn_stage_worker(
                             && cdg.seek_ms(pts_ms)
                         {
                             last_cdg = Instant::now();
-                            let rgba = cdg.render_rgba();
-                            let _ = app.emit_to("stage", "stage:cdg-frame", rgba);
+                            let _ = app.emit_to("stage", "stage:cdg-frame", cdg.render_rgba());
                         }
                         if let Some(lrc) = a.lrc.as_ref() {
                             let idx = lrc.active_line_index(pts_ms);
@@ -391,21 +554,24 @@ fn spawn_stage_worker(
 
                 if last_tick.elapsed() >= Duration::from_millis(65) {
                     last_tick = Instant::now();
-                    let tick = PlaybackTick {
-                        audio_pts_ms: clock.visual_pts_ms(),
-                        duration_ms: duration_ms.load(Ordering::Relaxed),
-                        is_playing: is_playing.load(Ordering::Relaxed),
-                        visual_mode: active_visual
+                    emit_playback_ticks(
+                        &app,
+                        clock.visual_pts_ms(),
+                        duration_ms.load(Ordering::Relaxed),
+                        is_playing.load(Ordering::Relaxed),
+                        active_visual
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone(),
-                        vibe_now_playing: vibe_now_playing
+                        vibe_now_playing
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone(),
-                    };
-                    let _ = app.emit_to("booth", "playback:tick", &tick);
-                    let _ = app.emit_to("stage", "playback:tick", &tick);
+                        cue_overview
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                    );
                 }
 
                 if !progressed {
@@ -413,85 +579,4 @@ fn spawn_stage_worker(
                 }
             }
         });
-}
-
-fn prepare_stage_track(
-    load: &StageTrackLoad,
-    output_sr: u32,
-    media_registry: &Arc<StageMediaRegistry>,
-    active_visual: &Arc<Mutex<StageVisualMode>>,
-    duration_ms: &Arc<AtomicU64>,
-) -> Option<ActiveStageDecode> {
-    // Always invalidate any prior video token before loading a new track (HC04).
-    media_registry.clear();
-
-    let mut cdg: Option<CdgPlayer> = None;
-    let mut lrc: Option<LrcDocument> = None;
-    let visual: StageVisualMode;
-    let decoded: DecodedAudio;
-
-    match load.format.as_str() {
-        "cdg_zip" => {
-            let zip_media = load_cdg_zip_from_path(&load.path).ok()?;
-            decoded = decode_audio_bytes(zip_media.audio_bytes, Some(&zip_media.audio_ext)).ok()?;
-            cdg = Some(CdgPlayer::from_bytes(&zip_media.cdg_bytes));
-            visual = StageVisualMode::CdgCanvas {
-                width: CDG_WIDTH as u32,
-                height: CDG_HEIGHT as u32,
-            };
-        }
-        "cdg_pair" => {
-            let cdg_bytes = fs::read(&load.path).ok()?;
-            let audio_path = find_companion_audio(&load.path)?;
-            decoded = decode_audio_file(&audio_path).ok()?;
-            cdg = Some(CdgPlayer::from_bytes(&cdg_bytes));
-            visual = StageVisualMode::CdgCanvas {
-                width: CDG_WIDTH as u32,
-                height: CDG_HEIGHT as u32,
-            };
-        }
-        "audio_lrc" => {
-            let lrc_text = fs::read_to_string(&load.path).ok()?;
-            let doc = LrcDocument::parse(&lrc_text);
-            let audio_path = find_companion_audio(&load.path)?;
-            decoded = decode_audio_file(&audio_path).ok()?;
-            let lines = doc.lines.iter().map(|l| l.text.clone()).collect();
-            lrc = Some(doc);
-            visual = StageVisualMode::Lrc {
-                lines,
-                active_index: None,
-            };
-        }
-        "video" => {
-            decoded = decode_audio_file(&load.path).ok()?;
-            let token = media_registry.rotate_token(&load.path);
-            visual = StageVisualMode::Video { media_token: token };
-        }
-        _ => {
-            decoded = decode_audio_file(&load.path).ok()?;
-            visual = StageVisualMode::Visualizer;
-        }
-    }
-
-    let samples = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
-    let mut dsp = StageDspChain::new(output_sr, -14.0, load.track_lufs).ok()?;
-    dsp.set_semitones(load.semitones);
-    dsp.set_tempo_ratio(f64::from(load.tempo_ratio));
-    dsp.set_multiplex(load.multiplex);
-
-    // Commit visual mode and duration only after decode + DSP initialization succeed.
-    duration_ms.store(decoded.duration_ms(), Ordering::Relaxed);
-    *active_visual.lock().unwrap_or_else(|e| e.into_inner()) = visual;
-
-    Some(ActiveStageDecode {
-        samples,
-        cursor: 0,
-        pending_frames: Vec::with_capacity(2048),
-        pending_cursor: 0,
-        dsp,
-        cdg,
-        lrc,
-        last_lrc_idx: None,
-        dsp_out: Vec::with_capacity(4096),
-    })
 }
