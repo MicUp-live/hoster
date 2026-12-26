@@ -1,0 +1,13 @@
+{
+  "name": "micup-hoster-vignettes",
+  "private": true,
+  "type": "module",
+  "description": "Playwright multi-window vignette runner for MicUp.live Hoster (Booth Console + Stage TV backed by real Rust hoster-core)",
+  "scripts": {
+    "run": "node run.mjs",
+    "all": "node run.mjs --all"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  }
+}

@@ -1,0 +1,200 @@
+import http from 'node:http'
+
+/**
+ * Local in-process mock `micup.live` REST API server obeying HC06/HC08 wire contracts
+ * so Connected Mode vignettes exercise real `MicupClient`, outbox draining, 409 conflicts,
+ * and presigned S3 songbook sync over HTTP.
+ */
+export async function startMockCloudServer() {
+  const state = {
+    queueVersion: 3,
+    forceConflictOnNextReorder: false,
+    events: [
+      {
+        id: 'ev_neon_01',
+        songbook_id: 'sb_neon_01',
+        name: 'Saturday Night at Neon Lounge',
+        venue_name: 'Neon Lounge',
+        join_code: 'NEON42',
+        status: 'active',
+        rotation_mode: 'round_robin',
+        queue_version: 3,
+        current_round: 1,
+        announcement: 'Welcome to Neon Lounge Karaoke!',
+      },
+    ],
+    songbooks: [
+      {
+        id: 'sb_neon_01',
+        name: 'The Neon Lounge Songbook',
+        song_count: 3,
+      },
+    ],
+    songbookSongs: [
+      {
+        id: 'trk_a1b2c3d4e5f60718293a4b5c',
+        artist: 'Toto',
+        title: 'Africa',
+        genre: '80s',
+        disc: 'SC8100-01',
+        source: 'Sound Choice',
+        location: 'D:/Karaoke/SC8100-01 - Toto - Africa.zip',
+      },
+      {
+        id: 'trk_b2c3d4e5f60718293a4b5c6d',
+        artist: 'Journey',
+        title: 'Dont Stop Believin',
+        genre: 'Rock',
+        disc: 'CB5001-02',
+        source: 'Chartbuster',
+        location: 'D:/Karaoke/CB5001-02 - Journey - Dont Stop Believin.zip',
+      },
+    ],
+    requests: [
+      {
+        id: 'req_alice_1',
+        singer_name: 'Alice',
+        song_id: 'trk_a1b2c3d4e5f60718293a4b5c',
+        song_title: 'Africa',
+        song_artist: 'Toto',
+        status: 'accepted',
+        rank: 1,
+        round: 1,
+        singer_turn: 1,
+        key_change: 2,
+        notes: 'Prefers Sound Choice',
+        created_at: '2026-12-26T20:00:00Z',
+      },
+      {
+        id: 'req_bob_2',
+        singer_name: 'Bob',
+        song_id: 'trk_b2c3d4e5f60718293a4b5c6d',
+        song_title: 'Dont Stop Believin',
+        song_artist: 'Journey',
+        status: 'accepted',
+        rank: 2,
+        round: 1,
+        singer_turn: 1,
+        key_change: -1,
+        created_at: '2026-12-26T20:01:00Z',
+      },
+      {
+        id: 'req_charlie_pending',
+        singer_name: 'Charlie',
+        song_title: 'Jolene',
+        song_artist: 'Dolly Parton',
+        video_url: 'https://example.com/karaoke/jolene',
+        status: 'pending',
+        rank: 3,
+        round: 1,
+        singer_turn: 1,
+        key_change: 0,
+        created_at: '2026-12-26T20:02:00Z',
+      },
+    ],
+  }
+
+  let baseUrl = ''
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const jsonBody = rawBody ? (() => { try { return JSON.parse(rawBody) } catch { return {} } })() : {}
+    const url = new URL(req.url, baseUrl || 'http://127.0.0.1')
+    const p = url.pathname
+
+    const send = (code, data, extraHeaders = {}) => {
+      const payload = JSON.stringify(data)
+      res.writeHead(code, { 'Content-Type': 'application/json', ...extraHeaders })
+      res.end(payload)
+    }
+
+    if (req.method === 'PUT' && p === '/s3-upload') {
+      res.writeHead(200)
+      res.end()
+      return
+    }
+    if (req.method === 'GET' && p === '/api/v1/events') {
+      return send(200, { events: state.events })
+    }
+    if (req.method === 'GET' && p === '/api/v1/songbooks') {
+      return send(200, { songbooks: state.songbooks })
+    }
+    if (req.method === 'GET' && p.endsWith('/songs')) {
+      return send(200, state.songbookSongs)
+    }
+    if (req.method === 'POST' && p.endsWith('/import-uploads')) {
+      return send(200, {
+        upload_url: `${baseUrl}/s3-upload`,
+        job: { id: 'job_01', status: 'pending' },
+      })
+    }
+    if (req.method === 'POST' && p.endsWith('/complete')) {
+      return send(200, { id: 'job_01', status: 'completed' })
+    }
+    if (req.method === 'GET' && p.includes('/import-jobs/')) {
+      return send(200, { id: 'job_01', status: 'completed', imported_count: 2 })
+    }
+    if (req.method === 'GET' && p.endsWith('/requests')) {
+      const since = Number(url.searchParams.get('since') || '0')
+      if (since && since >= state.queueVersion) {
+        res.writeHead(204, { 'X-Queue-Version': String(state.queueVersion) })
+        res.end()
+        return
+      }
+      return send(
+        200,
+        { queue_version: state.queueVersion, current_round: 1, requests: state.requests },
+        { 'X-Queue-Version': String(state.queueVersion) }
+      )
+    }
+    if (req.method === 'PATCH' && p.includes('/requests/')) {
+      const reqId = p.split('/').pop()
+      const found = state.requests.find((r) => r.id === reqId)
+      if (!found) return send(404, { error: 'not_found' })
+      if (jsonBody.status) found.status = jsonBody.status
+      if (jsonBody.decline_reason) found.decline_reason = jsonBody.decline_reason
+      if (jsonBody.played_disc) found.played_disc = jsonBody.played_disc
+      if (jsonBody.played_brand) found.played_brand = jsonBody.played_brand
+      state.queueVersion += 1
+      return send(200, found, { 'X-Queue-Version': String(state.queueVersion) })
+    }
+    if (req.method === 'POST' && p.endsWith('/requests/reorder')) {
+      if (state.forceConflictOnNextReorder) {
+        state.forceConflictOnNextReorder = false
+        state.queueVersion += 1
+        return send(
+          409,
+          {
+            error: 'queue_version_conflict',
+            expected_queue_version: jsonBody.expected_queue_version,
+            current_queue_version: state.queueVersion,
+          },
+          { 'X-Queue-Version': String(state.queueVersion) }
+        )
+      }
+      const order = Array.isArray(jsonBody.order) ? jsonBody.order : []
+      order.forEach((id, i) => {
+        const r = state.requests.find((x) => x.id === id)
+        if (r) r.rank = i + 1
+      })
+      state.queueVersion += 1
+      return send(
+        200,
+        { status: 'reordered', queue_version: state.queueVersion, order },
+        { 'X-Queue-Version': String(state.queueVersion) }
+      )
+    }
+    send(404, { error: 'not_found', path: p })
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  baseUrl = `http://127.0.0.1:${port}`
+  return {
+    baseUrl,
+    apiBaseUrl: `${baseUrl}/api/v1`,
+    state,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
