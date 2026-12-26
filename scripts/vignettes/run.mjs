@@ -101,7 +101,7 @@ function writePublishedIndex(publishDir, entries) {
         ? `<img src="${escapeHtml(e.name)}/shots/${escapeHtml(e.thumb)}" alt="${escapeHtml(e.title)}" />`
         : ''
       return `
-      <a class="card" href="${escapeHtml(e.name)}/">
+      <a class="card" href="${escapeHtml(e.name)}/index.html">
         <div class="thumb">${thumbHtml}</div>
         <div class="card-body">
           <div class="meta">
@@ -190,7 +190,7 @@ async function runOne(mod, { uiUrl, headed, slowMo, publishDir }) {
     if (publishDir) {
       fs.writeFileSync(
         path.join(outDir, 'index.html'),
-        runner.renderStoryboardHtml({ backHref: '../' })
+        runner.renderStoryboardHtml({ backHref: '../index.html' })
       )
     }
     bridge.proc.kill('SIGTERM')
