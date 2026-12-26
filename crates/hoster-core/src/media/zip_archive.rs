@@ -37,7 +37,7 @@ fn supported_audio_ext(name: &str) -> Option<String> {
         .and_then(|e| e.to_str())?
         .to_ascii_lowercase();
     match ext.as_str() {
-        "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus" => Some(ext),
+        "mp3" | "ogg" | "wav" | "flac" | "m4a" => Some(ext),
         _ => None,
     }
 }

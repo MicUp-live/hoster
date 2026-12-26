@@ -23,6 +23,7 @@ impl LrcDocument {
     /// word-level `<mm:ss.xx>` LRC lyrics.
     #[must_use]
     pub fn parse(input: &str) -> Self {
+        let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut lines = Vec::new();
 
         for raw_line in input.lines() {
@@ -40,8 +41,8 @@ impl LrcDocument {
                     timestamps.push(ms);
                     rest = &after_open[close_idx + 1..];
                 } else {
-                    // Metadata tag such as [ar:Queen] or [ti:Bohemian Rhapsody]
-                    rest = "";
+                    // Preserve bracketed annotations like [Chorus] on timestamped lines;
+                    // pure metadata lines ([ar:...]) have timestamps.is_empty() and are skipped below.
                     break;
                 }
             }
@@ -96,21 +97,27 @@ impl LrcDocument {
 
 fn parse_timestamp_ms(tag: &str) -> Option<u64> {
     let (min_str, sec_str) = tag.trim().split_once(':')?;
+    if !min_str.is_ascii() || !sec_str.is_ascii() {
+        return None;
+    }
     let minutes: u64 = min_str.parse().ok()?;
     let (whole_sec, frac_ms) = if let Some((s, frac)) = sec_str.split_once('.') {
         let secs: u64 = s.parse().ok()?;
         let ms = match frac.len() {
-            1 => frac.parse::<u64>().ok()? * 100,
-            2 => frac.parse::<u64>().ok()? * 10,
+            1 => frac.parse::<u64>().ok()?.checked_mul(100)?,
+            2 => frac.parse::<u64>().ok()?.checked_mul(10)?,
             3 => frac.parse::<u64>().ok()?,
-            _ if frac.len() > 3 => frac[..3].parse::<u64>().ok()?,
+            _ if frac.len() > 3 => frac.get(..3)?.parse::<u64>().ok()?,
             _ => 0,
         };
         (secs, ms)
     } else {
         (sec_str.parse::<u64>().ok()?, 0)
     };
-    Some(minutes * 60_000 + whole_sec * 1_000 + frac_ms)
+    minutes
+        .checked_mul(60_000)?
+        .checked_add(whole_sec.checked_mul(1_000)?)?
+        .checked_add(frac_ms)
 }
 
 fn parse_enhanced_words(body: &str) -> (String, Vec<LrcWord>) {

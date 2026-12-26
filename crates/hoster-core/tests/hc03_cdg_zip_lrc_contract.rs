@@ -77,13 +77,15 @@ fn hc03_cdg_renders_all_opcodes_and_seeks_identically_to_linear_replay() {
     xor_tile[1] = 3;
     stream.extend_from_slice(&make_pack(OP_TILE_BLOCK_XOR, xor_tile));
 
-    // 6. Scroll copy right by 1 tile (col 2 -> col 3, x = 18..24) + scroll preset no-op with offset 0
+    // 6. Scroll copy right by 1 tile (h_cmd = 1 -> col 2 to col 3, x = 18..24)
+    //    and scroll preset down by 1 tile (v_cmd = 1 -> row 2 to row 3, y = 36..48) filling top with color 0.
     let mut scroll_copy = [0u8; 16];
-    scroll_copy[1] = 2 << 4; // h_cmd = 2 (right by 6px)
+    scroll_copy[1] = 1 << 4; // h_cmd = 1 (right by 6px)
     stream.extend_from_slice(&make_pack(OP_SCROLL_COPY, scroll_copy));
 
     let mut scroll_preset = [0u8; 16];
-    scroll_preset[0] = 0;
+    scroll_preset[0] = 0; // fill newly exposed top row with color 0
+    scroll_preset[2] = 1 << 4; // v_cmd = 1 (down by 12px)
     stream.extend_from_slice(&make_pack(OP_SCROLL_PRESET, scroll_preset));
 
     // 7. Define transparent color = 0
@@ -101,8 +103,8 @@ fn hc03_cdg_renders_all_opcodes_and_seeks_identically_to_linear_replay() {
 
     // Border pixel (0, 0) must be red (color 9 = [255, 0, 0, 255])
     assert_eq!(&golden_rgba[0..4], &[255, 0, 0, 255]);
-    // Scrolled XOR tile at (x=18, y=24) must be cyan (color 2 = [0, 255, 255, 255])
-    let cyan_offset = (24 * CDG_WIDTH + 18) * 4;
+    // Scrolled XOR tile at (x=18, y=36) must be cyan (color 2 = [0, 255, 255, 255])
+    let cyan_offset = (36 * CDG_WIDTH + 18) * 4;
     assert_eq!(
         &golden_rgba[cyan_offset..cyan_offset + 4],
         &[0, 255, 255, 255]
@@ -159,17 +161,19 @@ fn hc03_zip_pairs_mismatched_basenames_in_memory_without_temp_files() {
 
 #[test]
 fn hc03_lrc_parses_standard_multi_timestamp_and_enhanced_word_lyrics() {
-    let sample = "\
+    let sample = "\u{FEFF}\
 [ar:Queen]
 [ti:Bohemian Rhapsody]
+[00:01.éé]Malformed UTF-8 timestamp ignored safely
 [00:05.50]<00:05.50>Is <00:05.80>this <00:06.10>the <00:06.50>real <00:07.00>life?
-[00:12.00][01:12.00]Mama, just killed a man
+[00:12.00][01:12.00][Chorus] Mama, just killed a man
 ";
     let doc = LrcDocument::parse(sample);
     assert_eq!(doc.lines.len(), 3);
     assert_eq!(doc.first_lyric_ms(), Some(5_500));
     assert_eq!(doc.last_lyric_ms(), Some(72_000));
     assert_eq!(doc.lines[0].text, "Is this the real life?");
+    assert_eq!(doc.lines[1].text, "[Chorus] Mama, just killed a man");
     assert_eq!(doc.lines[0].words.len(), 5);
     assert_eq!(doc.lines[0].words[4].time_ms, 7_000);
     assert_eq!(doc.active_line_index(4_000), None);

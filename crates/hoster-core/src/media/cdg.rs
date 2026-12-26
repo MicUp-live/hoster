@@ -194,7 +194,7 @@ pub fn pack_index_to_ms(pack_idx: usize) -> u64 {
 
 #[must_use]
 pub fn ms_to_pack_index(ms: u64) -> usize {
-    ((ms * (CDG_PACKS_PER_SEC as u64)) / 1_000) as usize
+    (ms.saturating_mul(CDG_PACKS_PER_SEC as u64) / 1_000) as usize
 }
 
 /// Applies one 24-byte CD+G pack to `state`. Returns `true` if the packet performs
@@ -230,26 +230,27 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
             let is_xor = instruction == OP_TILE_BLOCK_XOR;
             let base_y = row * TILE_H;
             let base_x = col * TILE_W;
-            let mut non_zero_pixels = false;
+            let mut mutated = false;
 
             for dy in 0..TILE_H {
                 let row_bits = data[4 + dy] & 0x3F;
-                if row_bits != 0 {
-                    non_zero_pixels = true;
-                }
                 let py = base_y + dy;
                 for dx in 0..TILE_W {
                     let bit = (row_bits >> (5 - dx)) & 1;
                     let color = if bit == 1 { color1 } else { color0 };
                     let idx = py * CDG_WIDTH + (base_x + dx);
-                    if is_xor {
-                        state.pixels[idx] ^= color;
+                    let next = if is_xor {
+                        state.pixels[idx] ^ color
                     } else {
-                        state.pixels[idx] = color;
+                        color
+                    };
+                    if state.pixels[idx] != next {
+                        state.pixels[idx] = next;
+                        mutated = true;
                     }
                 }
             }
-            non_zero_pixels || color0 != color1
+            mutated
         }
         OP_SCROLL_PRESET | OP_SCROLL_COPY => {
             let fill_color = data[0] & 0x0F;
@@ -264,14 +265,16 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
             state.h_offset = h_off;
             state.v_offset = v_off;
 
+            // CD+G R-W spec: h_cmd 1 = right (+6px), 2 = left (-6px);
+            // v_cmd 1 = down (+12px), 2 = up (-12px).
             let h_shift: isize = match h_cmd {
-                1 => -(TILE_W as isize), // scroll left by 6px
-                2 => TILE_W as isize,    // scroll right by 6px
+                1 => TILE_W as isize,
+                2 => -(TILE_W as isize),
                 _ => 0,
             };
             let v_shift: isize = match v_cmd {
-                1 => -(TILE_H as isize), // scroll up by 12px
-                2 => TILE_H as isize,    // scroll down by 12px
+                1 => TILE_H as isize,
+                2 => -(TILE_H as isize),
                 _ => 0,
             };
 

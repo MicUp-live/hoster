@@ -49,7 +49,7 @@
 
 ---
 
-### [ ] W03 — Media Containers, In-Memory `.zip`, CD+G Virtual Machine & Loudness/Silence Analysis
+### [x] W03 — Media Containers, In-Memory `.zip`, CD+G Virtual Machine & Loudness/Silence Analysis
 - **Covers:** `US01`, `US04`, `HC03`
 - **Deliverables:**
   - In-memory `.zip` karaoke archive reader pairing `.cdg` + `.mp3`/`.ogg`/`.wav` entries case-insensitively (even when inner filenames differ) with zero temp-file extraction.
@@ -62,7 +62,7 @@
   - Mismatched-basename & corrupt `.zip` streaming tests confirming zero temp files written to disk (`HC03`).
   - EBU R128 loudness accuracy + CD+G-aware leading/trailing silence boundary tests (`HC03`).
 - **Verification:** `mise run check`
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 13/13 contract tests including `hc03_cdg_zip_lrc_contract` 3/3 and `hc03_loudness_silence_contract` 1/1; `check:fitness` clean; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all High/Medium/Low findings resolved (CD+G R-W scroll spec directions, pixel-mutation draw detection, LRC BOM/UTF-8/bracket safety, Symphonia audio-track selection & empty-decode fallback).
 
 ---
 

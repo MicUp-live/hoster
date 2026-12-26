@@ -92,17 +92,21 @@ fn decode_with_symphonia(
         .map_err(|e| DecodeError::Symphonia(e.to_string()))?;
 
     let mut format = probed.format;
-    let track = format
+    let codecs = symphonia::default::get_codecs();
+    let (track_id, mut sample_rate, mut decoder) = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .filter(|t| {
+            t.codec_params.codec != CODEC_TYPE_NULL
+                && (t.codec_params.sample_rate.is_some() || t.codec_params.channels.is_some())
+        })
+        .find_map(|t| {
+            let dec = codecs
+                .make(&t.codec_params, &DecoderOptions::default())
+                .ok()?;
+            Some((t.id, t.codec_params.sample_rate.unwrap_or(44_100), dec))
+        })
         .ok_or(DecodeError::NoAudioTrack)?;
-
-    let track_id = track.id;
-    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| DecodeError::Symphonia(e.to_string()))?;
 
     let mut stereo_out: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -147,6 +151,10 @@ fn decode_with_symphonia(
         append_as_stereo(interleaved, ch_count, &mut stereo_out);
     }
 
+    if stereo_out.is_empty() {
+        return Err(DecodeError::NoAudioTrack);
+    }
+
     Ok(DecodedAudio {
         sample_rate,
         channels: 2,
@@ -171,8 +179,21 @@ fn append_as_stereo(src: &[f32], ch_count: usize, dst: &mut Vec<f32>) {
             let frames = src.len() / n;
             dst.reserve(frames * 2);
             for frame in src.chunks_exact(n) {
-                dst.push(frame[0]);
-                dst.push(frame[1]);
+                let mut l = frame[0];
+                let mut r = frame[1];
+                if n >= 3 {
+                    // Fold center channel evenly into L/R (-3 dB).
+                    let c = frame[2] * std::f32::consts::FRAC_1_SQRT_2;
+                    l += c;
+                    r += c;
+                }
+                if n >= 6 {
+                    // Fold rear/surround L/R at -6 dB (skipping LFE at index 3).
+                    l += frame[4] * 0.5;
+                    r += frame[5] * 0.5;
+                }
+                dst.push(l.clamp(-1.0, 1.0));
+                dst.push(r.clamp(-1.0, 1.0));
             }
         }
     }
@@ -181,21 +202,9 @@ fn append_as_stereo(src: &[f32], ch_count: usize, dst: &mut Vec<f32>) {
 fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
     const TARGET_RATE: u32 = 48_000;
     let output = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-i",
-            &path.to_string_lossy(),
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ])
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"])
         .output()
         .map_err(|e| DecodeError::Ffmpeg(format!("spawn ffmpeg: {e}")))?;
 
@@ -204,8 +213,13 @@ fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
         return Err(DecodeError::Ffmpeg(stderr.trim().to_string()));
     }
 
-    let (chunks, _) = output.stdout.as_chunks::<4>();
-    let samples: Vec<f32> = chunks.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    // Chunk by 8 bytes (stereo f32 frame pair) so samples.len() is always even.
+    let (frames, _) = output.stdout.as_chunks::<8>();
+    let mut samples = Vec::with_capacity(frames.len() * 2);
+    for frame in frames {
+        samples.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+        samples.push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
+    }
     if samples.is_empty() {
         return Err(DecodeError::NoAudioTrack);
     }

@@ -57,8 +57,10 @@ pub fn analyze_pcm(
         return Err(AnalysisError::InvalidSampleRate(audio.sample_rate));
     }
 
+    let aligned_len = audio.samples.len() & !1;
+    let aligned_samples = &audio.samples[..aligned_len];
     let duration_ms = audio.duration_ms();
-    if audio.samples.is_empty() {
+    if aligned_samples.is_empty() {
         return Ok(AudioAnalysis {
             duration_ms: 0,
             integrated_lufs: -70.0,
@@ -71,7 +73,7 @@ pub fn analyze_pcm(
     let mut meter = EbuR128::new(2, audio.sample_rate, Mode::I | Mode::TRUE_PEAK)
         .map_err(|e| AnalysisError::EbuR128(format!("{e:?}")))?;
     meter
-        .add_frames_f32(&audio.samples)
+        .add_frames_f32(aligned_samples)
         .map_err(|e| AnalysisError::EbuR128(format!("{e:?}")))?;
 
     let raw_lufs = meter
