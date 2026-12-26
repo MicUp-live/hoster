@@ -7,7 +7,7 @@ on:
 
 jobs:
   check-linux:
-    name: Linux Quality Gate & Tauri Build
+    name: Linux Quality Gate & Release Build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -48,25 +48,23 @@ jobs:
           MICUP_CONTRACT_FIXTURES_DIR: ${{ github.workspace }}/server/testdata/contracts
         run: mise run check
 
-      - name: Build Tauri binary (no bundle)
+      - name: Build release Tauri binary
         working-directory: hoster
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release
+        run: mise run build
 
   build-macos:
-    name: macOS Rust & UI Build
-    runs-on: macos-latest
+    name: macOS Release Build
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - name: Install Rubber Band
         run: brew install rubberband pkg-config
       - uses: jdx/mise-action@v2
-      - name: Install UI dependencies and build
-        run: mise run ui:install && mise run ui:build
-      - name: Build Tauri binary
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release
+      - name: Install UI dependencies and build release binary
+        run: mise run ui:install && mise run build
 
   build-windows:
-    name: Windows Rust & UI Build
+    name: Windows Release Build
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,8 +72,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Build UI
-        working-directory: ui
-        run: npm ci && npm run build
-      - name: Check Rust workspace
-        run: cargo check --workspace
+      - name: Install Rubber Band via vcpkg
+        shell: pwsh
+        run: vcpkg install rubberband:x64-windows
+      - name: Build UI & release Tauri binary
+        shell: bash
+        env:
+          RUBBERBAND_LIB_DIR: ${{ env.VCPKG_INSTALLATION_ROOT }}/installed/x64-windows/lib
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+          cargo build --manifest-path src-tauri/Cargo.toml --release
