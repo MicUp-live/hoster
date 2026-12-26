@@ -131,33 +131,54 @@ export function StageDeckPanel({
       </div>
 
       <div class="deck-controls-row">
-        <button
-          type="button"
-          class="btn btn--xs btn--accent"
-          disabled={!activeSinger}
-          onClick={() => onAction('toggle_play_pause')}
-        >
-          {transport.is_playing ? '⏸ Pause' : '▶ Play'}
-        </button>
-        <button
-          type="button"
-          class="btn btn--xs"
-          disabled={transport.scene !== 'performance'}
-          title="Restart current song from 0:00"
-          onClick={() => onRestartStage?.()}
-        >
-          ↺ 0:00
-        </button>
-        <button
-          type="button"
-          class="btn btn--xs btn--danger"
-          disabled={transport.scene === 'idle'}
-          title="Stop stage playback and fade back to BG Music without completing"
-          onClick={() => onStopStage?.()}
-        >
-          ■ Stop
-        </button>
+        <div class="deck-transport-btns">
+          <button
+            type="button"
+            class="btn btn--xs btn--accent"
+            disabled={!activeSinger}
+            onClick={() => onAction('toggle_play_pause')}
+          >
+            {transport.is_playing ? '⏸ Pause' : '▶ Play'}
+          </button>
+          <button
+            type="button"
+            class="btn btn--xs"
+            disabled={transport.scene !== 'performance'}
+            title="Restart current song from 0:00"
+            onClick={() => onRestartStage?.()}
+          >
+            ↺ 0:00
+          </button>
+          <button
+            type="button"
+            class="btn btn--xs btn--danger"
+            disabled={transport.scene === 'idle'}
+            title="Stop stage playback and fade back to BG Music without completing"
+            onClick={() => onStopStage?.()}
+          >
+            ■ Stop
+          </button>
+          <button type="button" class="btn btn--xs" onClick={() => onAction('cycle_multiplex')}>
+            {muxMode === 'stereo' ? 'Stereo' : muxMode === 'left_mono' ? 'L-Mono' : 'R-Mono'}
+          </button>
+        </div>
 
+        <label class="dsp-group">
+          <span class="dsp-label">VOL {Math.round(transport.stage_gain_db ?? 0)}dB</span>
+          <input
+            class="compact-slider"
+            type="range"
+            min="-30"
+            max="6"
+            step="1"
+            aria-label="Stage Bus volume trim dB"
+            value={transport.stage_gain_db ?? 0}
+            onInput={(e) => onSetStageGain?.(Number(e.currentTarget.value))}
+          />
+        </label>
+      </div>
+
+      <div class="deck-dsp-row">
         <div class="dsp-group">
           <span class="dsp-label">KEY</span>
           <button
@@ -207,24 +228,6 @@ export function StageDeckPanel({
             +
           </button>
         </div>
-
-        <button type="button" class="btn btn--xs" onClick={() => onAction('cycle_multiplex')}>
-          {muxMode === 'stereo' ? 'Stereo' : muxMode === 'left_mono' ? 'L-Mono' : 'R-Mono'}
-        </button>
-
-        <label class="dsp-group">
-          <span class="dsp-label">VOL {Math.round(transport.stage_gain_db ?? 0)}dB</span>
-          <input
-            class="compact-slider"
-            type="range"
-            min="-30"
-            max="6"
-            step="1"
-            aria-label="Stage Bus volume trim dB"
-            value={transport.stage_gain_db ?? 0}
-            onInput={(e) => onSetStageGain?.(Number(e.currentTarget.value))}
-          />
-        </label>
       </div>
 
       <div class="deck-bg-strip" aria-label="BG Music Controls">

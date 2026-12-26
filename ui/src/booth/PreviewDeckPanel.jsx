@@ -136,32 +136,44 @@ export function PreviewDeckPanel({
       </div>
 
       <div class="deck-controls-row">
-        <button
-          type="button"
-          class="btn btn--xs btn--accent"
-          disabled={!isActive}
-          onClick={() => onTogglePause?.(Boolean(preview?.is_playing))}
-        >
-          {preview?.is_playing ? '⏸ Pause' : '▶ Play'}
-        </button>
+        <div class="deck-transport-btns">
+          <button
+            type="button"
+            class="btn btn--xs btn--accent"
+            disabled={!isActive}
+            onClick={() => onTogglePause?.(Boolean(preview?.is_playing))}
+          >
+            {preview?.is_playing ? '⏸ Pause' : '▶ Play'}
+          </button>
+          <button
+            type="button"
+            class="btn btn--xs"
+            disabled={!isActive}
+            title="Restart preview from 0:00"
+            onClick={() => onSeek?.(0)}
+          >
+            ↺ 0:00
+          </button>
+          <button
+            type="button"
+            class="btn btn--xs btn--danger"
+            disabled={!isActive}
+            onClick={() => onStop?.()}
+          >
+            ■ Stop
+          </button>
+        </div>
         <button
           type="button"
           class="btn btn--xs"
           disabled={!isActive}
-          title="Restart preview from 0:00"
-          onClick={() => onSeek?.(0)}
+          onClick={() => onSetDsp?.({ multiplex_mode: nextMux })}
         >
-          ↺ 0:00
+          {mux === 'stereo' ? 'Stereo' : mux === 'left_mono' ? 'L-Mono' : 'R-Mono'}
         </button>
-        <button
-          type="button"
-          class="btn btn--xs btn--danger"
-          disabled={!isActive}
-          onClick={() => onStop?.()}
-        >
-          ■ Stop
-        </button>
+      </div>
 
+      <div class="deck-dsp-row">
         <div class="dsp-group">
           <span class="dsp-label">KEY</span>
           <button
@@ -220,15 +232,6 @@ export function PreviewDeckPanel({
             +
           </button>
         </div>
-
-        <button
-          type="button"
-          class="btn btn--xs"
-          disabled={!isActive}
-          onClick={() => onSetDsp?.({ multiplex_mode: nextMux })}
-        >
-          {mux === 'stereo' ? 'Stereo' : mux === 'left_mono' ? 'L-Mono' : 'R-Mono'}
-        </button>
       </div>
 
       <div class="deck-output-row">

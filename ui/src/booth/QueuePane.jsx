@@ -82,15 +82,15 @@ export function QueuePane({
             <>
               <button
                 type="button"
-                class="btn btn--sm"
+                class="btn btn--xs"
                 onClick={() => onSetShowStatus(show.status === 'paused' ? 'active' : 'paused')}
               >
-                {show.status === 'paused' ? 'Resume Show' : 'Pause Show'}
+                {show.status === 'paused' ? 'Resume' : 'Pause'}
               </button>
               {show.mode === 'connected' && onRestartShow && (
                 <button
                   type="button"
-                  class="btn btn--sm"
+                  class="btn btn--xs"
                   onClick={() => onRestartShow(false)}
                 >
                   Restart
@@ -99,7 +99,7 @@ export function QueuePane({
               {onDetachShow && (
                 <button
                   type="button"
-                  class="btn btn--sm"
+                  class="btn btn--xs"
                   title="Disconnect locally without ending the show on micup.live"
                   onClick={onDetachShow}
                 >
@@ -108,16 +108,16 @@ export function QueuePane({
               )}
               <button
                 type="button"
-                class="btn btn--sm btn--danger"
+                class="btn btn--xs btn--danger"
                 onClick={() => onSetShowStatus('ended')}
               >
-                End Show
+                End
               </button>
             </>
           )}
           <button
             type="button"
-            class="btn btn--sm"
+            class="btn btn--xs"
             onClick={() => setShowHistory((v) => !v)}
           >
             {showHistory ? `Queue (${queue.length})` : `History (${history.length})`}
@@ -347,18 +347,20 @@ export function QueuePane({
                     </div>
 
                     <div class="queue-card-actions">
-                      <button
-                        type="button"
-                        class="btn btn--sm btn--accent"
-                        onClick={() => onCallToStage(item.id)}
-                      >
-                        Call
-                      </button>
+                      {!isUpNext && (
+                        <button
+                          type="button"
+                          class="btn btn--xs btn--accent"
+                          onClick={() => onCallToStage(item.id)}
+                        >
+                          Call
+                        </button>
+                      )}
                       {(trackStatus === 'missing' || trackStatus === 'unavailable') &&
                         onStartLinkTrack && (
                           <button
                             type="button"
-                            class="btn btn--sm btn--accent"
+                            class="btn btn--xs"
                             onClick={() => onStartLinkTrack(item)}
                           >
                             Link Track
@@ -367,7 +369,7 @@ export function QueuePane({
                       {trackStatus === 'ready' && onPreviewItem && (
                         <button
                           type="button"
-                          class="btn btn--sm"
+                          class="btn btn--xs"
                           onClick={() => onPreviewItem(item.id)}
                         >
                           Preview
@@ -377,14 +379,14 @@ export function QueuePane({
                         <>
                           <button
                             type="button"
-                            class="btn btn--sm btn--go"
+                            class="btn btn--xs btn--go"
                             onClick={() => onLaunchExternalVideo(item.id, item.video_url)}
                           >
-                            External Video
+                            Ext Video
                           </button>
                           <button
                             type="button"
-                            class="btn btn--sm"
+                            class="btn btn--xs"
                             onClick={() => onFinishExternalVideo(item.id)}
                           >
                             Complete &amp; BG Music
@@ -393,7 +395,7 @@ export function QueuePane({
                       )}
                       <button
                         type="button"
-                        class="btn btn--sm"
+                        class="btn btn--xs"
                         aria-label={`Lower key for ${item.singer_name}`}
                         onClick={() => onStepItemKey(item.id, Math.max(-6, item.key_change - 1))}
                       >
@@ -401,7 +403,7 @@ export function QueuePane({
                       </button>
                       <button
                         type="button"
-                        class="btn btn--sm"
+                        class="btn btn--xs"
                         aria-label={`Raise key for ${item.singer_name}`}
                         onClick={() => onStepItemKey(item.id, Math.min(6, item.key_change + 1))}
                       >
@@ -409,14 +411,14 @@ export function QueuePane({
                       </button>
                       <button
                         type="button"
-                        class="btn btn--sm"
+                        class="btn btn--xs"
                         onClick={() => onDeferThree(item.id)}
                       >
                         Defer +3
                       </button>
                       <button
                         type="button"
-                        class="btn btn--sm"
+                        class="btn btn--xs"
                         aria-expanded={isRowExpanded}
                         aria-label={`More actions for ${item.singer_name}`}
                         onClick={() => setExpandedRowId(isRowExpanded ? null : item.id)}

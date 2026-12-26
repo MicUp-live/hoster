@@ -49,7 +49,7 @@ export function StageBridge({
           disabled={!activeSinger}
           onClick={() => onAction('complete_and_next')}
         >
-          Complete &amp; Next ✓
+          Finish Turn ✓
         </button>
         <button
           type="button"
@@ -106,7 +106,7 @@ export function StageBridge({
                   ? 'Auth Error'
                   : outboxPending > 0
                     ? `Sync (${outboxPending})`
-                    : 'micup.live ✓'}
+                    : 'micup.live'}
           </button>
         </div>
       </div>

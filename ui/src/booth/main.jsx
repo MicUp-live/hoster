@@ -197,15 +197,27 @@ export function BoothApp() {
         onPreviewTogglePause={(paused) =>
           runIpc(() => invokeTauri('preview_set_paused_cmd', { paused }))
         }
-        onPreviewSetDsp={(patch) =>
-          runIpc(() =>
-            invokeTauri('preview_set_dsp_cmd', {
+        onPreviewSetDsp={(patch) => {
+          setSnapshot((prev) => ({
+            ...prev,
+            preview: {
+              ...prev.preview,
+              ...(patch.key_change != null ? { key_change: patch.key_change } : {}),
+              ...(patch.tempo_ratio != null ? { tempo_ratio: patch.tempo_ratio } : {}),
+              ...(patch.multiplex_mode != null ? { multiplex_mode: patch.multiplex_mode } : {}),
+            },
+          }))
+          runIpc(async () => {
+            const updated = await invokeTauri('preview_set_dsp_cmd', {
               keyChange: patch.key_change ?? null,
               tempoRatio: patch.tempo_ratio ?? null,
               multiplexMode: patch.multiplex_mode ?? null,
             })
-          )
-        }
+            if (updated) {
+              setSnapshot((prev) => ({ ...prev, preview: updated }))
+            }
+          })
+        }}
         onPreviewSeek={(targetMs) => runIpc(() => invokeTauri('preview_seek_cmd', { targetMs }))}
         onPreviewStop={() => {
           setPreviewCdgRgba(null)

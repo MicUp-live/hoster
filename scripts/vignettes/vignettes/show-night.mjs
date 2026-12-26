@@ -125,8 +125,8 @@ export async function run(runner, { tmpDir, cloud }) {
     ['booth', 'stage']
   )
 
-  // 4. Complete Turn -> Alice moves to History, BG Music swells back, Bob moves to #1
-  await bridge.getByRole('button', { name: /Complete & Next/ }).click()
+  // 4. Finish Turn -> Alice moves to History, BG Music swells back, Bob moves to #1
+  await bridge.getByRole('button', { name: /Finish Turn/ }).click()
   await stage.page.getByText('ON STAGE').waitFor()
   assert.ok(cloud.state.events.length >= 1)
 

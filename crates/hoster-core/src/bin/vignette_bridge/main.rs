@@ -308,7 +308,7 @@ impl BridgeState {
                 format!("♪ {} — {} ♪", item.song_title, item.song_artist),
                 "Spotlight on the stage, crowd singing along".to_string(),
                 "Raise the mic up — hit that chorus strong".to_string(),
-                "Zero dead air, smooth transition back to Vibe".to_string(),
+                "Zero dead air, smooth transition back to BG Music".to_string(),
             ],
             active_index: Some(1),
         };

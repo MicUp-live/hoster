@@ -2,7 +2,7 @@
 
 .studio-deck-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 188px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 212px minmax(0, 1fr);
   gap: var(--space-3);
   align-items: stretch;
 }
@@ -148,12 +148,27 @@
 }
 
 .deck-controls-row,
+.deck-dsp-row,
 .deck-bg-strip,
 .deck-output-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: var(--space-2);
+}
+
+.deck-controls-row {
+  justify-content: space-between;
+}
+
+.deck-transport-btns {
+  display: flex;
+  align-items: center;
   gap: var(--space-1);
+}
+
+.deck-dsp-row {
+  justify-content: space-between;
 }
 
 .deck-bg-strip {

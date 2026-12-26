@@ -80,7 +80,7 @@ export async function run(runner, { cloud }) {
 
   // 5. External video_url handoff on Charlie's card (US09)
   const charlieCard = booth.page.locator('.queue-card').filter({ hasText: 'Charlie' })
-  await charlieCard.getByRole('button', { name: 'External Video' }).click()
+  await charlieCard.getByRole('button', { name: 'Ext Video' }).click()
   await stage.page.getByText('NOW PERFORMING').waitFor()
 
   await runner.snap(

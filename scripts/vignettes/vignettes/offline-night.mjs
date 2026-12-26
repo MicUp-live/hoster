@@ -113,8 +113,8 @@ export async function run(runner, { tmpDir }) {
     ['booth', 'stage']
   )
 
-  // 5. Complete & Next -> Alice moves to History; re-queue Alice in 1 click preserving +2 key
-  await booth.page.getByRole('button', { name: /Complete & Next/ }).click()
+  // 5. Finish Turn -> Alice moves to History; re-queue Alice in 1 click preserving +2 key
+  await booth.page.getByRole('button', { name: /Finish Turn/ }).click()
   await stage.page.getByText('ON STAGE').waitFor()
   await booth.page.getByRole('button', { name: /History \(1\)/ }).click()
   await booth.page.getByRole('button', { name: '↻ Sing Again' }).click()
