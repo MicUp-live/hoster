@@ -129,7 +129,7 @@
 
 ---
 
-### [ ] W08 — Zero-Leakage Stage Display, Synced Video Slave & HDMI Hot-Plug
+### [x] W08 — Zero-Leakage Stage Display, Synced Video Slave & HDMI Hot-Plug
 - **Covers:** `US05`, `HC04`
 - **Deliverables:**
   - `hoster_core::stage::StageProjection`: Public-only compile-time firewall projection (`Idle`, `CallToStage`, `Performance`) carrying sanitized singer/song cards, `announcement` ticker, `micup.live/e/{JOIN_CODE}` SVG QR, `.lrc` state, CD+G RGBA frame channel, or ephemeral video token.
@@ -140,7 +140,7 @@
   - `StageProjection` & `stage-media://` boundary contract tests proving `file_path`/`location`, `notes`, `mk_live_`, `kiosk_pin`, `openkj_key`, and `singer_weights` can never serialize to Stage payloads or URLs, and stale tokens return `404` (`HC04`).
   - Simulated monitor unplug/replug lifecycle contract test during active Stage playback confirming zero audio interruption and automatic Stage re-bind (`US05`, `HC04`).
 - **Verification:** `mise run check && mise run ui:build`
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 27/27 tests including `hc04_stage_firewall_and_hotplug_contract` 2/2 and `micup-hoster` `protocol::tests` verifying `206`, suffix ranges, `416`, `HEAD`, `405`, and stale-token `404`; `check:fitness` clean; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all High/Medium/Low findings resolved (split `booth.json`/`stage.json` capabilities, `require_booth` IPC guards, startup reconcile + 1.5s hot-plug watcher, RFC 9110 byte-range + `stage-media://localhost/<token>` WebView2 support, safe `<img src="data:image/svg+xml,...">` QR rendering, `is_playing` sync + `Visualizer` scene).
 
 ---
 
