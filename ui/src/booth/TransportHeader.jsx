@@ -10,12 +10,11 @@ function formatTime(ms) {
 export function TransportHeader({
   transport,
   activeSinger,
-  displayStatus,
   stageProjection = null,
-  monitors,
+  stageWindowOpen = false,
   audioDevices = [],
   onAction,
-  onToggleCaptureWindow,
+  onToggleStageWindow,
   onSetTempo,
   onSeekStage,
   onSetAudioOutput,
@@ -23,7 +22,6 @@ export function TransportHeader({
   onSetVibeTrim,
   onSetVibeShuffle,
   onPickFolder,
-  onSelectMonitor,
   onOpenWalkup,
   onOpenSync,
   patConfigured,
@@ -32,13 +30,10 @@ export function TransportHeader({
 }) {
   const [vibeOpen, setVibeOpen] = useState(false)
   const [vibeDraft, setVibeDraft] = useState('')
-  const [captureOpen, setCaptureOpen] = useState(false)
 
   const keyChange = activeSinger?.key_change ?? 0
   const keyLabel = keyChange > 0 ? `+${keyChange}` : `${keyChange}`
   const tempoRatio = transport.tempo_ratio ?? 1.0
-  const attached = displayStatus?.status === 'attached'
-  const currentMonitorId = attached ? displayStatus.monitor?.id : ''
   const defaultAudioDev = audioDevices.find((d) => d.is_default)
   const defaultAudioLabel = defaultAudioDev
     ? `Default (${defaultAudioDev.name})`
@@ -178,40 +173,18 @@ export function TransportHeader({
 
         <div class="transport-stage-vibe">
           <div class="stage-confidence-pill" aria-label="Stage Display Confidence Preview">
-            <span class={attached ? 'status-chip status-chip--live' : 'status-chip status-chip--warn'}>
-              {attached ? 'Stage TV Attached' : captureOpen ? 'Stage Capture' : 'Stage Detached'}
-            </span>
             <span class="mono-pill">
-              TV: {stageProjection?.scene ?? transport.scene}
+              Stage: {stageProjection?.scene ?? transport.scene}
               {stageProjection?.on_stage ? ` · ${stageProjection.on_stage.singer_name}` : ''}
             </span>
           </div>
-          <label class="monitor-select-wrap">
-            <select
-              class="field-select"
-              aria-label="Stage monitor"
-              value={currentMonitorId}
-              onChange={(e) => onSelectMonitor(e.currentTarget.value)}
-            >
-              <option value="">Auto Secondary</option>
-              {monitors.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.width}×{m.height})
-                </option>
-              ))}
-            </select>
-          </label>
-          {onToggleCaptureWindow && (
+          {onToggleStageWindow && (
             <button
               type="button"
-              class="btn btn--sm"
-              onClick={() => {
-                const next = !captureOpen
-                setCaptureOpen(next)
-                onToggleCaptureWindow(next)
-              }}
+              class={stageWindowOpen ? 'btn btn--sm btn--go' : 'btn btn--sm'}
+              onClick={() => onToggleStageWindow(!stageWindowOpen)}
             >
-              {captureOpen ? 'Hide Stage Win' : 'Stage Window'}
+              {stageWindowOpen ? 'Hide Stage Window' : 'Open Stage Window'}
             </button>
           )}
 

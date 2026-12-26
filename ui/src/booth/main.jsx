@@ -49,7 +49,7 @@ export function BoothApp() {
       cue: { lead_in_ms: 0, tail_out_ms: 0, waveform_peaks: [] },
     },
   })
-  const [monitors, setMonitors] = useState([])
+  const [stageWindowOpen, setStageWindowOpen] = useState(false)
   const [audioDevices, setAudioDevices] = useState([])
   const [scanProgress, setScanProgress] = useState(null)
   const [syncHealth, setSyncHealth] = useState({ status: 'online', message: '' })
@@ -67,8 +67,6 @@ export function BoothApp() {
   const refresh = async () => {
     const snap = await invokeTauri('get_booth_snapshot')
     if (snap) setSnapshot(snap)
-    const mons = await invokeTauri('list_stage_monitors')
-    if (Array.isArray(mons)) setMonitors(mons)
     const devs = await invokeTauri('list_audio_devices_cmd')
     if (Array.isArray(devs)) setAudioDevices(devs)
   }
@@ -111,12 +109,9 @@ export function BoothApp() {
           runIpc(() => handleActionRef.current?.(event.payload))
         }
       }),
-      listen('stage:display-status', (event) => {
-        if (event?.payload) {
-          setSnapshot((prev) => ({ ...prev, display_status: event.payload }))
-          invokeTauri('list_stage_monitors')
-            .then((mons) => Array.isArray(mons) && setMonitors(mons))
-            .catch(reportError)
+      listen('stage:window-visibility', (event) => {
+        if (typeof event?.payload === 'boolean') {
+          setStageWindowOpen(event.payload)
         }
       }),
       listen('stage:projection', (event) => {
@@ -246,16 +241,18 @@ export function BoothApp() {
       <TransportHeader
         transport={snapshot.transport}
         activeSinger={snapshot.active_queue[0] ?? null}
-        displayStatus={snapshot.display_status}
         stageProjection={snapshot.stage_projection}
-        monitors={monitors}
+        stageWindowOpen={stageWindowOpen}
         audioDevices={audioDevices}
         patConfigured={snapshot.pat_configured}
         outboxPending={snapshot.outbox_pending}
         syncHealth={syncHealth}
         onAction={(a) => runIpc(() => handleAction(a))}
-        onToggleCaptureWindow={(open) =>
-          runIpc(() => invokeTauri('toggle_stage_capture_window_cmd', { open }))
+        onToggleStageWindow={(open) =>
+          runIpc(async () => {
+            setStageWindowOpen(open)
+            await invokeTauri('toggle_stage_capture_window_cmd', { open })
+          })
         }
         onSetTempo={(tempoRatio) =>
           runIpc(async () => {
@@ -288,12 +285,6 @@ export function BoothApp() {
         onSetVibeShuffle={(shuffle) =>
           runIpc(async () => {
             await invokeTauri('set_vibe_shuffle_cmd', { shuffle })
-            await refresh()
-          })
-        }
-        onSelectMonitor={(id) =>
-          runIpc(async () => {
-            await invokeTauri('assign_stage_monitor', { monitorId: id })
             await refresh()
           })
         }

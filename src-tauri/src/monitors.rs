@@ -106,12 +106,14 @@ pub fn set_stage_capture_window(app: &AppHandle, open: bool) {
         let _ = win.set_cursor_visible(true);
         let _ = win.set_size(PhysicalSize::new(1280, 720));
         let _ = win.show();
+        let _ = win.set_focus();
     } else {
         let _ = win.set_fullscreen(false);
         let _ = win.set_decorations(true);
         let _ = win.set_cursor_visible(true);
         let _ = win.hide();
     }
+    let _ = app.emit_to("booth", "stage:window-visibility", open);
 }
 
 /// Reconciles monitors once, updates the stage window, and emits status to the booth window if changed.
