@@ -1,5 +1,12 @@
 export const DEFAULT_SONG_DURATION_MS = 240_000
 
+export const DECLINE_REASON_PRESETS = [
+  "Don't have track",
+  'Already sang tonight',
+  'Closing soon',
+  'Inappropriate',
+]
+
 export function formatDurationMs(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return '0:00'
   const totalSec = Math.floor(ms / 1000)

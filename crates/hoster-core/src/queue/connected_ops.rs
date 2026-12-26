@@ -109,8 +109,13 @@ pub fn connected_triage_request(
         )
         .optional()?
         .ok_or(QueueError::ItemNotFound(item_id))?;
-    if status != "pending" {
-        return Err(QueueError::InvalidState("only pending requests can be triaged").into());
+    if accept && status != "pending" {
+        return Err(QueueError::InvalidState("only pending requests can be accepted").into());
+    }
+    if !accept && !matches!(status.as_str(), "pending" | "accepted" | "up_next") {
+        return Err(
+            QueueError::InvalidState("only pending or active requests can be declined").into(),
+        );
     }
 
     tx.execute(

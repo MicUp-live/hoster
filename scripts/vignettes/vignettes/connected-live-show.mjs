@@ -38,25 +38,51 @@ export async function run(runner, { cloud }) {
     ['booth']
   )
 
+  // Add a second pending mobile request so we can demonstrate Decline with quick preset + Accept
+  cloud.state.requests.push({
+    id: 'req_frank_pending',
+    singer_name: 'Frank',
+    song_title: 'Obscure Bootleg Track',
+    song_artist: 'Unknown Artist',
+    status: 'pending',
+    rank: 4,
+    round: 1,
+    singer_turn: 1,
+    key_change: 0,
+    created_at: '2026-12-26T20:03:00Z',
+  })
+
   // 2. Attach live cloud show -> Stage TV displays Join QR (NEON42)
   await booth.page.getByRole('button', { name: 'Attach Show' }).click()
   await booth.page.getByRole('heading', { name: 'Saturday Night at Neon Lounge' }).waitFor()
-  await booth.page.getByRole('tab', { name: /Requests \(1\)/ }).click()
+  await booth.page.getByRole('tab', { name: /Requests \(2\)/ }).click()
   await stage.page.getByText('NEON42').waitFor()
 
   // Verify HC04: PAT never appears on Stage TV
   const stageText = await stage.page.textContent('body')
   assert.ok(!stageText.includes('mk_live_'), 'HC04: PAT must never appear on Stage TV')
 
+  // Open Show Settings drawer to show live rotation/auto-accept/write-in policies
+  await booth.page.getByRole('button', { name: 'Settings' }).click()
+  await booth.page.getByLabel('Show rotation policy').selectOption('fair_priority')
+
   await runner.snap(
     'connected-attached-staging',
-    'Connected Show Live with Staging Inbox & Stage TV Join QR',
-    'Alice (+2 st) and Bob (-1 st) load in cloud rotation order while Charlie waits in the Staging Inbox; Stage TV renders the live Join QR for NEON42.',
+    'Connected Show Settings, Round Badges & Requests Triage with Decline Presets',
+    'Alice (R1, +2 st) and Bob (R1, -1 st) load in cloud rotation order; Trent opens Show Settings (rotation policy, auto-accept, write-ins) while Charlie and Frank wait in Requests with 1-tap Decline presets.',
     ['booth', 'stage']
   )
 
-  // 3. Accept Charlie from Staging Inbox
-  await booth.page.getByRole('button', { name: 'Accept' }).click()
+  await booth.page.getByRole('button', { name: 'Save Show Policies' }).click()
+
+  // 3. Decline Frank with 1-tap preset ("Don't have track"), then Accept Charlie
+  const frankReq = booth.page.locator('#panel-requests .queue-card').filter({ hasText: 'Frank' })
+  await frankReq.getByRole('button', { name: "Don't have track" }).click()
+  await frankReq.getByRole('button', { name: 'Decline' }).click()
+  await frankReq.waitFor({ state: 'detached' })
+
+  const charlieReq = booth.page.locator('#panel-requests .queue-card').filter({ hasText: 'Charlie' })
+  await charlieReq.getByRole('button', { name: 'Accept' }).click()
   await booth.page.locator('.queue-card').filter({ hasText: 'Charlie' }).waitFor()
 
   // 4. Trigger 409 queue_version_conflict on reorder and resolve via 1-click banner

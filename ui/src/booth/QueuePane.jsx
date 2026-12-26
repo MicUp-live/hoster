@@ -6,6 +6,7 @@ import {
   formatWaitLabel,
   getTrackStatus,
 } from './queueHelpers.js'
+import { DeclineInlineForm, ShowSettingsPanel } from './ShowSettingsPanel.jsx'
 
 export function QueuePane({
   show,
@@ -21,10 +22,12 @@ export function QueuePane({
   onSwapVersion,
   onReorderIds,
   onSetShowStatus,
+  onSaveShowSettings,
   onRestartShow,
   onDetachShow,
   onUpdateAnnouncement,
   onCallToStage,
+  onDeclineItem,
   onPreviewItem,
   onStartLinkTrack,
   onDeferThree,
@@ -45,6 +48,8 @@ export function QueuePane({
   const [editDraft, setEditDraft] = useState({ singer_name: '', song_title: '', song_artist: '', notes: '' })
   const [versionMenuId, setVersionMenuId] = useState(null)
   const [versionOptions, setVersionOptions] = useState([])
+  const [decliningId, setDecliningId] = useState(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [expandedRowId, setExpandedRowId] = useState(null)
   const [dragIdx, setDragIdx] = useState(null)
 
@@ -88,13 +93,13 @@ export function QueuePane({
               >
                 {show.status === 'paused' ? 'Resume' : 'Pause'}
               </button>
-              {show.mode === 'connected' && onRestartShow && (
+              {show.mode === 'connected' && (
                 <button
                   type="button"
-                  class="btn btn--xs"
-                  onClick={() => onRestartShow(false)}
+                  class={settingsOpen ? 'btn btn--xs btn--accent' : 'btn btn--xs'}
+                  onClick={() => setSettingsOpen((v) => !v)}
                 >
-                  Restart
+                  Settings
                 </button>
               )}
               {onDetachShow && (
@@ -182,6 +187,15 @@ export function QueuePane({
         </div>
       )}
 
+      {show && show.mode === 'connected' && settingsOpen && (
+        <ShowSettingsPanel
+          show={show}
+          onSaveSettings={onSaveShowSettings}
+          onRestartShow={onRestartShow}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
       {show && (
         <form class="announcement-bar" onSubmit={handleAnnouncementSubmit}>
           <label for="stage-announcement" class="sr-only">
@@ -242,6 +256,11 @@ export function QueuePane({
                     <div class="queue-card-main">
                       <div class="queue-card-top">
                         <span class="mono-pill">#{idx + 1}</span>
+                        {show?.mode === 'connected' && item.round > 0 && (
+                          <span class="mono-pill" title={`Rotation Round ${item.round}`}>
+                            R{item.round}
+                          </span>
+                        )}
                         <strong class="singer-name">{item.singer_name}</strong>
                         {isUpNext && <span class="status-chip status-chip--live">ON STAGE</span>}
                         {isPrepped && <span class="status-chip status-chip--lock">IN PREVIEW</span>}
@@ -346,6 +365,17 @@ export function QueuePane({
                             </select>
                           )}
                         </div>
+                      )}
+
+                      {decliningId === item.id && onDeclineItem && (
+                        <DeclineInlineForm
+                          singerName={item.singer_name}
+                          onConfirm={(reason) => {
+                            onDeclineItem(item.id, reason)
+                            setDecliningId(null)
+                          }}
+                          onCancel={() => setDecliningId(null)}
+                        />
                       )}
                     </div>
 
@@ -494,9 +524,20 @@ export function QueuePane({
                           >
                             ↓
                           </button>
+                          {onDeclineItem && (
+                            <button
+                              type="button"
+                              class="btn btn--xs btn--danger"
+                              onClick={() =>
+                                setDecliningId(decliningId === item.id ? null : item.id)
+                              }
+                            >
+                              Decline
+                            </button>
+                          )}
                           <button
                             type="button"
-                            class="btn btn--sm btn--danger"
+                            class="btn btn--xs btn--danger"
                             aria-label={`Remove ${item.singer_name}`}
                             onClick={() => onRemoveItem(item.id)}
                           >

@@ -76,4 +76,15 @@ test('W16/W17 Studio Mode booth uses BG Music, Duck Music, per-deck outputs, and
   assert.match(previewDeck, /Return to Queue/)
   assert.match(previewDeck, /Auto-saved/)
   assert.match(queueSrc, /Call Now/)
+
+  // W19 Connected queue management: Show Settings, Decline presets, active-queue Decline & Round badges
+  const showSettings = readFileSync(resolve('src/booth/ShowSettingsPanel.jsx'), 'utf8')
+  assert.match(intake, /DECLINE_REASON_PRESETS/)
+  assert.match(intake, /Decline/)
+  assert.match(queueSrc, /ShowSettingsPanel/)
+  assert.match(queueSrc, /DeclineInlineForm/)
+  assert.match(queueSrc, /R\{item\.round\}/)
+  assert.match(showSettings, /fair_priority/)
+  assert.match(showSettings, /Auto-accept mobile requests/)
+  assert.match(showSettings, /Restart &amp; Clear/)
 })

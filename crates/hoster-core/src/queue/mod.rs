@@ -100,6 +100,25 @@ pub fn update_show_announcement(
     get_show(store, show_id)
 }
 
+pub fn update_show_rotation_mode(
+    store: &Store,
+    show_id: i64,
+    rotation_mode: &str,
+) -> Result<ShowRecord, QueueError> {
+    if !matches!(
+        rotation_mode,
+        "fair_priority" | "round_robin" | "fcfs" | "manual"
+    ) {
+        return Err(QueueError::InvalidState("unsupported rotation_mode"));
+    }
+    ensure_show_mutable(store, show_id)?;
+    store.conn().execute(
+        "UPDATE shows SET rotation_mode = ?1, updated_at = ?2 WHERE id = ?3",
+        params![rotation_mode, now_rfc3339(), show_id],
+    )?;
+    get_show(store, show_id)
+}
+
 /// Appends a walk-up singer in chronological FIFO order (`local_rank = max + 1`).
 pub fn add_walkup(
     store: &mut Store,
@@ -343,6 +362,27 @@ pub fn remove_queue_item(store: &Store, item_id: i64) -> Result<(), QueueError> 
         params![now_rfc3339(), item_id],
     )?;
     Ok(())
+}
+
+/// Declines a pending or active queue item with an optional reason (`status = 'rejected'`).
+pub fn decline_queue_item(
+    store: &Store,
+    item_id: i64,
+    decline_reason: &str,
+) -> Result<QueueItem, QueueError> {
+    let item = get_queue_item(store, item_id)?;
+    ensure_show_mutable(store, item.show_id)?;
+    if !matches!(item.status.as_str(), "pending" | "accepted" | "up_next") {
+        return Err(QueueError::InvalidState(
+            "only pending or active items can be declined",
+        ));
+    }
+    store.conn().execute(
+        "UPDATE queue_items SET status = 'rejected', decline_reason = ?1, updated_at = ?2
+         WHERE id = ?3 AND status IN ('pending', 'accepted', 'up_next')",
+        params![decline_reason.trim(), now_rfc3339(), item_id],
+    )?;
+    get_queue_item(store, item_id)
 }
 
 /// Calls an item to the stage (`status = 'up_next'`), demoting any previous `up_next` to `accepted`.

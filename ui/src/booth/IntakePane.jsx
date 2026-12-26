@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { LibraryPane } from './LibraryPane.jsx'
+import { DECLINE_REASON_PRESETS } from './queueHelpers.js'
 
 export function IntakePane({
   activeTab,
@@ -136,12 +137,26 @@ export function IntakePane({
                     <p class="song-line">
                       {item.song_title} — <span class="muted">{item.song_artist}</span>
                     </p>
+                    <div class="decline-presets">
+                      {DECLINE_REASON_PRESETS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          class="btn btn--xs"
+                          onClick={() =>
+                            setRejectReasons((prev) => ({ ...prev, [item.id]: preset }))
+                          }
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div class="queue-card-actions">
                     <input
                       class="field-input field-input--compact"
                       type="text"
-                      aria-label={`Reject reason for ${item.singer_name}`}
+                      aria-label={`Decline reason for ${item.singer_name}`}
                       placeholder="Decline reason (optional)"
                       value={rejectReasons[item.id] ?? ''}
                       onInput={(e) =>
@@ -153,19 +168,19 @@ export function IntakePane({
                     />
                     <button
                       type="button"
-                      class="btn btn--sm btn--go"
+                      class="btn btn--xs btn--go"
                       onClick={() => onTriageStaging?.(item.id, true, null)}
                     >
                       Accept
                     </button>
                     <button
                       type="button"
-                      class="btn btn--sm btn--danger"
+                      class="btn btn--xs btn--danger"
                       onClick={() =>
                         onTriageStaging?.(item.id, false, rejectReasons[item.id] ?? '')
                       }
                     >
-                      Reject
+                      Decline
                     </button>
                   </div>
                 </li>

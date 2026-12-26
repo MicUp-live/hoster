@@ -56,6 +56,8 @@ pub fn try_dispatch_cloud(
         "attach_cloud_event_cmd" => attach_event(st, args),
         "create_cloud_event_cmd" => create_event(st, args),
         "cloud_triage_request_cmd" => triage_request(st, args),
+        "decline_queue_item_cmd" => decline_item(st, args),
+        "update_cloud_show_settings_cmd" => update_show_settings(st, args),
         "resolve_queue_conflict_cmd" => resolve_conflict(st, args),
         "list_cloud_songbooks_cmd" => st
             .client()
@@ -226,6 +228,38 @@ fn finish_external(st: &mut BridgeState, args: &Value) -> Result<Value, String> 
     st.transport.scene = StageScene::Idle;
     st.transport.vibe_playing = true;
     st.visual_mode = StageVisualMode::IdleBackdrop;
+    st.emit_projection();
+    Ok(Value::Null)
+}
+
+fn decline_item(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
+    let sid = args["showId"].as_i64().ok_or("missing showId")?;
+    let iid = args["itemId"].as_i64().ok_or("missing itemId")?;
+    let reason = args["declineReason"].as_str().unwrap_or("");
+    let show = get_show(&st.store, sid).map_err(|e| e.to_string())?;
+    if show.mode == ShowMode::Connected {
+        connected_triage_request(&mut st.store, sid, iid, false, Some(reason))
+            .map_err(|e| e.to_string())?;
+    } else {
+        hoster_core::queue::decline_queue_item(&st.store, iid, reason)
+            .map_err(|e| e.to_string())?;
+    }
+    st.emit_projection();
+    Ok(Value::Null)
+}
+
+fn update_show_settings(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
+    let p = &args["patch"];
+    let sid = p["show_id"].as_i64().ok_or("missing show_id")?;
+    let show = get_show(&st.store, sid).map_err(|e| e.to_string())?;
+    if let Some(rot) = p["rotation_mode"].as_str() {
+        let _ = hoster_core::queue::update_show_rotation_mode(&st.store, show.id, rot);
+    }
+    if let Some(ref eid) = show.cloud_event_id
+        && let Ok(client) = st.client()
+    {
+        let _ = client.update_event(eid, p);
+    }
     st.emit_projection();
     Ok(Value::Null)
 }

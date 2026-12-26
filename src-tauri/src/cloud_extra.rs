@@ -466,3 +466,119 @@ pub fn sync_connected_announcement_bg(app: AppHandle, event_id: String, announce
         }
     });
 }
+
+#[derive(Debug, Deserialize)]
+pub struct CloudShowSettingsPatch {
+    pub show_id: i64,
+    pub rotation_mode: Option<String>,
+    pub auto_accept: Option<bool>,
+    pub allow_write_ins: Option<bool>,
+    pub allow_key_change: Option<bool>,
+    pub max_active_per_singer: Option<i64>,
+}
+
+#[tauri::command]
+pub async fn update_cloud_show_settings_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    patch: CloudShowSettingsPatch,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    let event_id = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let show =
+            hoster_core::queue::get_show(&store, patch.show_id).map_err(|e| e.to_string())?;
+        if let Some(ref rot) = patch.rotation_mode {
+            hoster_core::queue::update_show_rotation_mode(&store, show.id, rot)
+                .map_err(|e| e.to_string())?;
+        }
+        show.cloud_event_id
+            .ok_or_else(|| "show is not linked to a micup.live cloud event".to_string())?
+    };
+
+    let mut body = serde_json::Map::new();
+    if let Some(rot) = patch.rotation_mode {
+        body.insert("rotation_mode".to_string(), serde_json::json!(rot));
+    }
+    if let Some(v) = patch.auto_accept {
+        body.insert("auto_accept".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = patch.allow_write_ins {
+        body.insert("allow_write_ins".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = patch.allow_key_change {
+        body.insert("allow_key_change".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = patch.max_active_per_singer {
+        body.insert(
+            "max_active_per_singer".to_string(),
+            serde_json::json!(v.clamp(1, 20)),
+        );
+    }
+    let payload = serde_json::Value::Object(body);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = build_client()?;
+        client
+            .update_event(&event_id, &payload)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let _ = build_and_emit_projection(&app, &state);
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn decline_queue_item_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    show_id: i64,
+    item_id: i64,
+    decline_reason: Option<String>,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    let (was_on_stage, next_head) = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let item =
+            hoster_core::queue::get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+        let was_on_stage = item.status == "up_next";
+        let show = hoster_core::queue::get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if show.mode == hoster_core::queue::ShowMode::Connected {
+            hoster_core::queue::connected_ops::connected_triage_request(
+                &mut store,
+                show_id,
+                item_id,
+                false,
+                decline_reason.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            hoster_core::queue::decline_queue_item(
+                &store,
+                item_id,
+                decline_reason.as_deref().unwrap_or(""),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let next_head = hoster_core::queue::list_active_queue(&store, show_id)
+            .ok()
+            .and_then(|q| q.into_iter().next());
+        (was_on_stage, next_head)
+    };
+    if was_on_stage {
+        state.playback.stop_stage();
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = hoster_core::stage::StageScene::Idle;
+        tr.is_playing = false;
+        tr.vibe_playing = true;
+        crate::preview_commands::sync_transport_to_item(&mut tr, next_head.as_ref());
+    }
+    let _ = build_and_emit_projection(&app, &state);
+    Ok(())
+}

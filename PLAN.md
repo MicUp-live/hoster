@@ -1,6 +1,6 @@
 # Implementation Plan — `micup.live/hoster`
 
-> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W18`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
+> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W19`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
 >
 > **Audit Note:** `W01`–`W09` delivered the headless `crates/hoster-core` engines, contract tests, and initial Tauri/UI scaffolding, but left core features unwired in `src-tauri/` and `ui/src/`. `W10`–`W14` close all remaining runtime, UI, persistence, and cloud-sync gaps.
 >
@@ -296,3 +296,18 @@
   - All 4 end-to-end Playwright walkthroughs (`show-night`, `offline-night`, `connected-live-show`, `stage-and-recovery`) passing with 0 findings.
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run docs:walkthroughs`
 - **Evidence:** `mise run docs:walkthroughs` passed all 4 walkthroughs (`show-night` 7 beats, `offline-night` 5 beats, `connected-live-show` 4 beats, `stage-and-recovery` 2 beats — 0 findings); `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` and `mise run lint:sonar` passed.
+
+---
+
+### [x] W19 — Connected `micup.live` Queue Management: Show Settings, Decline Presets & Round Badges
+- **Covers:** `US07`, `US08`, `US10`, `HC06`, `HC07`
+- **Deliverables:**
+  - Extend `connected_triage_request` and add `decline_queue_item` + `decline_queue_item_cmd` so hosts can decline both `pending` requests and already-accepted/active queue items with a singer-visible `decline_reason` (stopping Stage audio cleanly if the declined item was `up_next`).
+  - Add 1-tap `DECLINE_REASON_PRESETS` (`"Don't have track"`, `"Already sang tonight"`, `"Closing soon"`, `"Inappropriate"`) on both `Requests` triage cards (`ui/src/booth/IntakePane.jsx`) and active-queue `Decline` overflow (`ui/src/booth/ShowSettingsPanel.jsx` / `QueuePane.jsx`).
+  - Add `update_cloud_show_settings_cmd` and `ShowSettingsPanel.jsx` (`Settings` drawer on Connected shows) exposing `rotation_mode` (`round_robin`, `fair_priority`, `fcfs`, `manual`), `auto_accept`, `allow_write_ins`, `allow_key_change`, `max_active_per_singer`, plus `Restart (Keep History)` and `Restart & Clear`.
+  - Display rotation Round badges (`R1`, `R2`) on Connected queue cards and showcase Show Settings + 1-tap Decline with reason in `scripts/vignettes/vignettes/connected-live-show.mjs`.
+- **Sacred Contract Tests (Pets):**
+  - Booth UI tests verifying Show Settings, Decline presets, active-queue Decline, and Round badges (`US07`, `US10`).
+  - Updated `connected-live-show` Playwright walkthrough covering Show Settings + 1-tap Decline + Accept + `409` conflict + external video handoff.
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run docs:walkthroughs`
+- **Evidence:** `mise run docs:walkthroughs` passed all 4 walkthroughs (0 findings); `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` and `mise run lint:sonar` passed.

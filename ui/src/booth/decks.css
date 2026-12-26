@@ -317,3 +317,35 @@
 .intake-tab-btn {
   flex: 1;
 }
+
+.show-settings-panel {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background-color: var(--color-surface-alt);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-card);
+}
+
+.show-settings-row,
+.decline-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.decline-presets {
+  margin-top: var(--space-1);
+}
+
+.decline-inline-form {
+  margin-top: var(--space-2);
+}
+
+.field-input--tiny {
+  min-height: 30px;
+  max-width: 64px;
+  padding: 2px var(--space-2);
+  font-size: var(--text-xs);
+}

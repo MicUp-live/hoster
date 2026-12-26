@@ -240,6 +240,8 @@ pub fn run() {
             cloud::create_cloud_event_cmd,
             cloud_extra::validate_pat_cmd,
             cloud_extra::restart_cloud_event_cmd,
+            cloud_extra::update_cloud_show_settings_cmd,
+            cloud_extra::decline_queue_item_cmd,
             cloud_extra::detach_show_cmd,
             cloud_extra::link_songbook_cmd,
             cloud_extra::unlink_songbook_cmd,

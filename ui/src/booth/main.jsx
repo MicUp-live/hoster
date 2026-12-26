@@ -357,12 +357,17 @@ export function BoothApp() {
           onReorderIds={(orderedIds) => runIpc(() => handleReorderIds(orderedIds))}
           onSetShowStatus={(status) =>
             snapshot.active_show &&
-            runIpc(async () => {
-              await invokeTauri('set_show_status_cmd', {
-                showId: snapshot.active_show.id,
-                status,
-              })
-              await refresh()
+            callAndRefresh('set_show_status_cmd', { showId: snapshot.active_show.id, status })
+          }
+          onSaveShowSettings={(patch) =>
+            callAndRefresh('update_cloud_show_settings_cmd', { patch })
+          }
+          onDeclineItem={(itemId, declineReason) =>
+            snapshot.active_show &&
+            callAndRefresh('decline_queue_item_cmd', {
+              showId: snapshot.active_show.id,
+              itemId,
+              declineReason,
             })
           }
           onUpdateAnnouncement={(announcement) =>
