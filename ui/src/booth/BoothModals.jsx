@@ -139,6 +139,7 @@ export function WalkupDialog({ open, initialTrack, onClose, onSubmit }) {
 export function SyncDialog({
   open,
   patConfigured,
+  linkedSongbook = null,
   onClose,
   onSavePat,
   onValidatePat,
@@ -147,6 +148,7 @@ export function SyncDialog({
   onAttachEvent,
   onCreateEvent,
   onListSongbooks,
+  onLinkSongbook,
   onSyncSongbook,
   onPullSongbook,
 }) {
@@ -160,8 +162,16 @@ export function SyncDialog({
   const [pruneMissing, setPruneMissing] = useState(false)
   const [newEventName, setNewEventName] = useState('')
   const [newEventVenue, setNewEventVenue] = useState('')
-  const [remotePrefix, setRemotePrefix] = useState('')
-  const [localPrefix, setLocalPrefix] = useState('')
+  const [remotePrefix, setRemotePrefix] = useState(linkedSongbook?.remote_prefix ?? '')
+  const [localPrefix, setLocalPrefix] = useState(linkedSongbook?.local_prefix ?? '')
+
+  useEffect(() => {
+    if (linkedSongbook?.songbook_id) {
+      setSelectedSongbook((prev) => prev || linkedSongbook.songbook_id)
+    }
+    if (linkedSongbook?.remote_prefix) setRemotePrefix((p) => p || linkedSongbook.remote_prefix)
+    if (linkedSongbook?.local_prefix) setLocalPrefix((p) => p || linkedSongbook.local_prefix)
+  }, [linkedSongbook])
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -248,7 +258,8 @@ export function SyncDialog({
     setErrorMsg('')
     setStatusMsg('Uploading local library manifest to micup.live...')
     try {
-      const job = await onSyncSongbook(selectedSongbook, pruneMissing)
+      const sbName = songbooks.find((s) => s.id === selectedSongbook)?.name ?? null
+      const job = await onSyncSongbook(selectedSongbook, sbName, pruneMissing)
       setStatusMsg(`Catalog sync complete (${job?.status ?? 'done'}).`)
     } catch (err) {
       setStatusMsg('')
@@ -360,6 +371,21 @@ export function SyncDialog({
                     </option>
                   ))}
                 </select>
+                {onLinkSongbook && (
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    disabled={!selectedSongbook}
+                    onClick={async () => {
+                      const sb = songbooks.find((s) => s.id === selectedSongbook)
+                      if (!sb) return
+                      await onLinkSongbook(sb.id, sb.name)
+                      setStatusMsg(`Linked local library to "${sb.name}".`)
+                    }}
+                  >
+                    Link to Library
+                  </button>
+                )}
                 <button
                   type="button"
                   class="btn btn--accent btn--sm"

@@ -42,6 +42,8 @@ pub struct BoothSnapshot {
     pub transport: TransportState,
     pub outbox_pending: usize,
     pub active_conflict: Option<ConflictNotice>,
+    pub linked_songbook: Option<crate::cloud_extra::LinkedSongbook>,
+    pub available_track_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +181,11 @@ pub fn get_booth_snapshot(
     };
     let library_roots = store.list_library_roots().map_err(|e| e.to_string())?;
     let brand_preferences = store.list_brand_preferences().map_err(|e| e.to_string())?;
+    let linked_songbook = crate::cloud_extra::load_linked_songbook(&store);
+    let available_track_count = store
+        .list_tracks()
+        .map(|ts| ts.into_iter().filter(|t| t.is_available).count())
+        .unwrap_or(0);
     let display_status = state
         .display_manager
         .lock()
@@ -208,6 +215,8 @@ pub fn get_booth_snapshot(
         transport,
         outbox_pending,
         active_conflict,
+        linked_songbook,
+        available_track_count,
     })
 }
 

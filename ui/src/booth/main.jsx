@@ -466,7 +466,21 @@ export function BoothApp() {
           results={results}
           libraryRoots={snapshot.library_roots}
           brandPreferences={snapshot.brand_preferences}
+          patConfigured={snapshot.pat_configured}
+          linkedSongbook={snapshot.linked_songbook ?? null}
+          availableTrackCount={snapshot.available_track_count ?? 0}
           scanProgress={scanProgress}
+          onOpenSync={() => setSyncOpen(true)}
+          onQuickSyncSongbook={(songbookId, songbookName) =>
+            runIpc(async () => {
+              await invokeTauri('sync_songbook_upload_cmd', {
+                songbookId,
+                songbookName,
+                pruneMissing: false,
+              })
+              await refresh()
+            })
+          }
           onQueryChange={(q) => runIpc(() => handleQueryChange(q))}
           onQueueTrack={(group, rendition) => {
             setWalkupTrack({
@@ -509,6 +523,7 @@ export function BoothApp() {
       <SyncDialog
         open={syncOpen}
         patConfigured={snapshot.pat_configured}
+        linkedSongbook={snapshot.linked_songbook ?? null}
         onClose={() => setSyncOpen(false)}
         onSavePat={async (pat) => {
           await invokeTauri('save_pat', { pat })
@@ -532,9 +547,19 @@ export function BoothApp() {
           await refresh()
         }}
         onListSongbooks={() => invokeTauri('list_cloud_songbooks_cmd')}
-        onSyncSongbook={(songbookId, pruneMissing) =>
-          invokeTauri('sync_songbook_upload_cmd', { songbookId, pruneMissing })
-        }
+        onLinkSongbook={async (songbookId, songbookName) => {
+          await invokeTauri('link_songbook_cmd', { songbookId, songbookName })
+          await refresh()
+        }}
+        onSyncSongbook={async (songbookId, songbookName, pruneMissing) => {
+          const res = await invokeTauri('sync_songbook_upload_cmd', {
+            songbookId,
+            songbookName,
+            pruneMissing,
+          })
+          await refresh()
+          return res
+        }}
         onPullSongbook={async (songbookId, remotePrefix, localPrefix) => {
           const res = await invokeTauri('pull_songbook_cmd', {
             songbookId,

@@ -266,8 +266,42 @@ impl MicupClient {
         decode_json_response(resp)
     }
 
+    /// Pulls all songs for a songbook using cursor pagination (`X-Next-Cursor`) so
+    /// 10k-100k track catalogs never truncate on secondary booth laptops (US06, HC08).
     pub fn list_songbook_songs(&self, songbook_id: &str) -> Result<Vec<CloudSong>, ClientError> {
-        let url = format!("{}/songbooks/{songbook_id}/songs", self.base_url);
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..500 {
+            let url = match cursor.as_deref() {
+                Some(c) => format!(
+                    "{}/songbooks/{songbook_id}/songs?limit=1000&cursor={c}",
+                    self.base_url
+                ),
+                None => format!("{}/songbooks/{songbook_id}/songs?limit=1000", self.base_url),
+            };
+            let resp = self.send_authed(self.http.get(&url))?;
+            let next_cursor = resp
+                .headers()
+                .get("X-Next-Cursor")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let page: Vec<CloudSong> = decode_json_response(resp)?;
+            all.extend(page);
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(all)
+    }
+
+    pub fn get_latest_import_job(&self, songbook_id: &str) -> Result<ImportJobStatus, ClientError> {
+        let url = format!(
+            "{}/songbooks/{songbook_id}/import-jobs/latest",
+            self.base_url
+        );
         let resp = self.send_authed(self.http.get(&url))?;
         decode_json_response(resp)
     }

@@ -7,6 +7,9 @@ export function LibraryPane({
   results,
   libraryRoots,
   brandPreferences,
+  patConfigured = false,
+  linkedSongbook = null,
+  availableTrackCount = 0,
   scanProgress = null,
   onQueryChange,
   onQueueTrack,
@@ -14,11 +17,18 @@ export function LibraryPane({
   onRemoveRoot,
   onPickFolder,
   onSaveBrands,
+  onQuickSyncSongbook,
+  onOpenSync,
 }) {
   const [expandedKey, setExpandedKey] = useState(null)
   const [rootDraft, setRootDraft] = useState('')
   const [brandsDraft, setBrandsDraft] = useState((brandPreferences ?? []).join(', '))
   const [showRoots, setShowRoots] = useState(false)
+  const [syncingQuick, setSyncingQuick] = useState(false)
+
+  const unsyncedDelta = linkedSongbook
+    ? availableTrackCount - (linkedSongbook.last_synced_count ?? 0)
+    : 0
 
   useEffect(() => {
     setBrandsDraft((brandPreferences ?? []).join(', '))
@@ -47,13 +57,43 @@ export function LibraryPane({
           <h2 class="pane-title">Library</h2>
           <p class="pane-meta">Press `/` to search · {libraryRoots.length} root(s)</p>
         </div>
-        <button
-          type="button"
-          class="btn btn--sm"
-          onClick={() => setShowRoots((v) => !v)}
-        >
-          {showRoots ? 'Back to Search' : 'Roots & Brands'}
-        </button>
+        <div class="pane-header-actions">
+          {patConfigured && linkedSongbook && onQuickSyncSongbook && (
+            <button
+              type="button"
+              class={unsyncedDelta !== 0 ? 'btn btn--accent btn--sm' : 'btn btn--sm'}
+              disabled={syncingQuick || availableTrackCount === 0}
+              onClick={async () => {
+                setSyncingQuick(true)
+                try {
+                  await onQuickSyncSongbook(linkedSongbook.songbook_id, linkedSongbook.songbook_name)
+                } finally {
+                  setSyncingQuick(false)
+                }
+              }}
+            >
+              {syncingQuick
+                ? 'Syncing...'
+                : unsyncedDelta > 0
+                  ? `Sync +${unsyncedDelta} to ${linkedSongbook.songbook_name}`
+                  : unsyncedDelta < 0
+                    ? `Sync (${unsyncedDelta}) ${linkedSongbook.songbook_name}`
+                    : `Synced · ${linkedSongbook.songbook_name}`}
+            </button>
+          )}
+          {patConfigured && !linkedSongbook && onOpenSync && (
+            <button type="button" class="btn btn--sm" onClick={onOpenSync}>
+              Link Songbook
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn btn--sm"
+            onClick={() => setShowRoots((v) => !v)}
+          >
+            {showRoots ? 'Back to Search' : 'Roots & Brands'}
+          </button>
+        </div>
       </div>
 
       {!showRoots ? (

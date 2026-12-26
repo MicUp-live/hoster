@@ -1,17 +1,179 @@
 use std::path::Path;
+use std::time::Duration;
 
-use hoster_core::client::{ClientError, remap_location_prefix};
+use hoster_core::client::{
+    CatalogImportManifest, CatalogImportTrack, ClientError, CloudSongbook, ImportJobStatus,
+    remap_location_prefix,
+};
 use hoster_core::library::identity::canonical_key;
 use hoster_core::library::scanner::classify_media_format;
 use hoster_core::library::search::SearchIndex;
 use hoster_core::queue::sync::{connected_end_show, connected_pause_show, connected_resume_show};
 use hoster_core::store::{NewTrack, Store};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::ShellState;
 use crate::cloud::build_client;
 use crate::commands::{build_and_emit_projection, require_booth};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedSongbook {
+    pub songbook_id: String,
+    pub songbook_name: String,
+    pub last_synced_at: Option<String>,
+    pub last_synced_count: usize,
+    #[serde(default)]
+    pub remote_prefix: String,
+    #[serde(default)]
+    pub local_prefix: String,
+}
+
+pub fn load_linked_songbook(store: &Store) -> Option<LinkedSongbook> {
+    store
+        .get_setting("linked_songbook")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+pub fn save_linked_songbook(store: &Store, link: &LinkedSongbook) {
+    if let Ok(json) = serde_json::to_string(link) {
+        let _ = store.set_setting("linked_songbook", &json);
+    }
+}
+
+#[tauri::command]
+pub async fn list_cloud_songbooks_cmd(window: WebviewWindow) -> Result<Vec<CloudSongbook>, String> {
+    require_booth(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = build_client()?;
+        client
+            .list_songbooks()
+            .map(|r| r.songbooks)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn sync_songbook_upload_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    songbook_id: String,
+    songbook_name: Option<String>,
+    prune_missing: bool,
+) -> Result<ImportJobStatus, String> {
+    require_booth(&window)?;
+    let tracks = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.list_tracks().map_err(|e| e.to_string())?
+    };
+    let avail_count = tracks.iter().filter(|t| t.is_available).count();
+    let sb_id_clone = songbook_id.clone();
+    let job = tauri::async_runtime::spawn_blocking(move || {
+        let client = build_client()?;
+        let songs: Vec<CatalogImportTrack> = tracks
+            .into_iter()
+            .filter(|t| t.is_available)
+            .map(|t| CatalogImportTrack {
+                artist: t.artist,
+                title: t.title,
+                genre: t.genre,
+                disc: t.disc,
+                source: t.brand,
+                location: t.file_path,
+            })
+            .collect();
+        let manifest = CatalogImportManifest {
+            prune_missing,
+            songs,
+        };
+        client
+            .sync_songbook_catalog(&sb_id_clone, &manifest, 30, Duration::from_secs(2))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = load_linked_songbook(&store);
+        let resolved_name = songbook_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                prev.as_ref()
+                    .filter(|p| p.songbook_id == songbook_id)
+                    .map(|p| p.songbook_name.clone())
+            })
+            .unwrap_or_else(|| songbook_id.clone());
+        save_linked_songbook(
+            &store,
+            &LinkedSongbook {
+                songbook_id,
+                songbook_name: resolved_name,
+                last_synced_at: Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs().to_string())
+                        .unwrap_or_default(),
+                ),
+                last_synced_count: avail_count,
+                remote_prefix: prev
+                    .as_ref()
+                    .map(|p| p.remote_prefix.clone())
+                    .unwrap_or_default(),
+                local_prefix: prev
+                    .as_ref()
+                    .map(|p| p.local_prefix.clone())
+                    .unwrap_or_default(),
+            },
+        );
+    }
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn link_songbook_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    songbook_id: String,
+    songbook_name: String,
+) -> Result<LinkedSongbook, String> {
+    require_booth(&window)?;
+    let link = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = load_linked_songbook(&store);
+        let next = LinkedSongbook {
+            songbook_id: songbook_id.trim().to_string(),
+            songbook_name: songbook_name.trim().to_string(),
+            last_synced_at: prev
+                .as_ref()
+                .filter(|p| p.songbook_id == songbook_id.trim())
+                .and_then(|p| p.last_synced_at.clone()),
+            last_synced_count: prev
+                .as_ref()
+                .filter(|p| p.songbook_id == songbook_id.trim())
+                .map_or(0, |p| p.last_synced_count),
+            remote_prefix: prev
+                .as_ref()
+                .map(|p| p.remote_prefix.clone())
+                .unwrap_or_default(),
+            local_prefix: prev
+                .as_ref()
+                .map(|p| p.local_prefix.clone())
+                .unwrap_or_default(),
+        };
+        save_linked_songbook(&store, &next);
+        next
+    };
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(link)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PatValidationResult {
@@ -173,6 +335,29 @@ pub async fn pull_songbook_cmd(
         }
 
         let tracks = store.list_tracks().map_err(|e| e.to_string())?;
+        let avail_count = tracks.iter().filter(|t| t.is_available).count();
+        let prev = load_linked_songbook(&store);
+        let name = prev
+            .as_ref()
+            .filter(|p| p.songbook_id == songbook_id)
+            .map(|p| p.songbook_name.clone())
+            .unwrap_or_else(|| songbook_id.clone());
+        save_linked_songbook(
+            &store,
+            &LinkedSongbook {
+                songbook_id: songbook_id.clone(),
+                songbook_name: name,
+                last_synced_at: Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs().to_string())
+                        .unwrap_or_default(),
+                ),
+                last_synced_count: avail_count,
+                remote_prefix: remote_prefix.trim().to_string(),
+                local_prefix: local_prefix.trim().to_string(),
+            },
+        );
         let brands = store.list_brand_preferences().map_err(|e| e.to_string())?;
         let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
         *index = SearchIndex::build(tracks, &brands);

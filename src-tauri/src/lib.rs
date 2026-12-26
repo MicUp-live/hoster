@@ -205,11 +205,12 @@ pub fn run() {
             cloud::create_cloud_event_cmd,
             cloud_extra::validate_pat_cmd,
             cloud_extra::restart_cloud_event_cmd,
+            cloud_extra::link_songbook_cmd,
             cloud_extra::pull_songbook_cmd,
             cloud::cloud_triage_request_cmd,
             cloud::resolve_queue_conflict_cmd,
-            cloud::list_cloud_songbooks_cmd,
-            cloud::sync_songbook_upload_cmd,
+            cloud_extra::list_cloud_songbooks_cmd,
+            cloud_extra::sync_songbook_upload_cmd,
             cloud::launch_external_video_cmd,
             cloud::finish_external_video_cmd
         ])

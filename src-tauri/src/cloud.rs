@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hoster_core::client::{
-    CatalogImportManifest, CatalogImportTrack, ClientError, CloudEvent, CloudSongbook,
-    CreateEventPayload, DEFAULT_API_BASE_URL, ImportJobStatus, MicupClient, compute_backoff_ms,
+    ClientError, CloudEvent, CreateEventPayload, DEFAULT_API_BASE_URL, MicupClient,
+    compute_backoff_ms,
 };
 use hoster_core::queue::connected_ops::{
     connected_call_up_next, connected_complete_item, connected_triage_request,
@@ -418,58 +418,6 @@ pub async fn resolve_queue_conflict_cmd(
     .map_err(|e| e.to_string())??;
     let _ = build_and_emit_projection(&app, &state);
     Ok(())
-}
-
-#[tauri::command]
-pub async fn list_cloud_songbooks_cmd(window: WebviewWindow) -> Result<Vec<CloudSongbook>, String> {
-    require_booth(&window)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_client()?;
-        client
-            .list_songbooks()
-            .map(|r| r.songbooks)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn sync_songbook_upload_cmd(
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    songbook_id: String,
-    prune_missing: bool,
-) -> Result<ImportJobStatus, String> {
-    require_booth(&window)?;
-    let tracks = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.list_tracks().map_err(|e| e.to_string())?
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_client()?;
-        let songs: Vec<CatalogImportTrack> = tracks
-            .into_iter()
-            .filter(|t| t.is_available)
-            .map(|t| CatalogImportTrack {
-                artist: t.artist,
-                title: t.title,
-                genre: t.genre,
-                disc: t.disc,
-                source: t.brand,
-                location: t.file_path,
-            })
-            .collect();
-        let manifest = CatalogImportManifest {
-            prune_missing,
-            songs,
-        };
-        client
-            .sync_songbook_catalog(&songbook_id, &manifest, 30, Duration::from_secs(2))
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 fn validate_external_video_url(raw: &str) -> Result<String, String> {
