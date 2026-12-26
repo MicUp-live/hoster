@@ -175,6 +175,54 @@ pub fn link_songbook_cmd(
     Ok(link)
 }
 
+#[tauri::command]
+pub fn unlink_songbook_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .delete_setting("linked_songbook")
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(())
+}
+
+/// Detaches the local booth from an active show without ending it on `micup.live`.
+#[tauri::command]
+pub fn detach_show_cmd(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    show_id: i64,
+) -> Result<(), String> {
+    require_booth(&window)?;
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .conn()
+            .execute(
+                "UPDATE shows SET status = 'detached' WHERE id = ?1",
+                [show_id],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    state.playback.stop_stage();
+    {
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = hoster_core::stage::StageScene::Idle;
+        tr.is_playing = false;
+        tr.vibe_playing = true;
+    }
+    let _ = build_and_emit_projection(&app, &state);
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PatValidationResult {
     pub valid: bool,

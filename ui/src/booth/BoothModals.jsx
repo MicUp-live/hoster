@@ -149,6 +149,7 @@ export function SyncDialog({
   onCreateEvent,
   onListSongbooks,
   onLinkSongbook,
+  onUnlinkSongbook,
   onSyncSongbook,
   onPullSongbook,
 }) {
@@ -384,6 +385,18 @@ export function SyncDialog({
                     }}
                   >
                     Link to Library
+                  </button>
+                )}
+                {linkedSongbook && onUnlinkSongbook && (
+                  <button
+                    type="button"
+                    class="btn btn--sm btn--danger"
+                    onClick={async () => {
+                      await onUnlinkSongbook()
+                      setStatusMsg('Detached linked songbook.')
+                    }}
+                  >
+                    Detach
                   </button>
                 )}
                 <button

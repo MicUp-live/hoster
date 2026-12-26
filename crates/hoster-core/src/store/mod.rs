@@ -289,6 +289,12 @@ impl Store {
             .map_err(Into::into)
     }
 
+    pub fn delete_setting(&self, key: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn update_track_analysis(
         &self,
         track_id: i64,

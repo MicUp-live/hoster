@@ -430,6 +430,15 @@ export function BoothApp() {
               await refresh()
             })
           }
+          onDetachShow={() =>
+            snapshot.active_show &&
+            runIpc(async () => {
+              await invokeTauri('detach_show_cmd', {
+                showId: snapshot.active_show.id,
+              })
+              await refresh()
+            })
+          }
           onLaunchExternalVideo={(itemId, videoUrl) =>
             runIpc(async () => {
               await invokeTauri('launch_external_video_cmd', {
@@ -469,6 +478,12 @@ export function BoothApp() {
                 songbookName,
                 pruneMissing: false,
               })
+              await refresh()
+            })
+          }
+          onUnlinkSongbook={() =>
+            runIpc(async () => {
+              await invokeTauri('unlink_songbook_cmd')
               await refresh()
             })
           }
@@ -540,6 +555,10 @@ export function BoothApp() {
         onListSongbooks={() => invokeTauri('list_cloud_songbooks_cmd')}
         onLinkSongbook={async (songbookId, songbookName) => {
           await invokeTauri('link_songbook_cmd', { songbookId, songbookName })
+          await refresh()
+        }}
+        onUnlinkSongbook={async () => {
+          await invokeTauri('unlink_songbook_cmd')
           await refresh()
         }}
         onSyncSongbook={async (songbookId, songbookName, pruneMissing) => {

@@ -18,6 +18,7 @@ export function LibraryPane({
   onPickFolder,
   onSaveBrands,
   onQuickSyncSongbook,
+  onUnlinkSongbook,
   onOpenSync,
 }) {
   const [expandedKey, setExpandedKey] = useState(null)
@@ -59,27 +60,39 @@ export function LibraryPane({
         </div>
         <div class="pane-header-actions">
           {patConfigured && linkedSongbook && onQuickSyncSongbook && (
-            <button
-              type="button"
-              class={unsyncedDelta !== 0 ? 'btn btn--accent btn--sm' : 'btn btn--sm'}
-              disabled={syncingQuick || availableTrackCount === 0}
-              onClick={async () => {
-                setSyncingQuick(true)
-                try {
-                  await onQuickSyncSongbook(linkedSongbook.songbook_id, linkedSongbook.songbook_name)
-                } finally {
-                  setSyncingQuick(false)
-                }
-              }}
-            >
-              {syncingQuick
-                ? 'Syncing...'
-                : unsyncedDelta > 0
-                  ? `Sync +${unsyncedDelta} to ${linkedSongbook.songbook_name}`
-                  : unsyncedDelta < 0
-                    ? `Sync (${unsyncedDelta}) ${linkedSongbook.songbook_name}`
-                    : `Synced · ${linkedSongbook.songbook_name}`}
-            </button>
+            <>
+              <button
+                type="button"
+                class={unsyncedDelta !== 0 ? 'btn btn--accent btn--sm' : 'btn btn--sm'}
+                disabled={syncingQuick || availableTrackCount === 0}
+                onClick={async () => {
+                  setSyncingQuick(true)
+                  try {
+                    await onQuickSyncSongbook(linkedSongbook.songbook_id, linkedSongbook.songbook_name)
+                  } finally {
+                    setSyncingQuick(false)
+                  }
+                }}
+              >
+                {syncingQuick
+                  ? 'Syncing...'
+                  : unsyncedDelta > 0
+                    ? `Sync +${unsyncedDelta} to ${linkedSongbook.songbook_name}`
+                    : unsyncedDelta < 0
+                      ? `Sync (${unsyncedDelta}) ${linkedSongbook.songbook_name}`
+                      : `Synced · ${linkedSongbook.songbook_name}`}
+              </button>
+              {onUnlinkSongbook && (
+                <button
+                  type="button"
+                  class="btn btn--sm"
+                  title="Detach linked songbook from local library"
+                  onClick={onUnlinkSongbook}
+                >
+                  Detach
+                </button>
+              )}
+            </>
           )}
           {patConfigured && !linkedSongbook && onOpenSync && (
             <button type="button" class="btn btn--sm" onClick={onOpenSync}>

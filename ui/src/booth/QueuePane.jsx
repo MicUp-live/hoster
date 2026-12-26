@@ -14,6 +14,7 @@ export function QueuePane({
   onReorderIds,
   onSetShowStatus,
   onRestartShow,
+  onDetachShow,
   onUpdateAnnouncement,
   onTriageStaging,
   onCallToStage,
@@ -83,6 +84,16 @@ export function QueuePane({
                   onClick={() => onRestartShow(false)}
                 >
                   Restart
+                </button>
+              )}
+              {onDetachShow && (
+                <button
+                  type="button"
+                  class="btn btn--sm"
+                  title="Disconnect locally without ending the show on micup.live"
+                  onClick={onDetachShow}
+                >
+                  Detach
                 </button>
               )}
               <button
