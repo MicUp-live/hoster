@@ -12,6 +12,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/micup-live/hoster"
 
 [workspace.dependencies]
+ebur128 = "0.1"
 hex = "0.4"
 lofty = "0.22"
 notify = "8"
@@ -19,6 +20,7 @@ rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+symphonia = { version = "0.5", features = ["mp3", "ogg", "vorbis", "wav", "flac", "aac", "isomp4", "pcm"] }
 tempfile = "3"
 thiserror = "2.0"
 walkdir = "2"
