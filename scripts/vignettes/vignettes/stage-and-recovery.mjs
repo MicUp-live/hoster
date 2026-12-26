@@ -19,23 +19,22 @@ export async function run(runner) {
     pagePath: '/stage.html',
   })
 
-  // 1. Open Audio & Vibe panel, switch to 4-Ch Split USB Mixer & adjust Vibe trim
-  await booth.page.getByRole('button', { name: 'Audio & Vibe' }).click()
-  await booth.page.getByLabel('Audio output device').selectOption('USB 4-Ch DJ Mixer')
-  await booth.page.getByLabel('Audio output routing').selectOption('split_four_channel')
-  await booth.page.getByRole('button', { name: /Shuffle:/ }).click()
-  await booth.page.getByText('Shuffle: Off').waitFor()
+  // 1. Switch Stage+BG output to 4-Ch Split USB Mixer & toggle BG Music shuffle
+  await booth.page.getByLabel('Stage audio output device').selectOption('USB 4-Ch DJ Mixer')
+  await booth.page.getByLabel('Stage audio output routing').selectOption('split_four_channel')
+  await booth.page.getByLabel('BG Music Controls').getByRole('button', { name: 'Shuffle' }).click()
+  await booth.page.getByLabel('BG Music Controls').getByText('Order').waitFor()
 
-  // Launch Offline Show + add singer + update Stage TV ticker
+  // Launch Offline Show + add singer via inline Walk-Up tab + update Stage TV ticker
   await booth.page.getByRole('button', { name: 'Start Offline Show' }).click()
   await booth.page.getByLabel('Show name').fill('Crash Recovery Showcase')
   await booth.page.getByRole('button', { name: 'Launch' }).click()
   await booth.page.getByRole('heading', { name: 'Crash Recovery Showcase' }).waitFor()
-  await booth.page.getByRole('button', { name: '+ Walk-Up' }).click()
+  await booth.page.getByRole('tab', { name: '+ Walk-Up' }).click()
   await booth.page.locator('#walkup-singer').fill('Dave')
   await booth.page.locator('#walkup-title').fill('Mr. Brightside')
   await booth.page.locator('#walkup-artist').fill('The Killers')
-  await booth.page.getByRole('button', { name: 'Add to Queue' }).click()
+  await booth.page.getByRole('button', { name: 'Add Walk-Up to Queue' }).click()
   await booth.page.locator('.queue-card').filter({ hasText: 'Dave' }).waitFor()
 
   await booth.page.locator('#stage-announcement').fill('2-for-1 Tacos until midnight!')
@@ -58,8 +57,7 @@ export async function run(runner) {
   await booth.page.locator('.queue-card').filter({ hasText: 'Dave' }).waitFor()
   await stage.page.getByText('2-for-1 Tacos until midnight!').waitFor()
 
-  await booth.page.getByRole('button', { name: 'Audio & Vibe' }).click()
-  const routingVal = await booth.page.getByLabel('Audio output routing').inputValue()
+  const routingVal = await booth.page.getByLabel('Stage audio output routing').inputValue()
   assert.equal(routingVal, 'split_four_channel', 'HC10: 4-ch split routing must persist across restart')
 
   await runner.snap(

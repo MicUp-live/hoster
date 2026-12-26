@@ -7,4 +7,4 @@ cargo build -p hoster-core --bin vignette_bridge
 if [[ ! -d scripts/vignettes/node_modules ]]; then
   npm --prefix scripts/vignettes install --no-audit --no-fund
 fi
-exec node scripts/vignettes/run.mjs --all "$@"
+exec node scripts/vignettes/run.mjs --all --publish-dir _site "$@"

@@ -26,7 +26,7 @@ export function IntakePane({
       setSongTitle(walkupDraftTrack.title ?? '')
       setSongArtist(walkupDraftTrack.artist ?? '')
       setKeyChange(walkupDraftTrack.key_change ?? 0)
-      setTempoRatio(walkupDraftTrack.tempo_ratio ?? 1.0)
+      setTempoRatio(Number((walkupDraftTrack.tempo_ratio ?? 1.0).toFixed(2)))
       setMultiplexMode(walkupDraftTrack.multiplex_mode ?? 'stereo')
     }
   }, [walkupDraftTrack])
@@ -247,7 +247,7 @@ export function IntakePane({
                   type="number"
                   min="0.8"
                   max="1.2"
-                  step="0.05"
+                  step="0.01"
                   value={tempoRatio}
                   onInput={(e) => setTempoRatio(Number(e.currentTarget.value))}
                 />

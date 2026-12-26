@@ -37,6 +37,35 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
                 ),
                 None => (Vec::new(), 0, None),
             };
+            let all_tracks = st.store.list_tracks().unwrap_or_default();
+            let mut qmeta = serde_json::Map::new();
+            for item in &rec.active_queue {
+                let matched = item
+                    .track_id
+                    .and_then(|tid| all_tracks.iter().find(|t| t.id == tid))
+                    .or_else(|| {
+                        (!item.song_id.is_empty())
+                            .then(|| {
+                                all_tracks
+                                    .iter()
+                                    .find(|t| t.song_id == item.song_id && t.is_available)
+                            })
+                            .flatten()
+                    });
+                let val = match matched {
+                    Some(t) => json!({
+                        "duration_ms": t.duration_ms.unwrap_or(218_000),
+                        "has_local_file": true,
+                        "is_available": t.is_available
+                    }),
+                    None => json!({
+                        "duration_ms": null,
+                        "has_local_file": false,
+                        "is_available": false
+                    }),
+                };
+                qmeta.insert(item.id.to_string(), val);
+            }
             Ok(json!({
                 "active_show": rec.active_show,
                 "staging_queue": staging,
@@ -48,6 +77,8 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
                 "library_roots": st.store.list_library_roots().unwrap_or_default(),
                 "brand_preferences": st.store.list_brand_preferences().unwrap_or_default(),
                 "transport": st.transport,
+                "preview": st.preview,
+                "queue_track_meta": qmeta,
                 "outbox_pending": outbox_n,
                 "active_conflict": conflict,
             }))
@@ -60,12 +91,22 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
             st.emit("booth", "stage:display-status", val.clone());
             Ok(val)
         }
+        "clear_stage_monitor_cmd" => {
+            let status: DisplayStatus = st
+                .display_manager
+                .assign_monitor(String::new(), &st.monitors)
+                .clone();
+            let val = serde_json::to_value(&status).unwrap();
+            st.emit("booth", "stage:display-status", val.clone());
+            Ok(val)
+        }
         "toggle_stage_capture_window_cmd" => {
             st.emit_projection();
             Ok(Value::Null)
         }
         "list_audio_devices_cmd" => Ok(json!([
             { "name": "Built-in Stereo Output", "max_channels": 2, "is_default": true },
+            { "name": "Laptop Headphones (Built-in)", "max_channels": 2, "is_default": false },
             { "name": "USB 4-Ch DJ Mixer", "max_channels": 4, "is_default": false }
         ])),
         "set_audio_output_cmd" => {
@@ -120,11 +161,25 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
                 notes: req["notes"].as_str().unwrap_or("").to_string(),
             };
             let show = get_show(&st.store, sid).map_err(|e| e.to_string())?;
-            let item = if show.mode == ShowMode::Connected {
+            let created = if show.mode == ShowMode::Connected {
                 connected_add_walkup_after_stage_lock(&mut st.store, sid, input)
                     .map_err(|e| e.to_string())?
             } else {
                 add_walkup(&mut st.store, sid, input).map_err(|e| e.to_string())?
+            };
+            let item = if req["tempo_ratio"].is_f64() || req["multiplex_mode"].is_string() {
+                edit_queue_item(
+                    &st.store,
+                    created.id,
+                    QueueItemPatch {
+                        tempo_ratio: req["tempo_ratio"].as_f64().map(|v| v as f32),
+                        multiplex_mode: req["multiplex_mode"].as_str().map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                created
             };
             st.emit_projection();
             Ok(serde_json::to_value(item).unwrap())
@@ -310,8 +365,22 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
             Ok(Value::Null)
         }
         "set_tempo_cmd" => {
-            st.transport.tempo_ratio =
-                (args["tempoRatio"].as_f64().unwrap_or(1.0) as f32).clamp(0.80, 1.20);
+            let t = (args["tempoRatio"].as_f64().unwrap_or(1.0) as f32).clamp(0.80, 1.20);
+            st.transport.tempo_ratio = t;
+            if let Ok(rec) = recover_session(&st.store)
+                && let Some(show) = rec.active_show
+                && let Ok(q) = list_active_queue(&st.store, show.id)
+                && let Some(first) = q.first()
+            {
+                let _ = edit_queue_item(
+                    &st.store,
+                    first.id,
+                    QueueItemPatch {
+                        tempo_ratio: Some(t),
+                        ..Default::default()
+                    },
+                );
+            }
             st.emit_projection();
             Ok(serde_json::to_value(&st.transport).unwrap())
         }
@@ -349,7 +418,13 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
             st.emit_projection();
             Ok(Value::Null)
         }
-        _ => Ok(Value::Null),
+        other => {
+            if let Some(res) = crate::preview_dispatch::dispatch_preview_and_stage(st, other, args)
+            {
+                return res;
+            }
+            Ok(Value::Null)
+        }
     }
 }
 
@@ -410,6 +485,16 @@ fn dispatch_booth_action(st: &mut BridgeState, args: Value) -> Result<Value, Str
                 "left_mono" => "right_mono".to_string(),
                 _ => "stereo".to_string(),
             };
+            if let Some((_, first)) = head {
+                let _ = edit_queue_item(
+                    &st.store,
+                    first.id,
+                    QueueItemPatch {
+                        multiplex_mode: Some(st.transport.multiplex_mode.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
         }
         BoothAction::KeyStepDown | BoothAction::KeyStepUp | BoothAction::KeyReset => {
             if let Some((_, first)) = head {

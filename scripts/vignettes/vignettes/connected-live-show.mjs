@@ -20,7 +20,7 @@ export async function run(runner, { cloud }) {
   })
 
   // 1. Open Sync dialog, save & verify PAT
-  await booth.page.getByRole('button', { name: 'Connect micup.live' }).click()
+  await booth.page.getByRole('button', { name: 'micup.live' }).click()
   await booth.page.locator('#pat-token-input').fill('mk_live_vignette_demo_token')
   await booth.page.getByRole('button', { name: 'Save PAT' }).click()
   await booth.page.getByText(/PAT verified/).waitFor()
@@ -41,7 +41,7 @@ export async function run(runner, { cloud }) {
   // 2. Attach live cloud show -> Stage TV displays Join QR (NEON42)
   await booth.page.getByRole('button', { name: 'Attach Show' }).click()
   await booth.page.getByRole('heading', { name: 'Saturday Night at Neon Lounge' }).waitFor()
-  await booth.page.getByText('STAGING INBOX (1)').waitFor()
+  await booth.page.getByRole('tab', { name: /Requests \(1\)/ }).click()
   await stage.page.getByText('NEON42').waitFor()
 
   // Verify HC04: PAT never appears on Stage TV
@@ -62,6 +62,7 @@ export async function run(runner, { cloud }) {
   // 4. Trigger 409 queue_version_conflict on reorder and resolve via 1-click banner
   cloud.state.forceConflictOnNextReorder = true
   const bobCard = booth.page.locator('.queue-card').filter({ hasText: 'Bob' })
+  await bobCard.getByRole('button', { name: /More actions for Bob/ }).click()
   await bobCard.getByRole('button', { name: 'Move Bob up' }).click()
   await runner.invokeBridge('__sync_now')
   await booth.page.getByText(/Queue version conflict/).waitFor()
@@ -89,6 +90,6 @@ export async function run(runner, { cloud }) {
     ['booth', 'stage']
   )
 
-  await charlieCard.getByRole('button', { name: 'Complete & Vibe' }).click()
+  await charlieCard.getByRole('button', { name: 'Complete & BG Music' }).click()
   await stage.page.getByText('ON STAGE').waitFor()
 }

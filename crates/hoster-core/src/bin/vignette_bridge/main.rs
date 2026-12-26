@@ -3,6 +3,7 @@
 //! MicupClient) to Playwright vignettes.
 
 mod cloud_dispatch;
+mod preview_dispatch;
 mod queue_dispatch;
 
 use std::collections::VecDeque;
@@ -40,6 +41,45 @@ pub struct CueState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewState {
+    pub active: bool,
+    pub is_playing: bool,
+    pub track_id: Option<i64>,
+    pub queue_item_id: Option<i64>,
+    pub title: String,
+    pub artist: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub key_change: i8,
+    pub tempo_ratio: f32,
+    pub multiplex_mode: String,
+    pub visual_kind: String,
+    pub active_lyric: String,
+    pub audio_device: Option<String>,
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            is_playing: false,
+            track_id: None,
+            queue_item_id: None,
+            title: String::new(),
+            artist: String::new(),
+            position_ms: 0,
+            duration_ms: 0,
+            key_change: 0,
+            tempo_ratio: 1.0,
+            multiplex_mode: "stereo".to_string(),
+            visual_kind: "idle".to_string(),
+            active_lyric: String::new(),
+            audio_device: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransportState {
     pub scene: StageScene,
     pub is_playing: bool,
@@ -48,6 +88,8 @@ pub struct TransportState {
     pub vibe_playing: bool,
     pub vibe_shuffle: bool,
     pub vibe_intermission_db: f32,
+    pub stage_gain_db: f32,
+    pub talkover_active: bool,
     pub audio_device: Option<String>,
     pub audio_routing: String,
     pub audio_pts_ms: u64,
@@ -66,6 +108,8 @@ impl Default for TransportState {
             vibe_playing: true,
             vibe_shuffle: true,
             vibe_intermission_db: -6.0,
+            stage_gain_db: 0.0,
+            talkover_active: false,
             audio_device: None,
             audio_routing: "unified_stereo".to_string(),
             audio_pts_ms: 0,
@@ -83,6 +127,7 @@ pub struct BridgeState {
     pub display_manager: StageDisplayManager,
     pub monitors: Vec<MonitorDescriptor>,
     pub transport: TransportState,
+    pub preview: PreviewState,
     pub visual_mode: StageVisualMode,
     pub pat: Option<SecretToken>,
     pub api_base_url: String,
@@ -125,6 +170,7 @@ impl BridgeState {
             display_manager,
             monitors,
             transport: TransportState::default(),
+            preview: PreviewState::default(),
             visual_mode: StageVisualMode::IdleBackdrop,
             pat: None,
             api_base_url,
@@ -145,6 +191,11 @@ impl BridgeState {
             && let Ok(db) = serde_json::from_str::<f32>(&v)
         {
             self.transport.vibe_intermission_db = db;
+        }
+        if let Ok(Some(v)) = self.store.get_setting("preview_audio_device")
+            && let Ok(s) = serde_json::from_str::<String>(&v)
+        {
+            self.preview.audio_device = Some(s);
         }
         if let Ok(Some((_, shuffle, _))) = self.store.load_latest_vibe_source() {
             self.transport.vibe_shuffle = shuffle;

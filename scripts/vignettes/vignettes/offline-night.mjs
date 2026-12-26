@@ -57,18 +57,19 @@ export async function run(runner, { tmpDir }) {
   await booth.page.locator('#walkup-singer').fill('Alice')
   await booth.page.locator('#walkup-key').fill('2')
   await booth.page.locator('#walkup-notes').fill('SECRET_BOOTH_NOTE: needs handheld mic')
-  await booth.page.getByRole('button', { name: 'Add to Queue' }).click()
+  await booth.page.getByRole('button', { name: 'Add Walk-Up to Queue' }).click()
   await booth.page.locator('.queue-card').filter({ hasText: 'Alice' }).waitFor()
 
   // Queue Bob on Journey
   await booth.page.locator('#library-search-input').fill('journey')
   await booth.page.getByRole('button', { name: '+ Queue' }).first().click()
   await booth.page.locator('#walkup-singer').fill('Bob')
-  await booth.page.getByRole('button', { name: 'Add to Queue' }).click()
+  await booth.page.getByRole('button', { name: 'Add Walk-Up to Queue' }).click()
   await booth.page.locator('.queue-card').filter({ hasText: 'Bob' }).waitFor()
 
-  // Swap Alice's disc version inline
+  // Swap Alice's disc version inline (inside expanded row overflow)
   const aliceCard = booth.page.locator('.queue-card').filter({ hasText: 'Alice' })
+  await aliceCard.getByRole('button', { name: /More actions for Alice/ }).click()
   await aliceCard.getByRole('button', { name: 'Ver' }).click()
   const verSelect = aliceCard.locator('select')
   await verSelect.waitFor()
@@ -83,7 +84,7 @@ export async function run(runner, { tmpDir }) {
   )
 
   // 3. Call Alice to Stage -> verify Stage TV shows Call-to-Stage bumper and ZERO private note/path leakage (HC04)
-  await booth.page.getByRole('button', { name: 'Call to Stage' }).click()
+  await booth.page.getByRole('button', { name: /Call → Stage/ }).click()
   await stage.page.getByText('UP NEXT ON STAGE').waitFor()
   const stageTextCall = await stage.page.textContent('body')
   assert.ok(stageTextCall.includes('Alice'), 'Stage TV should show Alice')
@@ -93,16 +94,17 @@ export async function run(runner, { tmpDir }) {
   await runner.snap(
     'call-to-stage',
     'Call-to-Stage Bumper on TV (Zero Booth Leakage)',
-    'Stage TV transitions to the high-contrast welcome bumper while Vibe Bus continues playing; private booth notes and paths never cross the firewall.',
+    'Stage TV transitions to the high-contrast welcome bumper while BG Music continues playing; private booth notes and paths never cross the firewall.',
     ['booth', 'stage']
   )
 
   // 4. Start Singer -> Performance scene + live DSP controls (tempo, multiplex)
-  await booth.page.getByRole('button', { name: 'Start Singer' }).click()
+  await booth.page.getByRole('button', { name: /Start Singer/ }).click()
   await stage.page.locator('.stage-lrc-box').waitFor()
-  await booth.page.getByRole('button', { name: 'Faster tempo' }).click()
-  await booth.page.getByRole('button', { name: /Mux:/ }).click()
-  await booth.page.getByText('Mux: left_mono').waitFor()
+  const stageDeck = booth.page.getByLabel('Stage Live Deck')
+  await stageDeck.getByRole('button', { name: 'Faster tempo' }).click()
+  await stageDeck.getByRole('button', { name: 'Stereo' }).click()
+  await stageDeck.getByText('L-Mono').waitFor()
 
   await runner.snap(
     'stage-performing',
@@ -112,7 +114,7 @@ export async function run(runner, { tmpDir }) {
   )
 
   // 5. Complete & Next -> Alice moves to History; re-queue Alice in 1 click preserving +2 key
-  await booth.page.getByRole('button', { name: 'Complete & Next' }).click()
+  await booth.page.getByRole('button', { name: /Complete & Next/ }).click()
   await stage.page.getByText('ON STAGE').waitFor()
   await booth.page.getByRole('button', { name: /History \(1\)/ }).click()
   await booth.page.getByRole('button', { name: '↻ Sing Again' }).click()

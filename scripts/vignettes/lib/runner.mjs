@@ -234,7 +234,7 @@ export class VignetteRunner {
     return report
   }
 
-  renderStoryboardHtml() {
+  renderStoryboardHtml({ backHref = null } = {}) {
     const beatsHtml = this.beats
       .map(
         (b) => `
@@ -266,18 +266,26 @@ export class VignetteRunner {
             )
             .join('')}</ul>`
 
+    const navHtml = backHref
+      ? `<nav class="topnav"><a href="${escapeHtml(backHref)}">← All MicUp.live Hoster Walkthroughs</a></nav>`
+      : ''
+
     return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>${escapeHtml(this.meta.title)} — MicUp.live Hoster Storyboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${escapeHtml(this.meta.title)} — MicUp.live Hoster Walkthrough</title>
 <style>
-  body { background:#0b0b10; color:#f8fafc; font-family:system-ui,sans-serif; margin:0; padding:24px; }
+  body { background:#0b0b10; color:#f8fafc; font-family:system-ui,sans-serif; margin:0; padding:24px; max-width:1440px; margin-inline:auto; }
+  .topnav { margin-bottom:16px; }
+  .topnav a { color:#2ee6d6; text-decoration:none; font-weight:700; font-size:14px; }
+  .topnav a:hover { text-decoration:underline; }
   h1 { color:#f5c842; margin:0 0 8px; }
-  .summary { color:#a6b4c9; margin:0 0 24px; }
-  .beat { background:#13131c; border:2px solid #28283c; border-radius:6px; padding:18px; margin-bottom:24px; }
+  .summary { color:#a6b4c9; margin:0 0 24px; line-height:1.5; }
+  .beat { background:#13131c; border:2px solid #28283c; border-radius:6px; padding:18px; margin-bottom:24px; box-shadow:4px 4px 0 #050508; }
   .beat h2 { margin:0 0 6px; color:#2ee6d6; }
-  .beat p { margin:0 0 14px; color:#cbd5e1; }
+  .beat p { margin:0 0 14px; color:#cbd5e1; line-height:1.5; }
   .shots { display:grid; grid-template-columns:repeat(auto-fit, minmax(460px, 1fr)); gap:16px; }
   figure { margin:0; background:#0b0b10; border:2px solid #3b3b54; border-radius:6px; padding:10px; }
   figcaption { font-size:13px; color:#f5c842; font-weight:700; margin-bottom:8px; }
@@ -286,6 +294,7 @@ export class VignetteRunner {
 </style>
 </head>
 <body>
+  ${navHtml}
   <h1>${escapeHtml(this.meta.title)}</h1>
   <p class="summary">${escapeHtml(this.meta.summary)}</p>
   <details open><summary>Automated Findings (${this.findings.length})</summary>${findingsHtml}</details>

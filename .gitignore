@@ -9,6 +9,7 @@ ui/dist/
 ui/.vite/
 scripts/vignettes/node_modules/
 scripts/vignettes/output/
+_site/
 
 # Python
 .venv/
