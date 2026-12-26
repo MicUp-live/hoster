@@ -247,4 +247,11 @@ fn hc04_us05_hdmi_hotplug_unplug_replug_never_stalls_stage_audio() {
 
     assert_eq!(mixer.state(), BusState::StageActive);
     assert_eq!(handles.clock.xrun_count(), 0);
+
+    // Clearing preferred monitor ("") returns to Auto Secondary instead of staying Detached.
+    let auto_rebound = mgr.assign_monitor(String::new(), &[primary, hdmi_tv.clone()]);
+    assert!(matches!(
+        auto_rebound,
+        DisplayStatus::Attached { monitor } if monitor.id == hdmi_tv.id
+    ));
 }

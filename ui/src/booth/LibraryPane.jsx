@@ -1,0 +1,208 @@
+import { useEffect, useState } from 'preact/hooks'
+import { isImeComposing } from '../shared/shortcuts.js'
+
+export function LibraryPane({
+  searchInputRef,
+  query,
+  results,
+  libraryRoots,
+  brandPreferences,
+  onQueryChange,
+  onQueueTrack,
+  onScanRoot,
+  onSaveBrands,
+}) {
+  const [expandedKey, setExpandedKey] = useState(null)
+  const [rootDraft, setRootDraft] = useState('')
+  const [brandsDraft, setBrandsDraft] = useState((brandPreferences ?? []).join(', '))
+  const [showRoots, setShowRoots] = useState(false)
+
+  useEffect(() => {
+    setBrandsDraft((brandPreferences ?? []).join(', '))
+  }, [brandPreferences])
+
+  const handleScanSubmit = (e) => {
+    e.preventDefault()
+    if (!rootDraft.trim()) return
+    onScanRoot(rootDraft.trim())
+    setRootDraft('')
+  }
+
+  const handleBrandsSubmit = (e) => {
+    e.preventDefault()
+    const parsed = brandsDraft
+      .split(',')
+      .map((b) => b.trim())
+      .filter(Boolean)
+    onSaveBrands(parsed)
+  }
+
+  return (
+    <section class="booth-pane sticker-card" aria-label="Karaoke Library Search">
+      <div class="pane-header">
+        <div>
+          <h2 class="pane-title">Library</h2>
+          <p class="pane-meta">Press `/` to search · {libraryRoots.length} root(s)</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn--sm"
+          onClick={() => setShowRoots((v) => !v)}
+        >
+          {showRoots ? 'Back to Search' : 'Roots & Brands'}
+        </button>
+      </div>
+
+      {!showRoots ? (
+        <>
+          <div class="search-bar">
+            <label for="library-search-input" class="sr-only">
+              Search songs, artists, disc codes, or brands
+            </label>
+            <input
+              ref={searchInputRef}
+              id="library-search-input"
+              class="field-input"
+              type="search"
+              placeholder="Search title, artist, disc code, brand... (/)"
+              value={query}
+              onInput={(e) => onQueryChange(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  if (isImeComposing(e)) return
+                  const topGroup = results[0]
+                  if (topGroup?.renditions?.[0]) {
+                    onQueueTrack(topGroup, topGroup.renditions[0])
+                  }
+                }
+              }}
+            />
+          </div>
+
+          <div class="pane-scroll">
+            {results.length === 0 ? (
+              <p class="empty-state">
+                {query
+                  ? 'No matching tracks found.'
+                  : 'Add a karaoke library root or start typing to search.'}
+              </p>
+            ) : (
+              <ul class="library-list">
+                {results.map((group) => {
+                  const primary = group.renditions[0]
+                  const isOpen = expandedKey === group.canonical_key
+                  return (
+                    <li key={group.canonical_key} class="library-group">
+                      <div class="library-group-row">
+                        <div class="library-group-meta">
+                          <strong class="song-title">{group.title}</strong>
+                          <span class="muted">{group.artist}</span>
+                          {primary && (
+                            <span class="mono-pill">
+                              {primary.brand || primary.format} {primary.disc}
+                            </span>
+                          )}
+                        </div>
+                        <div class="library-group-actions">
+                          {group.renditions.length > 1 && (
+                            <button
+                              type="button"
+                              class="btn btn--sm"
+                              onClick={() =>
+                                setExpandedKey(isOpen ? null : group.canonical_key)
+                              }
+                            >
+                              {group.renditions.length} versions
+                            </button>
+                          )}
+                          {primary && (
+                            <button
+                              type="button"
+                              class="btn btn--sm btn--go"
+                              onClick={() => onQueueTrack(group, primary)}
+                            >
+                              + Queue
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isOpen && (
+                        <ul class="rendition-list">
+                          {group.renditions.map((r) => (
+                            <li key={r.id} class="rendition-row">
+                              <span class="mono-pill">
+                                {r.brand || 'Unknown'} · {r.disc || r.format}
+                              </span>
+                              <button
+                                type="button"
+                                class="btn btn--sm"
+                                onClick={() => onQueueTrack(group, r)}
+                              >
+                                Pick
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+        </>
+      ) : (
+        <div class="pane-scroll roots-panel">
+          <form class="stack-form" onSubmit={handleScanSubmit}>
+            <label for="library-root-path" class="field-label">
+              Add &amp; Scan Library Folder
+            </label>
+            <div class="inline-form">
+              <input
+                id="library-root-path"
+                class="field-input"
+                type="text"
+                placeholder="/path/to/karaoke/library"
+                value={rootDraft}
+                onInput={(e) => setRootDraft(e.currentTarget.value)}
+              />
+              <button type="submit" class="btn btn--accent btn--sm">
+                Scan
+              </button>
+            </div>
+          </form>
+
+          <form class="stack-form" onSubmit={handleBrandsSubmit}>
+            <label for="brand-preferences-input" class="field-label">
+              Pinned Brand Order (comma-separated)
+            </label>
+            <div class="inline-form">
+              <input
+                id="brand-preferences-input"
+                class="field-input"
+                type="text"
+                placeholder="Sound Choice, Karafun, Sunfly"
+                value={brandsDraft}
+                onInput={(e) => setBrandsDraft(e.currentTarget.value)}
+              />
+              <button type="submit" class="btn btn--sm">
+                Save Order
+              </button>
+            </div>
+          </form>
+
+          <ul class="roots-list">
+            {libraryRoots.map((root) => (
+              <li key={root.id} class="root-item">
+                <span class="mono-text">{root.path}</span>
+                <span class="mono-pill">{root.track_count} tracks</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  )
+}

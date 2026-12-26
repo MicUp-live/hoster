@@ -72,7 +72,7 @@ pub struct NewTrack {
     pub file_size: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LibraryRoot {
     pub id: i64,
     pub path: String,

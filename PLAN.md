@@ -144,7 +144,7 @@
 
 ---
 
-### [ ] W09 — Booth Console UI, Keyboard/MIDI Control & Full Launch Verification
+### [x] W09 — Booth Console UI, Keyboard/MIDI Control & Full Launch Verification
 - **Covers:** `US01`–`US10`, `HC01`–`HC10`
 - **Deliverables:**
   - `ui/src/booth/` ("Dark Sticker Energy" 3-pane console driven by `CustomizationProfile`):
@@ -156,4 +156,4 @@
 - **Sacred Contract Tests (Pets):**
   - End-to-end UI + backend user-story integration journeys covering `US01` through `US10` (Offline full night flow, Connected `micup.live` QR intake -> pitch carry-over -> version swap + playback stamping -> Wi-Fi dropout/reconcile -> Stage TV scene transitions -> keyboard/MIDI triggers).
 - **Verification:** `mise run check && mise run lint:sonar && cargo tauri build --no-bundle` + final zero-context read-only subagent audit of the complete repository against [USER_STORIES.md](docs/USER_STORIES.md) and [CONTRACTS.md](docs/CONTRACTS.md).
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 28/28 tests including `w09_e2e_offline_night_stage_firewall_dsp_and_control_dispatch`; `test:ui` 4/4 including `w09-booth-and-shortcuts.test.js`; `check:fitness` clean; `lint:shell` clean; `ui:build` clean); `cargo build --manifest-path src-tauri/Cargo.toml` succeeded; `mise run lint:sonar` passed; final zero-context read-only subagent audit completed with all 9 High/Medium/Low findings resolved (`booth:action` MIDI & `stage:display-status` HDMI event listeners wired, `CallOrStartSinger`/`CompleteAndNext`/`DeferSingerThree` atomic queue mutations & disc/brand stamping, CI sibling `server` fixture checkout, `Auto Secondary` monitor clearing, synced form drafts, visible IPC error reporting, Pause/Resume/End Show & per-item key controls, and flex-column scroll panes).

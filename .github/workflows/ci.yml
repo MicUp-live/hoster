@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-linux:
+    name: Linux Quality Gate & Tauri Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: hoster
+
+      - name: Checkout sibling micup-live/server wire contract fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: micup-live/server
+          path: server
+          sparse-checkout: testdata/contracts
+
+      - name: Install Linux system audio/webview dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libasound2-dev \
+            librubberband-dev \
+            pkg-config \
+            shellcheck
+
+      - uses: jdx/mise-action@v2
+        with:
+          working_directory: hoster
+
+      - name: Install UI dependencies
+        working-directory: hoster
+        run: mise run ui:install
+
+      - name: Run full quality gate
+        working-directory: hoster
+        env:
+          MICUP_CONTRACT_FIXTURES_DIR: ${{ github.workspace }}/server/testdata/contracts
+        run: mise run check
+
+      - name: Build Tauri binary (no bundle)
+        working-directory: hoster
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release
+
+  build-macos:
+    name: macOS Rust & UI Build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rubber Band
+        run: brew install rubberband pkg-config
+      - uses: jdx/mise-action@v2
+      - name: Install UI dependencies and build
+        run: mise run ui:install && mise run ui:build
+      - name: Build Tauri binary
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release
+
+  build-windows:
+    name: Windows Rust & UI Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build UI
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Check Rust workspace
+        run: cargo check --workspace

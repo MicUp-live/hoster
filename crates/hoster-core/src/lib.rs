@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod client;
+pub mod control;
 pub mod library;
 pub mod media;
 pub mod profile;

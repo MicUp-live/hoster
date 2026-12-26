@@ -234,12 +234,14 @@ impl StageDisplayManager {
     }
 
     /// Assigns a preferred Stage monitor ID (e.g. secondary HDMI TV) and binds immediately if present.
+    /// Passing an empty/blank ID clears the override back to auto-secondary selection.
     pub fn assign_monitor(
         &mut self,
         monitor_id: String,
         available: &[MonitorDescriptor],
     ) -> &DisplayStatus {
-        self.preferred_monitor_id = Some(monitor_id);
+        let trimmed = monitor_id.trim();
+        self.preferred_monitor_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self.reconcile_monitors(available)
     }
 

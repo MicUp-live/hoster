@@ -1,77 +1,70 @@
+pub mod commands;
 pub mod keyring;
 pub mod monitors;
 pub mod protocol;
 
 use std::sync::{Arc, Mutex};
 
+use hoster_core::control::{BoothActionDispatcher, MidiControllerListener};
+use hoster_core::library::search::SearchIndex;
 use hoster_core::profile::CustomizationProfile;
-use hoster_core::stage::{
-    DisplayStatus, MonitorDescriptor, StageDisplayManager, StageMediaRegistry,
-};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use hoster_core::stage::{StageDisplayManager, StageMediaRegistry};
+use hoster_core::store::Store;
+use tauri::{Emitter, Manager};
+
+use commands::TransportState;
 
 pub struct ShellState {
+    pub store: Mutex<Store>,
+    pub search_index: Mutex<SearchIndex>,
     pub media_registry: Arc<StageMediaRegistry>,
     pub display_manager: Mutex<StageDisplayManager>,
-}
-
-fn require_booth(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() == "booth" {
-        Ok(())
-    } else {
-        Err("command restricted to booth window".to_string())
-    }
-}
-
-#[tauri::command]
-fn get_customization_profile() -> CustomizationProfile {
-    CustomizationProfile::default_dark_sticker()
-}
-
-#[tauri::command]
-fn has_pat_configured(window: WebviewWindow) -> Result<bool, String> {
-    require_booth(&window)?;
-    Ok(matches!(keyring::load_pat(), Ok(Some(_))))
-}
-
-#[tauri::command]
-fn list_stage_monitors(
-    app: AppHandle,
-    window: WebviewWindow,
-) -> Result<Vec<MonitorDescriptor>, String> {
-    require_booth(&window)?;
-    Ok(monitors::enumerate_monitors(&app))
-}
-
-#[tauri::command]
-fn assign_stage_monitor(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    monitor_id: String,
-) -> Result<DisplayStatus, String> {
-    require_booth(&window)?;
-    let available = monitors::enumerate_monitors(&app);
-    let mut mgr = state
-        .display_manager
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let status = mgr.assign_monitor(monitor_id, &available).clone();
-    monitors::apply_stage_window_binding(&app, &mgr);
-    let _ = app.emit_to("booth", "stage:display-status", &status);
-    Ok(status)
+    pub transport: Mutex<TransportState>,
+    pub dispatcher: Arc<BoothActionDispatcher>,
+    pub _midi_listener: Mutex<Option<MidiControllerListener>>,
 }
 
 pub fn run() {
+    let profile = CustomizationProfile::default_dark_sticker();
+    let dispatcher = Arc::new(BoothActionDispatcher::from_bindings(&profile.bindings));
     let media_registry = Arc::new(StageMediaRegistry::new());
     let protocol_registry = Arc::clone(&media_registry);
 
     tauri::Builder::default()
-        .manage(ShellState {
-            media_registry,
-            display_manager: Mutex::new(StageDisplayManager::new()),
-        })
-        .setup(|app| {
+        .setup(move |app| {
+            let store = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .and_then(|dir| {
+                    let _ = std::fs::create_dir_all(&dir);
+                    Store::open(dir.join("hoster.sqlite")).ok()
+                })
+                .unwrap_or_else(|| Store::open_in_memory().expect("in-memory SQLite store"));
+
+            let tracks = store.list_tracks().unwrap_or_default();
+            let brands = store.list_brand_preferences().unwrap_or_default();
+            let search_index = SearchIndex::build(tracks, &brands);
+
+            let midi_handle = app.handle().clone();
+            let midi_listener = MidiControllerListener::connect_all(
+                Arc::clone(&dispatcher),
+                Arc::new(move |action| {
+                    let _ = midi_handle.emit_to("booth", "booth:action", action);
+                }),
+            )
+            .ok();
+
+            app.manage(ShellState {
+                store: Mutex::new(store),
+                search_index: Mutex::new(search_index),
+                media_registry,
+                display_manager: Mutex::new(StageDisplayManager::new()),
+                transport: Mutex::new(TransportState::default()),
+                dispatcher,
+                _midi_listener: Mutex::new(midi_listener),
+            });
+
             let handle = app.handle().clone();
             monitors::reconcile_and_sync(&handle, true);
             monitors::spawn_hotplug_watcher(handle);
@@ -81,10 +74,28 @@ pub fn run() {
             protocol::handle_stage_media_request(&protocol_registry, &request)
         })
         .invoke_handler(tauri::generate_handler![
-            get_customization_profile,
-            has_pat_configured,
-            list_stage_monitors,
-            assign_stage_monitor
+            commands::get_customization_profile,
+            commands::has_pat_configured,
+            commands::save_pat,
+            commands::clear_pat,
+            commands::list_stage_monitors,
+            commands::assign_stage_monitor,
+            commands::get_booth_snapshot,
+            commands::create_offline_show_cmd,
+            commands::set_show_status_cmd,
+            commands::update_announcement_cmd,
+            commands::add_walkup_cmd,
+            commands::call_to_stage_cmd,
+            commands::complete_item_cmd,
+            commands::defer_three_cmd,
+            commands::reorder_queue_cmd,
+            commands::remove_queue_item_cmd,
+            commands::update_queue_item_key_cmd,
+            commands::requeue_from_history_cmd,
+            commands::search_library_cmd,
+            commands::scan_library_root_cmd,
+            commands::set_brand_preferences_cmd,
+            commands::dispatch_booth_action_cmd
         ])
         .run(tauri::generate_context!())
         .expect("failed to run MicUp Hoster");
