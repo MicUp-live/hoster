@@ -3,7 +3,7 @@
 #MISE depends=["ui:install"]
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 npm --prefix ui run dev &
@@ -12,5 +12,12 @@ cleanup() {
   kill "${vite_pid}" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+for _ in $(seq 1 40); do
+  if (echo > /dev/tcp/127.0.0.1/5173) 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
 
 cargo run --manifest-path src-tauri/Cargo.toml
