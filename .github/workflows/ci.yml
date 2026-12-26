@@ -54,7 +54,7 @@ jobs:
 
   build-macos:
     name: macOS Release Build
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Rubber Band
