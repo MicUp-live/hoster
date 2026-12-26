@@ -1,0 +1,111 @@
+/* ====================================
+   MicUp.live Hoster Design Tokens (Dark Sticker Energy)
+   Synced with ../server/docs/BRANDING_GUIDE.md
+   ==================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* --- Core Dark Surfaces (Stage Obsidian) --- */
+  --color-bg:               #0b0b10;
+  --color-surface:          #13131c;
+  --color-surface-alt:      #1c1c28;
+  --color-surface-elevated: #222233;
+  --color-surface-hover:    rgba(248, 250, 252, 0.06);
+  --color-surface-subtle:   rgba(248, 250, 252, 0.03);
+  --color-overlay-backdrop: rgba(5, 5, 8, 0.85);
+  --color-scrim:            rgba(5, 5, 8, 0.72);
+
+  /* --- Structural Borders --- */
+  --border-width:           2px;
+  --color-border:           #28283c;
+  --color-border-strong:    #3b3b54;
+  --color-border-subtle:    rgba(248, 250, 252, 0.12);
+
+  /* --- Typography Colors (WCAG AA/AAA on dark surfaces) --- */
+  --color-text:             #f8fafc;
+  --color-text-muted:       #a6b4c9;
+  --color-text-dim:         #8b9bb5;
+  --color-text-bright:      #ffffff;
+  --color-ink-dark:         #14110f;
+  --color-on-accent:        var(--color-ink-dark);
+
+  /* --- Native Scrollbars --- */
+  --scrollbar-thumb:        #5c6a82;
+  --scrollbar-track:        var(--color-surface);
+
+  /* --- Brand Primary: Mic Yellow (small elements only; never large fills) --- */
+  --color-accent:           #f5c842;
+  --color-accent-text:      #f5c842;
+  --color-accent-hover:     #f7d460;
+  --color-accent-tint:      rgba(245, 200, 66, 0.12);
+  --color-accent-tint-strong: rgba(245, 200, 66, 0.2);
+  --color-accent-border:    rgba(245, 200, 66, 0.48);
+
+  /* --- Brand Secondary: Icon Cyan & Mixer Live Green --- */
+  --color-chorus:           #2ee6d6;
+  --color-chorus-light:     #7ff0e6;
+  --color-chorus-tint:      rgba(46, 230, 214, 0.12);
+  --color-chorus-tint-strong: rgba(46, 230, 214, 0.2);
+  --color-chorus-border:    rgba(46, 230, 214, 0.45);
+  --color-go:               var(--color-chorus);
+  --color-go-hover:         var(--color-chorus-light);
+  --color-live:             #5aeb5a;
+  --color-live-tint:        rgba(90, 235, 90, 0.12);
+  --color-live-border:      rgba(90, 235, 90, 0.45);
+  --color-live-glow:        rgba(90, 235, 90, 0.55);
+
+  /* --- Functional Status Palette --- */
+  --color-error:            #ff5a5f;
+  --color-error-tint:       rgba(255, 90, 95, 0.14);
+  --color-error-border:     rgba(255, 90, 95, 0.55);
+  --color-success:          var(--color-live);
+  --color-warning:          #fb923c;
+  --color-warning-tint:     rgba(251, 146, 60, 0.14);
+  --color-warning-border:   rgba(251, 146, 60, 0.45);
+  --color-info:             var(--color-chorus);
+
+  /* --- QR Quiet Zone --- */
+  --color-qr-bg:            #ffffff;
+  --color-qr-fg:            #0b0b10;
+
+  /* --- Typography Families & Scale --- */
+  --font-display: 'Syne', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans:    'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono:    'JetBrains Mono', 'Fira Code', monospace;
+
+  --text-xs:   0.75rem;
+  --text-sm:   0.875rem;
+  --text-base: 1rem;
+  --text-lg:   1.125rem;
+  --text-xl:   1.25rem;
+  --text-2xl:  1.5rem;
+  --text-3xl:  2rem;
+
+  /* --- Spacing Scale --- */
+  --space-1:  0.25rem;
+  --space-2:  0.5rem;
+  --space-3:  0.75rem;
+  --space-4:  1rem;
+  --space-6:  1.5rem;
+  --space-8:  2rem;
+
+  /* --- Layout Dimensions --- */
+  --touch-target-min: 48px;
+  --stripe-width:     4px;
+  --stripe-onstage:   6px;
+
+  /* --- Sticker Radius System (6px cards & buttons; full pill for chips/dots only) --- */
+  --radius-card: 6px;
+  --radius-btn:  6px;
+  --radius-full: 9999px;
+
+  /* --- Flat Offset Sticker Shadows (Zero Blurred Neon Glows) --- */
+  --shadow-sticker-sm:     2px 2px 0 0 #050508;
+  --shadow-sticker:        4px 4px 0 0 #050508;
+  --shadow-sticker-accent: 4px 4px 0 0 var(--color-accent);
+
+  /* --- Transitions --- */
+  --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  --transition-base: 250ms cubic-bezier(0.4, 0, 0.2, 1);
+}

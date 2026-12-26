@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MicUp Hoster",
+  "version": "0.1.0",
+  "identifier": "live.micup.hoster",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../ui run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm --prefix ../ui run build",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "booth",
+        "title": "MicUp.live Hoster — Booth Console",
+        "url": "booth.html",
+        "width": 1366,
+        "height": 840,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      },
+      {
+        "label": "stage",
+        "title": "MicUp.live Stage Display",
+        "url": "stage.html",
+        "width": 1280,
+        "height": 720,
+        "visible": false,
+        "decorations": false,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self' stage-media:; style-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

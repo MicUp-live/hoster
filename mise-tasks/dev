@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#MISE description="Start Vite UI dev server and Tauri desktop shell"
+#MISE depends=["ui:install"]
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${REPO_ROOT}"
+
+npm --prefix ui run dev &
+vite_pid=$!
+cleanup() {
+  kill "${vite_pid}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+cargo run --manifest-path src-tauri/Cargo.toml

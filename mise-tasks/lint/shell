@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#MISE description="Run shellcheck on all bash mise task scripts"
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${REPO_ROOT}"
+
+mapfile -d '' -t scripts < <(find mise-tasks -type f -print0)
+bash_scripts=()
+for script in "${scripts[@]}"; do
+  if head -n1 "${script}" | grep -q 'bash'; then
+    bash_scripts+=("${script}")
+  fi
+done
+
+exec shellcheck --shell=bash "${bash_scripts[@]}"

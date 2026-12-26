@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+#MISE description="Run architecture fitness checks (tokens, rustfmt, clippy, hotspot line budget)"
+#MISE depends=["ui:install"]
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${REPO_ROOT}"
+
+echo "=== 1. Checking UI Design Tokens ==="
+npm --prefix ui run check:tokens
+
+echo "=== 2. Checking Rust Formatting ==="
+cargo fmt --all -- --check
+
+echo "=== 3. Checking Rust Clippy ==="
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "=== 4. Checking Maintainability Hotspot Budget ==="
+python3 scripts/check-hotspots.py
+python3 scripts/check-hotspots.py --self-test
+
+echo "All fitness checks passed."

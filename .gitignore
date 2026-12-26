@@ -1,0 +1,38 @@
+# Rust / Cargo
+/target/
+**/target/
+
+# Node / Vite / UI
+node_modules/
+ui/node_modules/
+ui/dist/
+ui/.vite/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local ephemeral TDD tests ("cattle" — never commit)
+*_local_test.rs
+*.local.test.js
+*.local.test.ts
+*.local.test.jsx
+*.local.test.tsx
+
+# Local runtime / SQLite artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.local

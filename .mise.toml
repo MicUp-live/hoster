@@ -1,0 +1,25 @@
+[tools]
+node = "22"
+python = "3.14"
+shellcheck = "0.11.0"
+"github:convco/convco" = "0.6.2"
+lefthook = "2.2.4"
+"aqua:SonarSource/sonarqube-cli" = "1.13.1.18209"
+
+[env]
+MICUP_CONTRACT_FIXTURES_DIR = "{{ get_env(name='MICUP_CONTRACT_FIXTURES_DIR', default='../server/testdata/contracts') }}"
+
+# Leaf tasks live as executable files under mise-tasks/.
+# Composite tasks orchestrating multiple leaf tasks are defined below.
+
+[tasks.check]
+description = "Run pre-commit and CI verification gates in parallel"
+run = [
+  { tasks = [
+    "check:fitness",
+    "lint:shell",
+    "test:rust",
+    "test:ui",
+    "ui:build",
+  ] },
+]
