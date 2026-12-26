@@ -1,6 +1,7 @@
 //! Headless core domain, audio/media engine, and sync logic for `micup.live/hoster`.
 
 pub mod audio;
+pub mod client;
 pub mod library;
 pub mod media;
 pub mod profile;

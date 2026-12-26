@@ -1,0 +1,448 @@
+pub mod types;
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::blocking::{Client, Response};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+
+pub use types::*;
+
+pub const DEFAULT_API_BASE_URL: &str = "https://micup.live/api/v1";
+pub const MAX_CATALOG_MANIFEST_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("network transport error: {0}")]
+    Transport(String),
+    #[error("unauthorized (401): PAT expired or revoked")]
+    Unauthorized,
+    #[error("insufficient PAT scope (403): required_scope={required_scope} ({detail})")]
+    InsufficientScope {
+        required_scope: String,
+        detail: String,
+    },
+    #[error("queue version conflict (409): expected={expected}, current={current}")]
+    QueueVersionConflict {
+        expected: i64,
+        current: i64,
+        header_version: Option<i64>,
+    },
+    #[error("idempotency key conflict (409): payload mismatch for reused key")]
+    IdempotencyKeyConflict,
+    #[error("retryable server error ({status}), retry_after_secs={retry_after_secs:?}")]
+    Retryable {
+        status: u16,
+        retry_after_secs: Option<u64>,
+    },
+    #[error("unexpected HTTP {status}: {body}")]
+    Http { status: u16, body: String },
+    #[error("response JSON decode error: {0}")]
+    Decode(String),
+    #[error("catalog manifest size {size_bytes} bytes exceeds 50 MiB limit")]
+    ManifestTooLarge { size_bytes: usize },
+    #[error("catalog import job {job_id} failed: {reason}")]
+    ImportJobFailed { job_id: String, reason: String },
+}
+
+#[derive(Deserialize)]
+struct ApiErrorEnvelope {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    required_scope: String,
+    #[serde(default)]
+    expected_queue_version: Option<i64>,
+    #[serde(default)]
+    current_queue_version: Option<i64>,
+    #[serde(default)]
+    queue_version: Option<i64>,
+}
+
+/// Typed HTTP client for `micup.live/api/v1` obeying HC06 & HC08 wire contracts.
+pub struct MicupClient {
+    base_url: String,
+    token: Option<SecretToken>,
+    http: Client,
+}
+
+impl MicupClient {
+    pub fn new(
+        base_url: impl Into<String>,
+        token: Option<SecretToken>,
+    ) -> Result<Self, ClientError> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let base = base_url.into().trim_end_matches('/').to_string();
+        Ok(Self {
+            base_url: base,
+            token,
+            http,
+        })
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn list_events(&self) -> Result<EventsListResponse, ClientError> {
+        let url = format!("{}/events", self.base_url);
+        let resp = self.send_authed(self.http.get(&url))?;
+        decode_json_response(resp)
+    }
+
+    pub fn poll_host_requests(
+        &self,
+        event_id: &str,
+        since: Option<i64>,
+    ) -> Result<PollOutcome<HostRequestsResponse>, ClientError> {
+        let url = match since {
+            Some(v) => format!("{}/events/{event_id}/requests?since={v}", self.base_url),
+            None => format!("{}/events/{event_id}/requests", self.base_url),
+        };
+        let resp = self.send_authed(self.http.get(&url))?;
+        parse_poll_response(resp)
+    }
+
+    pub fn poll_public_queue(
+        &self,
+        event_id: &str,
+        since: Option<i64>,
+    ) -> Result<PollOutcome<PublicQueueResponse>, ClientError> {
+        let url = match since {
+            Some(v) => format!("{}/events/{event_id}/queue?since={v}", self.base_url),
+            None => format!("{}/events/{event_id}/queue", self.base_url),
+        };
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        parse_poll_response(resp)
+    }
+
+    pub fn patch_request_status(
+        &self,
+        event_id: &str,
+        request_id: &str,
+        patch: &RequestStatusPatch,
+        idempotency_key: Option<&str>,
+    ) -> Result<MutationResult<CloudRequest>, ClientError> {
+        let url = format!("{}/events/{event_id}/requests/{request_id}", self.base_url);
+        let mut req = self.http.patch(&url).json(patch);
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
+        }
+        let resp = self.send_authed(req)?;
+        let queue_version = parse_queue_version_header(&resp);
+        let body: CloudRequest = decode_json_response(resp)?;
+        Ok(MutationResult {
+            queue_version,
+            body,
+        })
+    }
+
+    pub fn reorder_requests(
+        &self,
+        event_id: &str,
+        payload: &ReorderPayload,
+        idempotency_key: Option<&str>,
+    ) -> Result<MutationResult<ReorderResponse>, ClientError> {
+        let url = format!("{}/events/{event_id}/requests/reorder", self.base_url);
+        let mut req = self.http.post(&url).json(payload);
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
+        }
+        let resp = self.send_authed(req)?;
+        let queue_version = parse_queue_version_header(&resp);
+        let body: ReorderResponse = decode_json_response(resp)?;
+        Ok(MutationResult {
+            queue_version,
+            body,
+        })
+    }
+
+    pub fn defer_request(
+        &self,
+        event_id: &str,
+        request_id: &str,
+        expected_queue_version: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> Result<MutationResult<serde_json::Value>, ClientError> {
+        let url = format!(
+            "{}/events/{event_id}/requests/{request_id}/defer",
+            self.base_url
+        );
+        let mut req = self.http.post(&url).json(&serde_json::json!({
+            "expected_queue_version": expected_queue_version,
+        }));
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
+        }
+        let resp = self.send_authed(req)?;
+        let queue_version = parse_queue_version_header(&resp);
+        let body: serde_json::Value = decode_json_response(resp)?;
+        Ok(MutationResult {
+            queue_version,
+            body,
+        })
+    }
+
+    pub fn create_event(&self, payload: &CreateEventPayload) -> Result<CloudEvent, ClientError> {
+        let url = format!("{}/events", self.base_url);
+        let resp = self.send_authed(self.http.post(&url).json(payload))?;
+        decode_json_response(resp)
+    }
+
+    pub fn pause_event(&self, event_id: &str) -> Result<serde_json::Value, ClientError> {
+        let url = format!("{}/events/{event_id}/pause", self.base_url);
+        let resp = self.send_authed(self.http.post(&url))?;
+        decode_json_response(resp)
+    }
+
+    pub fn resume_event(&self, event_id: &str) -> Result<serde_json::Value, ClientError> {
+        let url = format!("{}/events/{event_id}/resume", self.base_url);
+        let resp = self.send_authed(self.http.post(&url))?;
+        decode_json_response(resp)
+    }
+
+    pub fn list_songbooks(&self) -> Result<SongbooksListResponse, ClientError> {
+        let url = format!("{}/songbooks", self.base_url);
+        let resp = self.send_authed(self.http.get(&url))?;
+        decode_json_response(resp)
+    }
+
+    pub fn list_songbook_songs(&self, songbook_id: &str) -> Result<Vec<CloudSong>, ClientError> {
+        let url = format!("{}/songbooks/{songbook_id}/songs", self.base_url);
+        let resp = self.send_authed(self.http.get(&url))?;
+        decode_json_response(resp)
+    }
+
+    pub fn create_song(
+        &self,
+        songbook_id: &str,
+        payload: &CreateSongPayload,
+    ) -> Result<CloudSong, ClientError> {
+        let url = format!("{}/songbooks/{songbook_id}/songs", self.base_url);
+        let resp = self.send_authed(self.http.post(&url).json(payload))?;
+        decode_json_response(resp)
+    }
+
+    /// Executes the presigned S3 bulk catalog sync workflow (HC08):
+    /// 1. Enforces `<= 50 MiB` pre-upload limit.
+    /// 2. `POST /songbooks/{id}/import-uploads` -> presigned URL + `job_id`.
+    /// 3. `PUT` JSON manifest directly to presigned S3 URL (without Bearer token).
+    /// 4. `POST /songbooks/{id}/import-jobs/{job_id}/complete`.
+    /// 5. Polls `GET /songbooks/{id}/import-jobs/{job_id}` to terminal completion.
+    pub fn sync_songbook_catalog(
+        &self,
+        songbook_id: &str,
+        manifest: &CatalogImportManifest,
+        max_poll_attempts: usize,
+        poll_interval: Duration,
+    ) -> Result<ImportJobStatus, ClientError> {
+        let manifest_bytes =
+            serde_json::to_vec(manifest).map_err(|e| ClientError::Decode(e.to_string()))?;
+        if manifest_bytes.len() > MAX_CATALOG_MANIFEST_BYTES {
+            return Err(ClientError::ManifestTooLarge {
+                size_bytes: manifest_bytes.len(),
+            });
+        }
+
+        let init_url = format!("{}/songbooks/{songbook_id}/import-uploads", self.base_url);
+        let init_resp = self.send_authed(self.http.post(&init_url).json(&serde_json::json!({
+            "content_type": "application/json",
+            "prune_missing": manifest.prune_missing,
+            "size_bytes": manifest_bytes.len(),
+        })))?;
+        let upload: ImportUploadResponse = decode_json_response(init_resp)?;
+
+        // Presigned S3 PUT must NOT carry our micup.live Bearer token.
+        let put_resp = self
+            .http
+            .put(&upload.upload_url)
+            .header("Content-Type", "application/json")
+            .body(manifest_bytes)
+            .send()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        if !put_resp.status().is_success() {
+            return Err(map_error_response(put_resp));
+        }
+
+        let complete_url = format!(
+            "{}/songbooks/{songbook_id}/import-jobs/{}/complete",
+            self.base_url, upload.job_id
+        );
+        let complete_resp =
+            self.send_authed(self.http.post(&complete_url).json(&serde_json::json!({
+                "prune_missing": manifest.prune_missing,
+            })))?;
+        if !complete_resp.status().is_success() {
+            return Err(map_error_response(complete_resp));
+        }
+
+        let status_url = format!(
+            "{}/songbooks/{songbook_id}/import-jobs/{}",
+            self.base_url, upload.job_id
+        );
+        for attempt in 0..max_poll_attempts.max(1) {
+            let status_resp = self.send_authed(self.http.get(&status_url))?;
+            let job: ImportJobStatus = decode_json_response(status_resp)?;
+            match job.status.as_str() {
+                "completed" | "succeeded" => return Ok(job),
+                "failed" | "error" => {
+                    return Err(ClientError::ImportJobFailed {
+                        job_id: job.id,
+                        reason: job
+                            .error
+                            .unwrap_or_else(|| "catalog compilation failed".to_string()),
+                    });
+                }
+                _ => {
+                    if attempt + 1 < max_poll_attempts && !poll_interval.is_zero() {
+                        std::thread::sleep(poll_interval);
+                    }
+                }
+            }
+        }
+
+        Err(ClientError::ImportJobFailed {
+            job_id: upload.job_id,
+            reason: "timed out waiting for import job completion".to_string(),
+        })
+    }
+
+    fn send_authed(
+        &self,
+        mut req: reqwest::blocking::RequestBuilder,
+    ) -> Result<Response, ClientError> {
+        if let Some(ref tok) = self.token
+            && !tok.is_empty()
+        {
+            req = req.header("Authorization", format!("Bearer {}", tok.expose()));
+        }
+        req.send()
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+}
+
+/// Computes bounded exponential backoff with deterministic jitter (honoring `Retry-After`).
+#[must_use]
+pub fn compute_backoff_ms(attempt: u32, retry_after_secs: Option<u64>, jitter_seed: u64) -> u64 {
+    if let Some(secs) = retry_after_secs {
+        return secs.saturating_mul(1_000).clamp(500, 120_000);
+    }
+    let exp = 1u64.checked_shl(attempt.min(6)).unwrap_or(64);
+    let base_ms = 1_000u64.saturating_mul(exp).min(60_000);
+    let jitter = jitter_seed % 500;
+    base_ms.saturating_add(jitter)
+}
+
+/// Remaps a cloud songbook `location` path prefix onto a secondary booth machine's local root
+/// without mutating canonical `song_id` hashes (HC08).
+#[must_use]
+pub fn remap_location_prefix(location: &str, remote_prefix: &str, local_prefix: &str) -> String {
+    let norm_loc = location.replace('\\', "/");
+    let norm_remote = remote_prefix.replace('\\', "/");
+    let norm_remote = norm_remote.trim_end_matches('/');
+    let norm_local = local_prefix.replace('\\', "/");
+    let norm_local = norm_local.trim_end_matches('/');
+
+    if let Some(rest) = norm_loc.strip_prefix(norm_remote)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("{norm_local}{rest}");
+    }
+    location.to_string()
+}
+
+fn parse_queue_version_header(resp: &Response) -> Option<i64> {
+    resp.headers()
+        .get("X-Queue-Version")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn parse_poll_response<T: DeserializeOwned>(resp: Response) -> Result<PollOutcome<T>, ClientError> {
+    let status = resp.status();
+    if status == StatusCode::NO_CONTENT {
+        let queue_version = parse_queue_version_header(&resp).unwrap_or(0);
+        return Ok(PollOutcome::Unchanged { queue_version });
+    }
+    if !status.is_success() {
+        return Err(map_error_response(resp));
+    }
+    let header_version = parse_queue_version_header(&resp);
+    let body: T = decode_json_response(resp)?;
+    Ok(PollOutcome::Updated {
+        queue_version: header_version.unwrap_or(0),
+        body,
+    })
+}
+
+fn decode_json_response<T: DeserializeOwned>(resp: Response) -> Result<T, ClientError> {
+    if !resp.status().is_success() {
+        return Err(map_error_response(resp));
+    }
+    resp.json::<T>()
+        .map_err(|e| ClientError::Decode(e.to_string()))
+}
+
+fn map_error_response(resp: Response) -> ClientError {
+    let status = resp.status();
+    let header_version = parse_queue_version_header(&resp);
+    let retry_after_secs = resp
+        .headers()
+        .get("Retry-After")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let text = resp.text().unwrap_or_default();
+
+    if status == StatusCode::UNAUTHORIZED {
+        return ClientError::Unauthorized;
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return ClientError::Retryable {
+            status: status.as_u16(),
+            retry_after_secs,
+        };
+    }
+
+    if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(&text) {
+        if status == StatusCode::FORBIDDEN && env.error == "insufficient_scope" {
+            return ClientError::InsufficientScope {
+                required_scope: env.required_scope,
+                detail: env.detail,
+            };
+        }
+        if status == StatusCode::CONFLICT {
+            if env.error == "queue_version_conflict" {
+                return ClientError::QueueVersionConflict {
+                    expected: env.expected_queue_version.unwrap_or(0),
+                    current: env
+                        .current_queue_version
+                        .or(env.queue_version)
+                        .or(header_version)
+                        .unwrap_or(0),
+                    header_version,
+                };
+            }
+            if env.error == "idempotency_key_conflict" {
+                return ClientError::IdempotencyKeyConflict;
+            }
+        }
+    }
+
+    ClientError::Http {
+        status: status.as_u16(),
+        body: text,
+    }
+}
