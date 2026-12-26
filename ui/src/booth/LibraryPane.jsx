@@ -12,6 +12,7 @@ export function LibraryPane({
   availableTrackCount = 0,
   scanProgress = null,
   linkingItem = null,
+  embedded = false,
   onCancelLinking,
   onLinkTrack,
   onPreviewTrack,
@@ -56,7 +57,10 @@ export function LibraryPane({
   }
 
   return (
-    <section class="booth-pane sticker-card" aria-label="Karaoke Library Search">
+    <section
+      class={embedded ? 'booth-pane-embedded' : 'booth-pane sticker-card'}
+      aria-label="Karaoke Library Search"
+    >
       <div class="pane-header">
         <div>
           <h2 class="pane-title">Library</h2>

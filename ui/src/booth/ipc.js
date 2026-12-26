@@ -20,6 +20,7 @@ export function subscribeBoothEvents(handlers) {
     }),
     listen('stage:projection', (e) => e?.payload && handlers.onStageProjection(e.payload)),
     listen('stage:cdg-frame', (e) => e?.payload && handlers.onCdgFrame(e.payload)),
+    listen('preview:cdg-frame', (e) => e?.payload && handlers.onPreviewCdgFrame(e.payload)),
     listen('stage:display-status', (e) => e?.payload && handlers.onDisplayStatus(e.payload)),
     listen('preview:tick', (e) => e?.payload && handlers.onPreviewTick(e.payload)),
     listen('playback:tick', (e) => e?.payload && handlers.onPlaybackTick(e.payload)),
@@ -121,6 +122,9 @@ export const INITIAL_SNAPSHOT = {
     key_change: 0,
     tempo_ratio: 1.0,
     multiplex_mode: 'stereo',
+    visual_kind: 'idle',
+    active_lyric: '',
+    audio_device: null,
   },
   transport: {
     scene: 'idle',

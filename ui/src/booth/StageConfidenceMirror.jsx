@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'preact/hooks'
 import './decks.css'
 
-export function StageConfidenceMirror({ projection, cdgFrameRgba }) {
+export function StageConfidenceMirror({ projection, cdgFrameRgba, fill = false }) {
   const canvasRef = useRef(null)
   const scene = projection?.scene ?? 'idle'
   const visual = projection?.visual_mode ?? { kind: 'idle_backdrop' }
@@ -32,7 +32,7 @@ export function StageConfidenceMirror({ projection, cdgFrameRgba }) {
 
   return (
     <div
-      class="stage-mirror"
+      class={fill ? 'stage-mirror stage-mirror--fill' : 'stage-mirror'}
       aria-label="Live Stage Confidence Preview"
       title={`Stage TV: ${scene}`}
     >

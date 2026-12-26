@@ -5,11 +5,10 @@ import '../styles/base.css'
 import './booth.css'
 import { loadCustomizationProfile, profileSignal } from '../shared/profile.js'
 import { buildShortcutMap, matchKeyboardEvent } from '../shared/shortcuts.js'
-import { TransportHeader } from './TransportHeader.jsx'
-import { PreviewDeck } from './PreviewDeck.jsx'
+import { StudioDeck } from './StudioDeck.jsx'
 import { QueuePane } from './QueuePane.jsx'
-import { LibraryPane } from './LibraryPane.jsx'
-import { SyncDialog, WalkupDialog } from './BoothModals.jsx'
+import { IntakePane } from './IntakePane.jsx'
+import { SyncDialog } from './BoothModals.jsx'
 import {
   INITIAL_SNAPSHOT,
   buildSyncDialogHandlers,
@@ -24,15 +23,16 @@ export function BoothApp() {
   const [snapshot, setSnapshot] = useState(INITIAL_SNAPSHOT)
   const [stageWindowOpen, setStageWindowOpen] = useState(false)
   const [cdgFrameRgba, setCdgFrameRgba] = useState(null)
+  const [previewCdgRgba, setPreviewCdgRgba] = useState(null)
   const [monitors, setMonitors] = useState([])
   const [audioDevices, setAudioDevices] = useState([])
   const [scanProgress, setScanProgress] = useState(null)
   const [syncHealth, setSyncHealth] = useState({ status: 'online', message: '' })
+  const [intakeTab, setIntakeTab] = useState('songbook')
   const [query, setQuery] = useState('')
   const [results, setResults] = useState([])
   const [linkingItem, setLinkingItem] = useState(null)
-  const [walkupOpen, setWalkupOpen] = useState(false)
-  const [walkupTrack, setWalkupTrack] = useState(null)
+  const [walkupDraftTrack, setWalkupDraftTrack] = useState(null)
   const [syncOpen, setSyncOpen] = useState(false)
   const [errorBanner, setErrorBanner] = useState('')
 
@@ -67,7 +67,8 @@ export function BoothApp() {
 
   const handleAction = async (action) => {
     if (action === 'focus_search') {
-      searchInputRef.current?.focus()
+      setIntakeTab('songbook')
+      setTimeout(() => searchInputRef.current?.focus(), 0)
       return
     }
     await invokeTauri('dispatch_booth_action_cmd', { action })
@@ -84,8 +85,12 @@ export function BoothApp() {
       onStageWindowVisibility: setStageWindowOpen,
       onStageProjection: (p) => setSnapshot((prev) => ({ ...prev, stage_projection: p })),
       onCdgFrame: setCdgFrameRgba,
+      onPreviewCdgFrame: setPreviewCdgRgba,
       onDisplayStatus: (d) => setSnapshot((prev) => ({ ...prev, display_status: d })),
-      onPreviewTick: (pv) => setSnapshot((prev) => ({ ...prev, preview: pv })),
+      onPreviewTick: (pv) => {
+        if (!pv?.active) setPreviewCdgRgba(null)
+        setSnapshot((prev) => ({ ...prev, preview: pv }))
+      },
       onPlaybackTick: (tick) =>
         setSnapshot((prev) => ({
           ...prev,
@@ -138,10 +143,7 @@ export function BoothApp() {
 
   const handleReorderIds = async (orderedIds) => {
     if (!snapshot.active_show) return
-    await invokeTauri('reorder_queue_cmd', {
-      showId: snapshot.active_show.id,
-      orderedIds,
-    })
+    await invokeTauri('reorder_queue_cmd', { showId: snapshot.active_show.id, orderedIds })
     await refresh()
   }
 
@@ -156,6 +158,7 @@ export function BoothApp() {
     }
     if (!showId) return
     await invokeTauri('add_walkup_cmd', { req: { ...req, show_id: showId } })
+    setWalkupDraftTrack(null)
     await refresh()
   }
 
@@ -165,10 +168,7 @@ export function BoothApp() {
     const target = idx + delta
     if (target < 0 || target >= ids.length) return
     ;[ids[idx], ids[target]] = [ids[target], ids[idx]]
-    await invokeTauri('reorder_queue_cmd', {
-      showId: snapshot.active_show.id,
-      orderedIds: ids,
-    })
+    await invokeTauri('reorder_queue_cmd', { showId: snapshot.active_show.id, orderedIds: ids })
     await refresh()
   }
 
@@ -179,7 +179,9 @@ export function BoothApp() {
 
   return (
     <main class="booth-shell">
-      <TransportHeader
+      <StudioDeck
+        preview={snapshot.preview}
+        previewCdgRgba={previewCdgRgba}
         transport={snapshot.transport}
         activeSinger={snapshot.active_queue[0] ?? null}
         stageProjection={snapshot.stage_projection}
@@ -192,6 +194,47 @@ export function BoothApp() {
         outboxPending={snapshot.outbox_pending}
         syncHealth={syncHealth}
         onAction={(a) => runIpc(() => handleAction(a))}
+        onPreviewTogglePause={(paused) =>
+          runIpc(() => invokeTauri('preview_set_paused_cmd', { paused }))
+        }
+        onPreviewSetDsp={(patch) =>
+          runIpc(() =>
+            invokeTauri('preview_set_dsp_cmd', {
+              keyChange: patch.key_change ?? null,
+              tempoRatio: patch.tempo_ratio ?? null,
+              multiplexMode: patch.multiplex_mode ?? null,
+            })
+          )
+        }
+        onPreviewSeek={(targetMs) => runIpc(() => invokeTauri('preview_seek_cmd', { targetMs }))}
+        onPreviewStop={() => {
+          setPreviewCdgRgba(null)
+          runIpc(() => invokeTauri('preview_stop_cmd'))
+        }}
+        onSetPreviewDevice={(deviceName) =>
+          runIpc(async () => {
+            await invokeTauri('set_preview_audio_output_cmd', { deviceName })
+            await refresh()
+          })
+        }
+        onPreviewApplyToQueueItem={(itemId) =>
+          runIpc(async () => {
+            await invokeTauri('preview_apply_to_queue_item_cmd', { itemId })
+            await refresh()
+          })
+        }
+        onPreviewQueueWithSettings={(pv) => {
+          setWalkupDraftTrack({
+            title: pv.title,
+            artist: pv.artist,
+            track_id: pv.track_id,
+            song_id: '',
+            key_change: pv.key_change,
+            tempo_ratio: pv.tempo_ratio,
+            multiplex_mode: pv.multiplex_mode,
+          })
+          setIntakeTab('walkup')
+        }}
         onRestartStage={() =>
           runIpc(async () => {
             await invokeTauri('restart_stage_cmd')
@@ -218,6 +261,10 @@ export function BoothApp() {
         }
         onSelectMonitor={(monitorId) =>
           runIpc(async () => {
+            if (stageWindowOpen) {
+              setStageWindowOpen(false)
+              await invokeTauri('toggle_stage_capture_window_cmd', { open: false })
+            }
             if (!monitorId) {
               await invokeTauri('clear_stage_monitor_cmd')
             } else {
@@ -238,9 +285,7 @@ export function BoothApp() {
             await refresh()
           })
         }
-        onSeekStage={(targetMs) =>
-          runIpc(() => invokeTauri('seek_stage_cmd', { targetMs }))
-        }
+        onSeekStage={(targetMs) => runIpc(() => invokeTauri('seek_stage_cmd', { targetMs }))}
         onSetAudioOutput={(deviceName, routing) =>
           runIpc(async () => {
             await invokeTauri('set_audio_output_cmd', { deviceName, routing })
@@ -266,10 +311,6 @@ export function BoothApp() {
             await refresh()
           })
         }
-        onOpenWalkup={() => {
-          setWalkupTrack(null)
-          setWalkupOpen(true)
-        }}
         onOpenSync={() => setSyncOpen(true)}
       />
 
@@ -288,47 +329,9 @@ export function BoothApp() {
         </div>
       )}
 
-      <PreviewDeck
-        preview={snapshot.preview}
-        audioRouting={snapshot.transport?.audio_routing}
-        onTogglePause={(paused) =>
-          runIpc(() => invokeTauri('preview_set_paused_cmd', { paused }))
-        }
-        onSetDsp={(patch) =>
-          runIpc(() =>
-            invokeTauri('preview_set_dsp_cmd', {
-              keyChange: patch.key_change ?? null,
-              tempoRatio: patch.tempo_ratio ?? null,
-              multiplexMode: patch.multiplex_mode ?? null,
-            })
-          )
-        }
-        onSeek={(targetMs) => runIpc(() => invokeTauri('preview_seek_cmd', { targetMs }))}
-        onStop={() => runIpc(() => invokeTauri('preview_stop_cmd'))}
-        onApplyToQueueItem={(itemId) =>
-          runIpc(async () => {
-            await invokeTauri('preview_apply_to_queue_item_cmd', { itemId })
-            await refresh()
-          })
-        }
-        onQueueWithSettings={(pv) => {
-          setWalkupTrack({
-            title: pv.title,
-            artist: pv.artist,
-            track_id: pv.track_id,
-            song_id: '',
-            key_change: pv.key_change,
-            tempo_ratio: pv.tempo_ratio,
-            multiplex_mode: pv.multiplex_mode,
-          })
-          setWalkupOpen(true)
-        }}
-      />
-
       <div class="booth-columns">
         <QueuePane
           show={snapshot.active_show}
-          stagingQueue={snapshot.staging_queue ?? []}
           queue={snapshot.active_queue}
           history={snapshot.history}
           conflict={snapshot.active_conflict}
@@ -339,9 +342,10 @@ export function BoothApp() {
           }
           onStartLinkTrack={(item) => {
             setLinkingItem(item)
+            setIntakeTab('songbook')
             const q = `${item.song_title} ${item.song_artist}`.trim()
             runIpc(() => handleQueryChange(q))
-            searchInputRef.current?.focus()
+            setTimeout(() => searchInputRef.current?.focus(), 0)
           }}
           onCreateOfflineShow={(name, venue) => runIpc(() => handleCreateOfflineShow(name, venue))}
           onEditItem={(patch) =>
@@ -376,18 +380,6 @@ export function BoothApp() {
               await invokeTauri('update_announcement_cmd', {
                 showId: snapshot.active_show.id,
                 announcement,
-              })
-              await refresh()
-            })
-          }
-          onTriageStaging={(itemId, accept, declineReason) =>
-            snapshot.active_show &&
-            runIpc(async () => {
-              await invokeTauri('cloud_triage_request_cmd', {
-                showId: snapshot.active_show.id,
-                itemId,
-                accept,
-                declineReason,
               })
               await refresh()
             })
@@ -459,9 +451,7 @@ export function BoothApp() {
           onDetachShow={() =>
             snapshot.active_show &&
             runIpc(async () => {
-              await invokeTauri('detach_show_cmd', {
-                showId: snapshot.active_show.id,
-              })
+              await invokeTauri('detach_show_cmd', { showId: snapshot.active_show.id })
               await refresh()
             })
           }
@@ -486,84 +476,89 @@ export function BoothApp() {
           }
         />
 
-        <LibraryPane
-          searchInputRef={searchInputRef}
-          query={query}
-          results={results}
-          libraryRoots={snapshot.library_roots}
-          brandPreferences={snapshot.brand_preferences}
-          patConfigured={snapshot.pat_configured}
-          linkedSongbook={snapshot.linked_songbook ?? null}
-          availableTrackCount={snapshot.available_track_count ?? 0}
-          scanProgress={scanProgress}
-          linkingItem={linkingItem}
-          onCancelLinking={() => setLinkingItem(null)}
-          onLinkTrack={(itemId, trackId) =>
+        <IntakePane
+          activeTab={intakeTab}
+          onSelectTab={setIntakeTab}
+          stagingQueue={snapshot.staging_queue ?? []}
+          tonightSingers={tonightSingers}
+          walkupDraftTrack={walkupDraftTrack}
+          onSubmitWalkup={(req) => runIpc(() => handleWalkupSubmit(req))}
+          onTriageStaging={(itemId, accept, declineReason) =>
+            snapshot.active_show &&
             runIpc(async () => {
-              await invokeTauri('swap_queue_item_version_cmd', { itemId, trackId })
-              setLinkingItem(null)
-              await refresh()
-            })
-          }
-          onPreviewTrack={(trackId) =>
-            runIpc(() => invokeTauri('preview_load_track_cmd', { trackId }))
-          }
-          onOpenSync={() => setSyncOpen(true)}
-          onQuickSyncSongbook={(songbookId, songbookName) =>
-            runIpc(async () => {
-              await invokeTauri('sync_songbook_upload_cmd', {
-                songbookId,
-                songbookName,
-                pruneMissing: false,
+              await invokeTauri('cloud_triage_request_cmd', {
+                showId: snapshot.active_show.id,
+                itemId,
+                accept,
+                declineReason,
               })
               await refresh()
             })
           }
-          onUnlinkSongbook={() =>
-            runIpc(async () => {
-              await invokeTauri('unlink_songbook_cmd')
-              await refresh()
-            })
-          }
-          onQueryChange={(q) => runIpc(() => handleQueryChange(q))}
-          onQueueTrack={(group, rendition) => {
-            setWalkupTrack({
-              title: group.title,
-              artist: group.artist,
-              track_id: rendition.id,
-              song_id: rendition.song_id,
-            })
-            setWalkupOpen(true)
+          libraryProps={{
+            searchInputRef,
+            query,
+            results,
+            libraryRoots: snapshot.library_roots,
+            brandPreferences: snapshot.brand_preferences,
+            patConfigured: snapshot.pat_configured,
+            linkedSongbook: snapshot.linked_songbook ?? null,
+            availableTrackCount: snapshot.available_track_count ?? 0,
+            scanProgress,
+            linkingItem,
+            onCancelLinking: () => setLinkingItem(null),
+            onLinkTrack: (itemId, trackId) =>
+              runIpc(async () => {
+                await invokeTauri('swap_queue_item_version_cmd', { itemId, trackId })
+                setLinkingItem(null)
+                await refresh()
+              }),
+            onPreviewTrack: (trackId) =>
+              runIpc(() => invokeTauri('preview_load_track_cmd', { trackId })),
+            onOpenSync: () => setSyncOpen(true),
+            onQuickSyncSongbook: (songbookId, songbookName) =>
+              runIpc(async () => {
+                await invokeTauri('sync_songbook_upload_cmd', {
+                  songbookId,
+                  songbookName,
+                  pruneMissing: false,
+                })
+                await refresh()
+              }),
+            onUnlinkSongbook: () =>
+              runIpc(async () => {
+                await invokeTauri('unlink_songbook_cmd')
+                await refresh()
+              }),
+            onQueryChange: (q) => runIpc(() => handleQueryChange(q)),
+            onQueueTrack: (group, rendition) => {
+              setWalkupDraftTrack({
+                title: group.title,
+                artist: group.artist,
+                track_id: rendition.id,
+                song_id: rendition.song_id,
+              })
+              setIntakeTab('walkup')
+            },
+            onScanRoot: (rootPath) =>
+              runIpc(async () => {
+                await invokeTauri('scan_library_root_cmd', { rootPath })
+                await refresh()
+              }),
+            onRemoveRoot: (rootId) =>
+              runIpc(async () => {
+                await invokeTauri('remove_library_root_cmd', { rootId })
+                await refresh()
+              }),
+            onPickFolder: (title) => invokeTauri('pick_folder_cmd', { title }),
+            onSaveBrands: (brands) =>
+              runIpc(async () => {
+                await invokeTauri('set_brand_preferences_cmd', { brands })
+                await refresh()
+              }),
           }}
-          onScanRoot={(rootPath) =>
-            runIpc(async () => {
-              await invokeTauri('scan_library_root_cmd', { rootPath })
-              await refresh()
-            })
-          }
-          onRemoveRoot={(rootId) =>
-            runIpc(async () => {
-              await invokeTauri('remove_library_root_cmd', { rootId })
-              await refresh()
-            })
-          }
-          onPickFolder={(title) => invokeTauri('pick_folder_cmd', { title })}
-          onSaveBrands={(brands) =>
-            runIpc(async () => {
-              await invokeTauri('set_brand_preferences_cmd', { brands })
-              await refresh()
-            })
-          }
         />
       </div>
-
-      <WalkupDialog
-        open={walkupOpen}
-        initialTrack={walkupTrack}
-        tonightSingers={tonightSingers}
-        onClose={() => setWalkupOpen(false)}
-        onSubmit={(req) => runIpc(() => handleWalkupSubmit(req))}
-      />
 
       <SyncDialog
         open={syncOpen}

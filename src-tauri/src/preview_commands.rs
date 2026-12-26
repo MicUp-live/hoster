@@ -423,6 +423,30 @@ pub fn clear_stage_monitor_cmd(
     Ok(status)
 }
 
+#[tauri::command]
+pub fn set_preview_audio_output_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    device_name: Option<String>,
+) -> Result<PreviewStateDto, String> {
+    require_booth(&window)?;
+    let cleaned = device_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    state.playback.set_preview_output_device(cleaned.clone())?;
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref dev) = cleaned {
+            if let Ok(json) = serde_json::to_string(dev) {
+                let _ = store.set_setting("preview_audio_device", &json);
+            }
+        } else {
+            let _ = store.delete_setting("preview_audio_device");
+        }
+    }
+    Ok(state.playback.preview_state())
+}
+
 pub fn sync_transport_to_item(tr: &mut TransportState, item: Option<&QueueItem>) {
     if let Some(it) = item {
         tr.tempo_ratio = it.tempo_ratio;

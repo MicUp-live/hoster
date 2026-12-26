@@ -1,10 +1,14 @@
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
 use hoster_core::audio::mixer::MixerCommand;
+use hoster_core::audio::output::PreviewOutputStream;
+use hoster_core::media::cdg::CdgPlayer;
 use hoster_core::media::decoder::{decode_audio_bytes, decode_audio_file};
+use hoster_core::media::lrc::LrcDocument;
 use hoster_core::media::zip_archive::load_cdg_zip_from_path;
 use rtrb::Producer;
 use serde::{Deserialize, Serialize};
@@ -25,6 +29,9 @@ pub struct PreviewStateDto {
     pub key_change: i8,
     pub tempo_ratio: f32,
     pub multiplex_mode: String,
+    pub visual_kind: String,
+    pub active_lyric: String,
+    pub audio_device: Option<String>,
 }
 
 pub struct PreviewTrackLoad {
@@ -48,6 +55,7 @@ pub enum PreviewWorkerMsg {
     SetMultiplex(MultiplexMode),
     SeekMs(u64),
     Stop,
+    SetOutputDevice(Option<String>, mpsc::SyncSender<Result<(), String>>),
     RebindTx(Option<Producer<[f32; 2]>>, u32),
 }
 
@@ -59,6 +67,9 @@ struct ActivePreview {
     dsp: StageDspChain,
     dsp_out: Vec<f32>,
     duration_ms: u64,
+    cdg: Option<CdgPlayer>,
+    lrc: Option<LrcDocument>,
+    visual_kind: String,
 }
 
 fn multiplex_label(mode: MultiplexMode) -> String {
@@ -69,23 +80,51 @@ fn multiplex_label(mode: MultiplexMode) -> String {
     }
 }
 
-fn decode_preview_audio(load: &PreviewTrackLoad, output_sr: u32) -> Result<ActivePreview, String> {
+fn decode_preview_media(load: &PreviewTrackLoad, output_sr: u32) -> Result<ActivePreview, String> {
+    let mut cdg: Option<CdgPlayer> = None;
+    let mut lrc: Option<LrcDocument> = None;
+    let visual_kind: String;
     let decoded = match load.format.as_str() {
         "cdg_zip" => {
             let zip = load_cdg_zip_from_path(&load.path)
                 .map_err(|e| format!("preview failed to read CD+G zip: {e}"))?;
+            cdg = Some(CdgPlayer::from_bytes(&zip.cdg_bytes));
+            visual_kind = "cdg".to_string();
             decode_audio_bytes(zip.audio_bytes, Some(&zip.audio_ext))
                 .map_err(|e| format!("preview failed to decode zip audio: {e}"))?
         }
-        "cdg_pair" | "audio_lrc" => {
+        "cdg_pair" => {
+            let cdg_bytes = fs::read(&load.path)
+                .map_err(|e| format!("preview failed to read CD+G file: {e}"))?;
+            cdg = Some(CdgPlayer::from_bytes(&cdg_bytes));
+            visual_kind = "cdg".to_string();
             let audio_path = find_companion_audio(&load.path)
                 .ok_or_else(|| "preview companion audio file not found".to_string())?;
             decode_audio_file(&audio_path)
                 .map_err(|e| format!("preview failed to decode companion audio: {e}"))?
         }
-        _ => decode_audio_file(&load.path)
-            .map_err(|e| format!("preview failed to decode audio: {e}"))?,
+        "audio_lrc" => {
+            let text = fs::read_to_string(&load.path)
+                .map_err(|e| format!("preview failed to read .lrc file: {e}"))?;
+            lrc = Some(LrcDocument::parse(&text));
+            visual_kind = "lrc".to_string();
+            let audio_path = find_companion_audio(&load.path)
+                .ok_or_else(|| "preview companion audio file not found".to_string())?;
+            decode_audio_file(&audio_path)
+                .map_err(|e| format!("preview failed to decode companion audio: {e}"))?
+        }
+        "video" => {
+            visual_kind = "video".to_string();
+            decode_audio_file(&load.path)
+                .map_err(|e| format!("preview failed to decode video audio: {e}"))?
+        }
+        _ => {
+            visual_kind = "audio".to_string();
+            decode_audio_file(&load.path)
+                .map_err(|e| format!("preview failed to decode audio: {e}"))?
+        }
     };
+
     let duration_ms = decoded.duration_ms();
     let samples = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
     let track_lufs = load.cached_lufs.unwrap_or(-14.0);
@@ -103,6 +142,9 @@ fn decode_preview_audio(load: &PreviewTrackLoad, output_sr: u32) -> Result<Activ
         dsp,
         dsp_out: Vec::with_capacity(4096),
         duration_ms,
+        cdg,
+        lrc,
+        visual_kind,
     })
 }
 
@@ -117,18 +159,39 @@ fn push_mixer_cmd(cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>, cmd: Mixe
 pub fn spawn_preview_worker(
     app: AppHandle,
     initial_sr: u32,
+    initial_device: Option<String>,
     cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
-    mut preview_tx: Option<Producer<[f32; 2]>>,
+    mut shared_mixer_tx: Option<Producer<[f32; 2]>>,
     rx: mpsc::Receiver<PreviewWorkerMsg>,
     shared_state: Arc<Mutex<PreviewStateDto>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("preview-pfl-worker".to_string())
         .spawn(move || {
-            let mut output_sr = initial_sr.max(8_000);
+            let mut mixer_sr = initial_sr.max(8_000);
+            let mut dedicated_stream: Option<PreviewOutputStream> = None;
+            let mut dedicated_tx: Option<Producer<[f32; 2]>> = None;
+            let mut active_device: Option<String> = None;
+            let mut output_sr = mixer_sr;
+
+            if let Some(dev) = initial_device
+                && let Ok((stream, tx)) = PreviewOutputStream::start(&dev)
+            {
+                output_sr = stream.sample_rate.max(8_000);
+                dedicated_stream = Some(stream);
+                dedicated_tx = Some(tx);
+                active_device = Some(dev);
+            }
+
             let mut active: Option<ActivePreview> = None;
-            let mut state = PreviewStateDto::default();
+            let mut state = PreviewStateDto {
+                audio_device: active_device.clone(),
+                ..PreviewStateDto::default()
+            };
+            *shared_state.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
+
             let mut last_tick = Instant::now();
+            let mut last_cdg = Instant::now();
 
             let sync_and_emit =
                 |app: &AppHandle, shared: &Arc<Mutex<PreviewStateDto>>, st: &PreviewStateDto| {
@@ -143,9 +206,23 @@ pub fn spawn_preview_worker(
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
                         PreviewWorkerMsg::Load(load) => {
-                            push_mixer_cmd(&cmd_tx, MixerCommand::FlushPreviewRing);
-                            match decode_preview_audio(&load, output_sr) {
-                                Ok(prepared) => {
+                            if let Some(ref stream) = dedicated_stream {
+                                stream.set_muted(true);
+                                stream.request_flush();
+                            } else {
+                                push_mixer_cmd(&cmd_tx, MixerCommand::FlushPreviewRing);
+                            }
+                            match decode_preview_media(&load, output_sr) {
+                                Ok(mut prepared) => {
+                                    if let Some(cdg) = prepared.cdg.as_mut()
+                                        && cdg.seek_ms(0)
+                                    {
+                                        let _ = app.emit_to(
+                                            "booth",
+                                            "preview:cdg-frame",
+                                            cdg.render_rgba(),
+                                        );
+                                    }
                                     state = PreviewStateDto {
                                         active: true,
                                         is_playing: true,
@@ -158,14 +235,31 @@ pub fn spawn_preview_worker(
                                         key_change: load.semitones.clamp(-6, 6),
                                         tempo_ratio: load.tempo_ratio.clamp(0.80, 1.20),
                                         multiplex_mode: multiplex_label(load.multiplex),
+                                        visual_kind: prepared.visual_kind.clone(),
+                                        active_lyric: String::new(),
+                                        audio_device: active_device.clone(),
                                     };
                                     active = Some(prepared);
-                                    push_mixer_cmd(&cmd_tx, MixerCommand::SetPreviewActive(true));
+                                    if let Some(ref stream) = dedicated_stream {
+                                        stream.set_muted(false);
+                                    } else {
+                                        push_mixer_cmd(
+                                            &cmd_tx,
+                                            MixerCommand::SetPreviewActive(true),
+                                        );
+                                    }
                                     state_dirty = true;
                                 }
                                 Err(err) => {
                                     active = None;
-                                    state = PreviewStateDto::default();
+                                    state = PreviewStateDto {
+                                        audio_device: active_device.clone(),
+                                        ..PreviewStateDto::default()
+                                    };
+                                    if let Some(ref stream) = dedicated_stream {
+                                        stream.set_muted(true);
+                                        stream.request_flush();
+                                    }
                                     push_mixer_cmd(&cmd_tx, MixerCommand::SetPreviewActive(false));
                                     let _ = app.emit_to("booth", "playback:error", err);
                                     state_dirty = true;
@@ -175,10 +269,17 @@ pub fn spawn_preview_worker(
                         PreviewWorkerMsg::SetPaused(paused) => {
                             if active.is_some() {
                                 state.is_playing = !paused;
-                                push_mixer_cmd(
-                                    &cmd_tx,
-                                    MixerCommand::SetPreviewActive(state.is_playing),
-                                );
+                                if let Some(ref stream) = dedicated_stream {
+                                    stream.set_muted(!state.is_playing);
+                                    if !state.is_playing {
+                                        stream.request_flush();
+                                    }
+                                } else {
+                                    push_mixer_cmd(
+                                        &cmd_tx,
+                                        MixerCommand::SetPreviewActive(state.is_playing),
+                                    );
+                                }
                                 state_dirty = true;
                             }
                         }
@@ -218,31 +319,112 @@ pub fn spawn_preview_worker(
                                 a.pending_cursor = 0;
                                 a.dsp.reset();
                                 state.position_ms = clamped;
-                                push_mixer_cmd(&cmd_tx, MixerCommand::FlushPreviewRing);
+                                if let Some(cdg) = a.cdg.as_mut()
+                                    && cdg.seek_ms(clamped)
+                                {
+                                    let _ = app.emit_to(
+                                        "booth",
+                                        "preview:cdg-frame",
+                                        cdg.render_rgba(),
+                                    );
+                                }
+                                if let Some(lrc) = a.lrc.as_ref() {
+                                    state.active_lyric = lrc
+                                        .active_line_index(clamped)
+                                        .and_then(|i| lrc.lines.get(i))
+                                        .map(|l| l.text.clone())
+                                        .unwrap_or_default();
+                                }
+                                if let Some(ref stream) = dedicated_stream {
+                                    stream.request_flush();
+                                } else {
+                                    push_mixer_cmd(&cmd_tx, MixerCommand::FlushPreviewRing);
+                                }
                                 state_dirty = true;
                             }
                         }
                         PreviewWorkerMsg::Stop => {
                             active = None;
-                            state = PreviewStateDto::default();
+                            state = PreviewStateDto {
+                                audio_device: active_device.clone(),
+                                ..PreviewStateDto::default()
+                            };
+                            if let Some(ref stream) = dedicated_stream {
+                                stream.set_muted(true);
+                                stream.request_flush();
+                            }
                             push_mixer_cmd(&cmd_tx, MixerCommand::SetPreviewActive(false));
                             state_dirty = true;
                         }
+                        PreviewWorkerMsg::SetOutputDevice(dev_opt, reply) => {
+                            let cleaned = dev_opt
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            if cleaned == active_device {
+                                sync_and_emit(&app, &shared_state, &state);
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                            let res = match cleaned {
+                                Some(dev_name) => match PreviewOutputStream::start(&dev_name) {
+                                    Ok((stream, tx)) => {
+                                        push_mixer_cmd(
+                                            &cmd_tx,
+                                            MixerCommand::SetPreviewActive(false),
+                                        );
+                                        output_sr = stream.sample_rate.max(8_000);
+                                        dedicated_stream = Some(stream);
+                                        dedicated_tx = Some(tx);
+                                        active_device = Some(dev_name);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e.to_string()),
+                                },
+                                None => {
+                                    dedicated_stream = None;
+                                    dedicated_tx = None;
+                                    output_sr = mixer_sr;
+                                    active_device = None;
+                                    Ok(())
+                                }
+                            };
+                            if res.is_ok() {
+                                active = None;
+                                state = PreviewStateDto {
+                                    audio_device: active_device.clone(),
+                                    ..PreviewStateDto::default()
+                                };
+                                sync_and_emit(&app, &shared_state, &state);
+                            }
+                            let _ = reply.send(res);
+                        }
                         PreviewWorkerMsg::RebindTx(new_tx, new_sr) => {
-                            preview_tx = new_tx;
-                            output_sr = new_sr.max(8_000);
-                            active = None;
-                            state = PreviewStateDto::default();
-                            state_dirty = true;
+                            shared_mixer_tx = new_tx;
+                            mixer_sr = new_sr.max(8_000);
+                            if dedicated_tx.is_none() {
+                                output_sr = mixer_sr;
+                                active = None;
+                                state = PreviewStateDto {
+                                    audio_device: active_device.clone(),
+                                    ..PreviewStateDto::default()
+                                };
+                                state_dirty = true;
+                            }
                         }
                     }
                 }
+                let _ = &dedicated_stream;
 
                 let mut progressed = false;
                 if state.is_playing
                     && let Some(a) = active.as_mut()
                 {
-                    if let Some(tx) = preview_tx.as_mut() {
+                    let active_tx = if dedicated_tx.is_some() {
+                        dedicated_tx.as_mut()
+                    } else {
+                        shared_mixer_tx.as_mut()
+                    };
+                    if let Some(tx) = active_tx {
                         while a.pending_cursor < a.pending_frames.len() {
                             if tx.push(a.pending_frames[a.pending_cursor]).is_ok() {
                                 a.pending_cursor += 1;
@@ -270,12 +452,35 @@ pub fn spawn_preview_worker(
                     }
 
                     let frames_done = (a.cursor / 2) as u64;
-                    state.position_ms =
-                        ((frames_done * 1_000) / u64::from(output_sr)).min(a.duration_ms);
+                    let pos_ms = ((frames_done * 1_000) / u64::from(output_sr)).min(a.duration_ms);
+                    state.position_ms = pos_ms;
+
+                    if let Some(cdg) = a.cdg.as_mut()
+                        && last_cdg.elapsed() >= Duration::from_millis(33)
+                        && cdg.seek_ms(pos_ms)
+                    {
+                        last_cdg = Instant::now();
+                        let _ = app.emit_to("booth", "preview:cdg-frame", cdg.render_rgba());
+                    }
+                    if let Some(lrc) = a.lrc.as_ref() {
+                        let lyric = lrc
+                            .active_line_index(pos_ms)
+                            .and_then(|i| lrc.lines.get(i))
+                            .map(|l| l.text.clone())
+                            .unwrap_or_default();
+                        if lyric != state.active_lyric {
+                            state.active_lyric = lyric;
+                            state_dirty = true;
+                        }
+                    }
 
                     if a.cursor >= a.samples.len() && a.pending_cursor >= a.pending_frames.len() {
                         state.is_playing = false;
-                        push_mixer_cmd(&cmd_tx, MixerCommand::SetPreviewActive(false));
+                        if let Some(ref stream) = dedicated_stream {
+                            stream.set_muted(true);
+                        } else {
+                            push_mixer_cmd(&cmd_tx, MixerCommand::SetPreviewActive(false));
+                        }
                         state_dirty = true;
                     }
                 }

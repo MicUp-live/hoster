@@ -44,6 +44,7 @@ impl PlaybackRuntime {
         media_registry: Arc<StageMediaRegistry>,
         db_path: Option<PathBuf>,
         initial_device: Option<String>,
+        initial_preview_device: Option<String>,
         initial_cfg: MixerConfig,
     ) -> Self {
         let (reconfig_tx, reconfig_rx) = mpsc::channel::<AudioReconfigReq>();
@@ -146,6 +147,7 @@ impl PlaybackRuntime {
         spawn_preview_worker(
             app,
             output_sr,
+            initial_preview_device,
             Arc::clone(&cmd_tx),
             preview_tx,
             preview_rx,
@@ -273,6 +275,15 @@ impl PlaybackRuntime {
 
     pub fn stop_preview(&self) {
         let _ = self.preview_ctrl.send(PreviewWorkerMsg::Stop);
+    }
+
+    pub fn set_preview_output_device(&self, device_name: Option<String>) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.preview_ctrl
+            .send(PreviewWorkerMsg::SetOutputDevice(device_name, tx))
+            .map_err(|_| "preview audio worker stopped".to_string())?;
+        rx.recv()
+            .map_err(|_| "preview device reconfigure cancelled".to_string())?
     }
 
     pub fn preview_state(&self) -> PreviewStateDto {

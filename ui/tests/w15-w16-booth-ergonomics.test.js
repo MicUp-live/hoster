@@ -44,12 +44,29 @@ test('W16 queueHelpers computes wait times, track readiness, and tonight-only si
   assert.deepEqual(singers, ['Aaron', 'Alice', 'Bob', 'Charlie', 'Zara'])
 })
 
-test('W16 booth UI renames user-facing Vibe Bus labels to BG Music', () => {
-  const transportSrc = readFileSync(resolve('src/booth/TransportHeader.jsx'), 'utf8')
+test('W16/W17 Studio Mode booth uses BG Music, Duck Music, per-deck outputs, and tabbed intake', () => {
+  const stageDeck = readFileSync(resolve('src/booth/StageDeckPanel.jsx'), 'utf8')
+  const previewDeck = readFileSync(resolve('src/booth/PreviewDeckPanel.jsx'), 'utf8')
+  const bridge = readFileSync(resolve('src/booth/StageBridge.jsx'), 'utf8')
+  const intake = readFileSync(resolve('src/booth/IntakePane.jsx'), 'utf8')
   const queueSrc = readFileSync(resolve('src/booth/QueuePane.jsx'), 'utf8')
 
-  assert.match(transportSrc, /BG Music/)
+  // BG Music naming (zero user-facing Vibe Bus labels)
+  assert.match(stageDeck, /BG Music/)
   assert.match(queueSrc, /Complete &amp; BG Music/)
-  assert.doesNotMatch(transportSrc, /Vibe Bus|Vibe:|Load Vibe Folder|Audio &amp; Vibe/)
+  assert.doesNotMatch(stageDeck, /Vibe Bus|Vibe:|Load Vibe Folder|Audio &amp; Vibe/)
   assert.doesNotMatch(queueSrc, /Complete &amp; Vibe/)
+
+  // Hardware mixer owns mics: Duck Music (not Mic Duck)
+  assert.match(bridge, /Duck Music/)
+  assert.doesNotMatch(bridge, /Mic Duck/)
+
+  // Per-deck audio output selectors (BG tied to Stage)
+  assert.match(previewDeck, /PREVIEW OUT/)
+  assert.match(stageDeck, /STAGE \+ BG OUT/)
+
+  // Bottom-right tabbed intake: Songbook, Requests, + Walk-Up
+  assert.match(intake, /Songbook/)
+  assert.match(intake, /Requests \(/)
+  assert.match(intake, /\+ Walk-Up/)
 })

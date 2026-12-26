@@ -230,24 +230,6 @@
   - Full `mise run check`, `mise run lint:sonar`, and `cargo tauri build --no-bundle` verification.
   - Final zero-context read-only subagent audit of the complete repository confirming zero unwired core capabilities and full compliance with [USER_STORIES.md](docs/USER_STORIES.md) and [CONTRACTS.md](docs/CONTRACTS.md).
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
-- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 34/34 including all 8 cross-repo wire fixtures; `test:ui` 6/6 including `w15-w16-booth-ergonomics.test.js`; `ui:build` built `booth.html` & `stage.html` in 304ms); zero-context read-only diff review completed with all High/Medium/Low findings resolved; `git diff --check` clean.
-
----
-
-### [ ] W17 — OBS Studio Mode Booth Redesign, Independent Preview Audio/Visual Output & Tabbed Intake
-- **Covers:** `US01`, `US02`, `US03`, `US04`, `US05`, `US10`, `HC01`, `HC02`, `HC04`, `HC10`
-- **Deliverables:**
-  - Add an independent Preview (PFL) audio output device selector (`preview_audio_device` persisted in SQLite `settings`) supporting a dedicated `cpal` stereo output stream (e.g., laptop headphones) alongside the existing Stage+BG Music stream (or `Follow Stage / Split Ch 3/4` on 4-channel interfaces), keeping BG Music tied strictly to Stage audio.
-  - Decode and emit Preview visual frames (`preview:cdg-frame` RGBA + `.lrc` active line + visual kind) to the `booth` window only (zero leakage to `stage`, `HC04`) so the Preview screen shows live karaoke graphics while auditioning.
-  - Reshape the Booth top half into an **OBS Studio Mode 3-column layout** (`ui/src/booth/StudioDeck.jsx`, `PreviewDeckPanel.jsx`, `StageBridge.jsx`, `StageDeckPanel.jsx`):
-    - **Left (Preview PFL Deck):** 16:9 live preview screen, scrub bar, Play/Pause, Restart `0:00`, Stop, per-song Key/Tempo/Mux, `+ Queue w/ Settings` / `Apply to Singer`, and Preview Audio Output selector.
-    - **Center (Stage Bridge):** `Call → Stage`, `Start Singer`, `Complete & Next`, **`Duck Music`** (renamed from `Mic Duck`—hardware mixer owns mics), `Stage TV` monitor selector + `Show/Hide Stage`, and `micup.live` sync status.
-    - **Right (Stage Live Deck):** 16:9 live Stage confidence mirror, waveform scrubber with cue markers, Play/Pause, Restart `0:00`, Stop, Key/Tempo/Mux, Stage Vol, tied **BG Music** strip (Play/Pause, Skip, Shuffle, Trim, Folder), and Stage Audio Output selector.
-  - Reshape the Booth bottom half into **Live Queue / History** (bottom left) and a **Tabbed Intake Pane** (bottom right: **`Requests (n)`** staging inbox, **`Songbook`** clickless search + roots/brands/sync, and inline **`+ Walk-Up`** form).
-- **Sacred Contract Tests (Pets):**
-  - Independent Preview visual CD+G/LRC decode + Preview audio device setting persistence contract tests (`HC04`, `HC10`).
-  - Studio Mode UI layout & intake tab tests (`US02`, `US05`, `US10`).
-- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
 - **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 32/32 including `w10`, `w11`, `w13`, and all 8 cross-repo wire fixtures; `test:ui` 4/4; `ui:build` clean); `cargo build --manifest-path src-tauri/Cargo.toml` succeeded; `git diff --check` clean; zero-context read-only diff review audit completed with all 11 High/Medium/Low findings resolved (`sync_auth_reset` on PAT save, `seek_guard` against stale `AudioClock` EOF race, minimal `StagePlaybackTick` + sanitized `get_stage_projection_cmd` errors for HC04, browser-first `US09` external video handoff & visible cloud lifecycle errors, stopping Stage playback on `up_next` removal, audio stream rollback + state reset on device rebind, Vibe cursor/corrupt-folder spin guard, cloud-owned edit guard, `Retry-After` single-sleep backoff, longest-prefix root matching, and UI drag/slider polish).
 
 ---
@@ -284,7 +266,7 @@
 
 ---
 
-### [ ] W17 — OBS Studio Mode Booth Redesign, Independent Preview Audio/Visual Output & Tabbed Intake
+### [x] W17 — OBS Studio Mode Booth Redesign, Independent Preview Audio/Visual Output & Tabbed Intake
 - **Covers:** `US01`, `US02`, `US03`, `US04`, `US05`, `US10`, `HC01`, `HC02`, `HC04`, `HC10`
 - **Deliverables:**
   - Add an independent Preview (PFL) audio output device selector (`preview_audio_device` persisted in SQLite `settings`) supporting a dedicated `cpal` stereo output stream (e.g., laptop headphones) alongside the existing Stage+BG Music stream (or `Follow Stage / Split Ch 3/4` on 4-channel interfaces), keeping BG Music tied strictly to Stage audio.
@@ -298,3 +280,4 @@
   - Independent Preview visual CD+G/LRC decode + Preview audio device setting persistence contract tests (`HC04`, `HC10`).
   - Studio Mode UI layout & intake tab tests (`US02`, `US05`, `US10`).
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 35/35 including `w17_preview_output_setting_contract` and all 8 cross-repo wire fixtures; `test:ui` 6/6 including Studio Mode layout, `Duck Music`, `BG Music`, per-deck audio selectors, and tabbed intake; `ui:build` built `booth.html` & `stage.html` cleanly); zero-context read-only diff review completed with all High/Medium/Low findings resolved (fixed inverted Preview Pause/Play toggle, lock-free `PreviewOutputStream` mute/flush atomics, `SetOutputDevice` `shared_state` ordering + same-device short-circuit, removed superseded `WalkupDialog` & stale CSS, sequenced Capture Window→Monitor switch, full ARIA tabpanel + keyboard navigation, and `aria-valuetext` + `Home`/`End` scrubbers).

@@ -68,6 +68,12 @@ pub fn run() {
                 .flatten()
                 .and_then(|v| serde_json::from_str::<String>(&v).ok())
                 .filter(|s| !s.trim().is_empty());
+            let saved_preview_dev = store
+                .get_setting("preview_audio_device")
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<String>(&v).ok())
+                .filter(|s| !s.trim().is_empty());
             let saved_routing_str = store
                 .get_setting("audio_routing")
                 .ok()
@@ -109,6 +115,7 @@ pub fn run() {
                 Arc::clone(&media_registry),
                 db_path.clone(),
                 saved_audio_dev.clone(),
+                saved_preview_dev,
                 initial_mixer_cfg,
             );
             let mut initial_transport = TransportState {
@@ -222,6 +229,7 @@ pub fn run() {
             preview_commands::preview_set_dsp_cmd,
             preview_commands::preview_seek_cmd,
             preview_commands::preview_stop_cmd,
+            preview_commands::set_preview_audio_output_cmd,
             preview_commands::preview_apply_to_queue_item_cmd,
             preview_commands::set_stage_gain_cmd,
             preview_commands::set_talkover_cmd,
