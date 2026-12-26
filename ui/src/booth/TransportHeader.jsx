@@ -43,8 +43,6 @@ export function TransportHeader({
   const defaultAudioLabel = defaultAudioDev
     ? `Default (${defaultAudioDev.name})`
     : 'Default System Audio'
-  const routingShort =
-    transport.audio_routing === 'split_four_channel' ? '4-Ch Split' : 'Stereo 1/2'
   const durationMs = transport.duration_ms ?? 0
   const pct =
     durationMs > 0
@@ -217,29 +215,6 @@ export function TransportHeader({
             </button>
           )}
 
-          <label class="monitor-select-wrap">
-            <span class="dsp-label">OUT</span>
-            <select
-              class="field-select"
-              aria-label="Audio output device"
-              value={transport.audio_device ?? ''}
-              onChange={(e) =>
-                onSetAudioOutput?.(
-                  e.currentTarget.value || null,
-                  transport.audio_routing ?? 'unified_stereo'
-                )
-              }
-            >
-              <option value="">{defaultAudioLabel}</option>
-              {audioDevices.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name} ({d.max_channels} ch)
-                </option>
-              ))}
-            </select>
-            <span class="mono-pill">{routingShort}</span>
-          </label>
-
           <button
             type="button"
             class="btn btn--sm"
@@ -335,7 +310,28 @@ export function TransportHeader({
 
           <div class="inline-form">
             <label class="dsp-group">
-              <span class="dsp-label">ROUTING</span>
+              <span class="dsp-label">OUTPUT DEVICE</span>
+              <select
+                class="field-select"
+                aria-label="Audio output device"
+                value={transport.audio_device ?? ''}
+                onChange={(e) =>
+                  onSetAudioOutput?.(
+                    e.currentTarget.value || null,
+                    transport.audio_routing ?? 'unified_stereo'
+                  )
+                }
+              >
+                <option value="">{defaultAudioLabel}</option>
+                {audioDevices.map((d) => (
+                  <option key={d.name} value={d.name}>
+                    {d.name} ({d.max_channels} ch)
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label class="dsp-group">
+              <span class="dsp-label">OUTPUT MODE</span>
               <select
                 class="field-select"
                 aria-label="Audio output routing"
@@ -344,8 +340,8 @@ export function TransportHeader({
                   onSetAudioOutput?.(transport.audio_device ?? null, e.currentTarget.value)
                 }
               >
-                <option value="unified_stereo">Unified Stereo (Ch 1/2)</option>
-                <option value="split_four_channel">Split 4-Ch (Stage 1/2 · Vibe 3/4)</option>
+                <option value="unified_stereo">Single Stereo (Ch 1/2)</option>
+                <option value="split_four_channel">Dual-Bus Split (Stage 1/2 · Vibe 3/4)</option>
               </select>
             </label>
           </div>
