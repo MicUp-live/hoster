@@ -4,4 +4,5 @@ pub mod audio;
 pub mod library;
 pub mod media;
 pub mod profile;
+pub mod queue;
 pub mod store;
