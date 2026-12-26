@@ -1,6 +1,6 @@
 # Implementation Plan — `micup.live/hoster`
 
-> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W14`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
+> **Release Policy:** No partial or phased public MVP releases. `micup.live/hoster` ships as a complete product once every workstream (`W01`–`W17`), user story ([USER_STORIES.md](docs/USER_STORIES.md) `US01`–`US10`), and contract ([CONTRACTS.md](docs/CONTRACTS.md) `HC01`–`HC10`) passes end-to-end.
 >
 > **Audit Note:** `W01`–`W09` delivered the headless `crates/hoster-core` engines, contract tests, and initial Tauri/UI scaffolding, but left core features unwired in `src-tauri/` and `ui/src/`. `W10`–`W14` close all remaining runtime, UI, persistence, and cloud-sync gaps.
 >
@@ -230,4 +230,71 @@
   - Full `mise run check`, `mise run lint:sonar`, and `cargo tauri build --no-bundle` verification.
   - Final zero-context read-only subagent audit of the complete repository confirming zero unwired core capabilities and full compliance with [USER_STORIES.md](docs/USER_STORIES.md) and [CONTRACTS.md](docs/CONTRACTS.md).
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 34/34 including all 8 cross-repo wire fixtures; `test:ui` 6/6 including `w15-w16-booth-ergonomics.test.js`; `ui:build` built `booth.html` & `stage.html` in 304ms); zero-context read-only diff review completed with all High/Medium/Low findings resolved; `git diff --check` clean.
+
+---
+
+### [ ] W17 — OBS Studio Mode Booth Redesign, Independent Preview Audio/Visual Output & Tabbed Intake
+- **Covers:** `US01`, `US02`, `US03`, `US04`, `US05`, `US10`, `HC01`, `HC02`, `HC04`, `HC10`
+- **Deliverables:**
+  - Add an independent Preview (PFL) audio output device selector (`preview_audio_device` persisted in SQLite `settings`) supporting a dedicated `cpal` stereo output stream (e.g., laptop headphones) alongside the existing Stage+BG Music stream (or `Follow Stage / Split Ch 3/4` on 4-channel interfaces), keeping BG Music tied strictly to Stage audio.
+  - Decode and emit Preview visual frames (`preview:cdg-frame` RGBA + `.lrc` active line + visual kind) to the `booth` window only (zero leakage to `stage`, `HC04`) so the Preview screen shows live karaoke graphics while auditioning.
+  - Reshape the Booth top half into an **OBS Studio Mode 3-column layout** (`ui/src/booth/StudioDeck.jsx`, `PreviewDeckPanel.jsx`, `StageBridge.jsx`, `StageDeckPanel.jsx`):
+    - **Left (Preview PFL Deck):** 16:9 live preview screen, scrub bar, Play/Pause, Restart `0:00`, Stop, per-song Key/Tempo/Mux, `+ Queue w/ Settings` / `Apply to Singer`, and Preview Audio Output selector.
+    - **Center (Stage Bridge):** `Call → Stage`, `Start Singer`, `Complete & Next`, **`Duck Music`** (renamed from `Mic Duck`—hardware mixer owns mics), `Stage TV` monitor selector + `Show/Hide Stage`, and `micup.live` sync status.
+    - **Right (Stage Live Deck):** 16:9 live Stage confidence mirror, waveform scrubber with cue markers, Play/Pause, Restart `0:00`, Stop, Key/Tempo/Mux, Stage Vol, tied **BG Music** strip (Play/Pause, Skip, Shuffle, Trim, Folder), and Stage Audio Output selector.
+  - Reshape the Booth bottom half into **Live Queue / History** (bottom left) and a **Tabbed Intake Pane** (bottom right: **`Requests (n)`** staging inbox, **`Songbook`** clickless search + roots/brands/sync, and inline **`+ Walk-Up`** form).
+- **Sacred Contract Tests (Pets):**
+  - Independent Preview visual CD+G/LRC decode + Preview audio device setting persistence contract tests (`HC04`, `HC10`).
+  - Studio Mode UI layout & intake tab tests (`US02`, `US05`, `US10`).
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
 - **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 32/32 including `w10`, `w11`, `w13`, and all 8 cross-repo wire fixtures; `test:ui` 4/4; `ui:build` clean); `cargo build --manifest-path src-tauri/Cargo.toml` succeeded; `git diff --check` clean; zero-context read-only diff review audit completed with all 11 High/Medium/Low findings resolved (`sync_auth_reset` on PAT save, `seek_guard` against stale `AudioClock` EOF race, minimal `StagePlaybackTick` + sanitized `get_stage_projection_cmd` errors for HC04, browser-first `US09` external video handoff & visible cloud lifecycle errors, stopping Stage playback on `up_next` removal, audio stream rollback + state reset on device rebind, Vibe cursor/corrupt-folder spin guard, cloud-owned edit guard, `Retry-After` single-sleep backoff, longest-prefix root matching, and UI drag/slider polish).
+
+---
+
+### [x] W15 — Per-Song Key/Tempo, Stage Media Controls & Independent Preview (PFL) Deck
+- **Covers:** `US02`, `US03`, `US04`, `US10`, `HC01`, `HC02`, `HC07`, `HC10`
+- **Deliverables:**
+  - Add a checksummed SQLite migration adding `tempo_ratio` (default `1.0`) and `multiplex_mode` (default `'stereo'`) to `queue_items` so key, tempo, and multiplex belong to each queued song rather than leaking globally across singers.
+  - Arm Stage Deck DSP (`key_change`, `tempo_ratio`, `multiplex_mode`) from the active `queue_items` row on load/call, persist live Stage Deck tweaks back to that item, and reset cleanly to the next singer's values on advance.
+  - Add explicit Stage Deck media controls in `ui/src/booth/TransportHeader.jsx` and `src-tauri/src/transport_commands.rs`: **Play/Pause**, **Restart (0:00)**, **Stop / Abort** (fades back to BG Music and returns the item to `accepted` without logging a false completion), **Talkover / Duck** (momentary/toggle `-18 dB` music duck for booth announcements), and **Stage Bus volume** trim.
+  - Implement an independent lock-free **Preview (PFL) Deck** (`crates/hoster-core` + `src-tauri/src/playback_preview.rs` + `ui/src/booth/PreviewDeck.jsx`) with its own Play/Pause, scrub bar, Key (`-6..+6 st`), Tempo (`0.80x..1.20x`), and Multiplex controls:
+    - Routes to `Ch 3/4` (headphones/cue) when in 4-channel split mode, or ducks/pauses BG Music in unified stereo mode—never interrupting active Stage audio or touching `StageProjection`.
+    - Launchable from any search result in `ui/src/booth/LibraryPane.jsx` (`+ Queue with these settings`) or any queued item in `ui/src/booth/QueuePane.jsx` (`Apply to Queue Item`).
+- **Sacred Contract Tests (Pets):**
+  - Per-song `key_change`/`tempo_ratio`/`multiplex_mode` persistence and zero-bleed singer-advance contract test (`HC07`, `HC10`).
+  - Preview (PFL) deck isolation + Stage Stop/Abort (no false completion) + Talkover ducking real-time callback contract tests (`HC01`, `HC02`).
+- **Verification:** `mise run check`
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `test:rust` 34/34 including `w15_per_song_dsp_and_preview_contract` 2/2 verifying per-song `tempo_ratio`/`multiplex_mode` persistence, zero-bleed advance, Stop/Abort with zero false completions, 4-ch Split & Unified Stereo PFL isolation including `ExternalStageActive`, `-18 dB` Talkover ducking, and Stage gain; `test:ui` 6/6; `ui:build` clean in 304ms); zero-context read-only diff review completed with all High/Medium/Low findings resolved.
+
+---
+
+### [x] W16 — KJ Booth Ergonomics: Stage Confidence Mirror, Monitor Picker & Queue Clarity
+- **Covers:** `US01`, `US02`, `US05`, `US10`, `HC04`
+- **Deliverables:**
+  - Rename user-facing `Vibe` / `Vibe Bus` labels across `ui/src/booth/` (`TransportHeader.jsx`, `QueuePane.jsx`) to **`BG Music`** (`BG Music: On/Paused`, `Audio & BG Music`, `Load BG Music Folder`, `Complete & BG Music`, `Stage 1/2 · BG/Cue 3/4`).
+  - Expose `list_monitors_cmd` and `select_stage_monitor_cmd` in `src-tauri/src/monitors.rs` and wire a **Stage Monitor selector** (`Auto Secondary`, specific connected displays, or `Capture Window`) into `ui/src/booth/TransportHeader.jsx`, persisting the choice in SQLite `settings`.
+  - Upgrade the text-only Stage pill in `ui/src/booth/TransportHeader.jsx` into a compact **live visual Stage confidence mirror** rendering the current `StageProjection` scene and live CD+G frame so the KJ can verify lyrics and overlays without looking at the venue TV.
+  - Add clear **`No Local File`** / **`Unavailable`** badges on queue cards in `ui/src/booth/QueuePane.jsx` with a 1-click **Link Track** flow to search and bind a local rendition before calling the singer.
+  - Show track duration and cumulative **estimated wait time** on each queue card, add tonight-only singer name autocomplete in `WalkupDialog` (keeping cross-night singer memory in `micup.live`), and declutter queue-row actions into primary live buttons (`Call`, `Preview`, `Key`, `Defer +3`) plus a compact expand/overflow menu for `Edit`, `Ver`, `Remove`.
+- **Sacred Contract Tests (Pets):**
+  - Booth UI tests covering Stage monitor picker, live confidence mirror rendering, missing-track badge + link flow, wait-time calculation, and decluttered queue-row actions (`US02`, `US05`, `US10`).
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`
+- **Evidence:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` passed (`check:fitness` clean — 74 tokens, `cargo fmt`, `cargo clippy -D warnings`, hotspot audit `<= 600` lines; `lint:shell` clean; `test:rust` 34/34 including all 8 cross-repo wire fixtures; `test:ui` 6/6 including `w15-w16-booth-ergonomics.test.js`; `ui:build` built `booth.html` & `stage.html` in 304ms); zero-context read-only diff review completed with all High/Medium/Low findings resolved; `git diff --check` clean.
+
+---
+
+### [ ] W17 — OBS Studio Mode Booth Redesign, Independent Preview Audio/Visual Output & Tabbed Intake
+- **Covers:** `US01`, `US02`, `US03`, `US04`, `US05`, `US10`, `HC01`, `HC02`, `HC04`, `HC10`
+- **Deliverables:**
+  - Add an independent Preview (PFL) audio output device selector (`preview_audio_device` persisted in SQLite `settings`) supporting a dedicated `cpal` stereo output stream (e.g., laptop headphones) alongside the existing Stage+BG Music stream (or `Follow Stage / Split Ch 3/4` on 4-channel interfaces), keeping BG Music tied strictly to Stage audio.
+  - Decode and emit Preview visual frames (`preview:cdg-frame` RGBA + `.lrc` active line + visual kind) to the `booth` window only (zero leakage to `stage`, `HC04`) so the Preview screen shows live karaoke graphics while auditioning.
+  - Reshape the Booth top half into an **OBS Studio Mode 3-column layout** (`ui/src/booth/StudioDeck.jsx`, `PreviewDeckPanel.jsx`, `StageBridge.jsx`, `StageDeckPanel.jsx`):
+    - **Left (Preview PFL Deck):** 16:9 live preview screen, scrub bar, Play/Pause, Restart `0:00`, Stop, per-song Key/Tempo/Mux, `+ Queue w/ Settings` / `Apply to Singer`, and Preview Audio Output selector.
+    - **Center (Stage Bridge):** `Call → Stage`, `Start Singer`, `Complete & Next`, **`Duck Music`** (renamed from `Mic Duck`—hardware mixer owns mics), `Stage TV` monitor selector + `Show/Hide Stage`, and `micup.live` sync status.
+    - **Right (Stage Live Deck):** 16:9 live Stage confidence mirror, waveform scrubber with cue markers, Play/Pause, Restart `0:00`, Stop, Key/Tempo/Mux, Stage Vol, tied **BG Music** strip (Play/Pause, Skip, Shuffle, Trim, Folder), and Stage Audio Output selector.
+  - Reshape the Booth bottom half into **Live Queue / History** (bottom left) and a **Tabbed Intake Pane** (bottom right: **`Requests (n)`** staging inbox, **`Songbook`** clickless search + roots/brands/sync, and inline **`+ Walk-Up`** form).
+- **Sacred Contract Tests (Pets):**
+  - Independent Preview visual CD+G/LRC decode + Preview audio device setting persistence contract tests (`HC04`, `HC10`).
+  - Studio Mode UI layout & intake tab tests (`US02`, `US05`, `US10`).
+- **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run lint:sonar && cargo tauri build --no-bundle`

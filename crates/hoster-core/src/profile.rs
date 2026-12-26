@@ -71,6 +71,9 @@ pub enum BoothAction {
     CycleMultiplex,
     VibeSkipTrack,
     VibeTogglePlayPause,
+    RestartStage,
+    StopStage,
+    ToggleTalkover,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

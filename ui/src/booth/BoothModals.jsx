@@ -1,18 +1,23 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { attachLightDismissFallback } from '../shared/dialog.js'
 
-export function WalkupDialog({ open, initialTrack, onClose, onSubmit }) {
+export function WalkupDialog({ open, initialTrack, tonightSingers = [], onClose, onSubmit }) {
   const dialogRef = useRef(null)
   const [singerName, setSingerName] = useState('')
   const [songTitle, setSongTitle] = useState('')
   const [songArtist, setSongArtist] = useState('')
   const [keyChange, setKeyChange] = useState(0)
+  const [tempoRatio, setTempoRatio] = useState(1.0)
+  const [multiplexMode, setMultiplexMode] = useState('stereo')
   const [notes, setNotes] = useState('')
 
   useEffect(() => {
     if (open) {
       setSongTitle(initialTrack?.title ?? '')
       setSongArtist(initialTrack?.artist ?? '')
+      setKeyChange(initialTrack?.key_change ?? 0)
+      setTempoRatio(initialTrack?.tempo_ratio ?? 1.0)
+      setMultiplexMode(initialTrack?.multiplex_mode ?? 'stereo')
     }
   }, [open, initialTrack])
 
@@ -38,11 +43,15 @@ export function WalkupDialog({ open, initialTrack, onClose, onSubmit }) {
       track_id: initialTrack?.track_id ?? null,
       song_id: initialTrack?.song_id ?? '',
       key_change: Number(keyChange) || 0,
+      tempo_ratio: Number(tempoRatio) || 1.0,
+      multiplex_mode: multiplexMode || 'stereo',
       notes: notes.trim(),
     })
     setSingerName('')
     setNotes('')
     setKeyChange(0)
+    setTempoRatio(1.0)
+    setMultiplexMode('stereo')
     onClose()
   }
 
@@ -71,10 +80,16 @@ export function WalkupDialog({ open, initialTrack, onClose, onSubmit }) {
           id="walkup-singer"
           class="field-input"
           type="text"
+          list="tonight-singers-list"
           required
           value={singerName}
           onInput={(e) => setSingerName(e.currentTarget.value)}
         />
+        <datalist id="tonight-singers-list">
+          {tonightSingers.map((name) => (
+            <option key={name} value={name} />
+          ))}
+        </datalist>
 
         <label for="walkup-title" class="field-label">
           Song Title

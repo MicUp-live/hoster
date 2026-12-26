@@ -11,6 +11,10 @@ export function LibraryPane({
   linkedSongbook = null,
   availableTrackCount = 0,
   scanProgress = null,
+  linkingItem = null,
+  onCancelLinking,
+  onLinkTrack,
+  onPreviewTrack,
   onQueryChange,
   onQueueTrack,
   onScanRoot,
@@ -111,6 +115,17 @@ export function LibraryPane({
 
       {!showRoots ? (
         <>
+          {linkingItem && (
+            <div class="linking-banner" role="status">
+              <span>
+                Linking local track for <strong>{linkingItem.singer_name}</strong> —{' '}
+                {linkingItem.song_title}
+              </span>
+              <button type="button" class="btn btn--sm" onClick={onCancelLinking}>
+                Cancel
+              </button>
+            </div>
+          )}
           <div class="search-bar">
             <label for="library-search-input" class="sr-only">
               Search songs, artists, disc codes, or brands
@@ -172,13 +187,26 @@ export function LibraryPane({
                               {group.renditions.length} versions
                             </button>
                           )}
+                          {primary && onPreviewTrack && (
+                            <button
+                              type="button"
+                              class="btn btn--sm"
+                              onClick={() => onPreviewTrack(primary.id)}
+                            >
+                              Preview
+                            </button>
+                          )}
                           {primary && (
                             <button
                               type="button"
-                              class="btn btn--sm btn--go"
-                              onClick={() => onQueueTrack(group, primary)}
+                              class={linkingItem ? 'btn btn--sm btn--accent' : 'btn btn--sm btn--go'}
+                              onClick={() =>
+                                linkingItem
+                                  ? onLinkTrack?.(linkingItem.id, primary.id)
+                                  : onQueueTrack(group, primary)
+                              }
                             >
-                              + Queue
+                              {linkingItem ? 'Link Track' : '+ Queue'}
                             </button>
                           )}
                         </div>
@@ -191,13 +219,28 @@ export function LibraryPane({
                               <span class="mono-pill">
                                 {r.brand || 'Unknown'} · {r.disc || r.format}
                               </span>
-                              <button
-                                type="button"
-                                class="btn btn--sm"
-                                onClick={() => onQueueTrack(group, r)}
-                              >
-                                Pick
-                              </button>
+                              <div class="library-group-actions">
+                                {onPreviewTrack && (
+                                  <button
+                                    type="button"
+                                    class="btn btn--sm"
+                                    onClick={() => onPreviewTrack(r.id)}
+                                  >
+                                    Preview
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  class="btn btn--sm"
+                                  onClick={() =>
+                                    linkingItem
+                                      ? onLinkTrack?.(linkingItem.id, r.id)
+                                      : onQueueTrack(group, r)
+                                  }
+                                >
+                                  {linkingItem ? 'Link' : 'Pick'}
+                                </button>
+                              </div>
                             </li>
                           ))}
                         </ul>

@@ -10,9 +10,16 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use crate::store::Store;
 pub use types::{
     QueueError, QueueItem, QueueItemPatch, RecoveredSession, ShowMode, ShowRecord, WalkupInput,
-    now_rfc3339,
+    normalize_multiplex_mode, now_rfc3339,
 };
 use types::{map_queue_item_row, map_show_row};
+
+const QUEUE_ITEM_SELECT_COLS: &str =
+    "id, show_id, cloud_request_id, singer_name, track_id, song_id,
+    song_title, song_artist, is_write_in, video_url, key_change,
+    notes, decline_reason, played_disc, played_brand, status,
+    local_rank, round, singer_turn, created_at, updated_at, performed_at,
+    tempo_ratio, multiplex_mode";
 
 /// Creates a new air-gapped Offline Show (`mode = 'offline'`, `rotation_mode = 'manual'`).
 /// Enforces HC05: zero network calls, manual FIFO queue only.
@@ -142,47 +149,46 @@ pub fn add_walkup(
 }
 
 pub fn get_queue_item(store: &Store, item_id: i64) -> Result<QueueItem, QueueError> {
+    let sql = format!("SELECT {QUEUE_ITEM_SELECT_COLS} FROM queue_items WHERE id = ?1");
     store
         .conn()
-        .query_row(
-            "SELECT id, show_id, cloud_request_id, singer_name, track_id, song_id,
-                    song_title, song_artist, is_write_in, video_url, key_change,
-                    notes, decline_reason, played_disc, played_brand, status,
-                    local_rank, round, singer_turn, created_at, updated_at, performed_at
-             FROM queue_items WHERE id = ?1",
-            params![item_id],
-            map_queue_item_row,
-        )
+        .query_row(&sql, params![item_id], map_queue_item_row)
         .optional()?
         .ok_or(QueueError::ItemNotFound(item_id))
 }
 
+/// Lists pending staging items waiting for host triage.
+pub fn list_staging_queue(store: &Store, show_id: i64) -> Result<Vec<QueueItem>, QueueError> {
+    let sql = format!(
+        "SELECT {QUEUE_ITEM_SELECT_COLS} FROM queue_items
+         WHERE show_id = ?1 AND status = 'pending'
+         ORDER BY id ASC"
+    );
+    let mut stmt = store.conn().prepare(&sql)?;
+    let rows = stmt.query_map(params![show_id], map_queue_item_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
 /// Lists active queue items (`up_next` first, then `accepted` ordered by `local_rank`).
 pub fn list_active_queue(store: &Store, show_id: i64) -> Result<Vec<QueueItem>, QueueError> {
-    let mut stmt = store.conn().prepare(
-        "SELECT id, show_id, cloud_request_id, singer_name, track_id, song_id,
-                song_title, song_artist, is_write_in, video_url, key_change,
-                notes, decline_reason, played_disc, played_brand, status,
-                local_rank, round, singer_turn, created_at, updated_at, performed_at
-         FROM queue_items
+    let sql = format!(
+        "SELECT {QUEUE_ITEM_SELECT_COLS} FROM queue_items
          WHERE show_id = ?1 AND status IN ('up_next', 'accepted')
-         ORDER BY CASE WHEN status = 'up_next' THEN 0 ELSE 1 END, local_rank ASC, id ASC",
-    )?;
+         ORDER BY CASE WHEN status = 'up_next' THEN 0 ELSE 1 END, local_rank ASC, id ASC"
+    );
+    let mut stmt = store.conn().prepare(&sql)?;
     let rows = stmt.query_map(params![show_id], map_queue_item_row)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
 /// Lists completed performance history for a show in reverse chronological order.
 pub fn list_history(store: &Store, show_id: i64) -> Result<Vec<QueueItem>, QueueError> {
-    let mut stmt = store.conn().prepare(
-        "SELECT id, show_id, cloud_request_id, singer_name, track_id, song_id,
-                song_title, song_artist, is_write_in, video_url, key_change,
-                notes, decline_reason, played_disc, played_brand, status,
-                local_rank, round, singer_turn, created_at, updated_at, performed_at
-         FROM queue_items
+    let sql = format!(
+        "SELECT {QUEUE_ITEM_SELECT_COLS} FROM queue_items
          WHERE show_id = ?1 AND status = 'completed'
-         ORDER BY performed_at DESC, id DESC",
-    )?;
+         ORDER BY performed_at DESC, id DESC"
+    );
+    let mut stmt = store.conn().prepare(&sql)?;
     let rows = stmt.query_map(params![show_id], map_queue_item_row)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
@@ -274,6 +280,14 @@ pub fn edit_queue_item(
     if let Some(key) = patch.key_change {
         item.key_change = key.clamp(-6, 6);
     }
+    if let Some(tempo) = patch.tempo_ratio
+        && tempo.is_finite()
+    {
+        item.tempo_ratio = tempo.clamp(0.80, 1.20);
+    }
+    if let Some(mux) = patch.multiplex_mode {
+        item.multiplex_mode = normalize_multiplex_mode(&mux).to_string();
+    }
     if let Some(notes) = patch.notes {
         item.notes = notes.trim().to_string();
     }
@@ -281,8 +295,8 @@ pub fn edit_queue_item(
     store.conn().execute(
         "UPDATE queue_items
          SET singer_name = ?1, track_id = ?2, song_id = ?3, song_title = ?4, song_artist = ?5,
-             key_change = ?6, notes = ?7, updated_at = ?8
-         WHERE id = ?9 AND status IN ('up_next', 'accepted')",
+             key_change = ?6, tempo_ratio = ?7, multiplex_mode = ?8, notes = ?9, updated_at = ?10
+         WHERE id = ?11 AND status IN ('up_next', 'accepted')",
         params![
             item.singer_name,
             item.track_id,
@@ -290,11 +304,27 @@ pub fn edit_queue_item(
             item.song_title,
             item.song_artist,
             i64::from(item.key_change),
+            f64::from(item.tempo_ratio),
+            item.multiplex_mode,
             item.notes,
             now_rfc3339(),
             item_id,
         ],
     )?;
+    get_queue_item(store, item_id)
+}
+
+/// Aborts an active Stage performance, returning `up_next` to `accepted` without logging completion.
+pub fn stop_stage_item(store: &Store, show_id: i64, item_id: i64) -> Result<QueueItem, QueueError> {
+    ensure_show_mutable(store, show_id)?;
+    let changed = store.conn().execute(
+        "UPDATE queue_items SET status = 'accepted', updated_at = ?1
+         WHERE id = ?2 AND show_id = ?3 AND status IN ('up_next', 'accepted')",
+        params![now_rfc3339(), item_id, show_id],
+    )?;
+    if changed == 0 {
+        return Err(QueueError::ItemNotFound(item_id));
+    }
     get_queue_item(store, item_id)
 }
 
@@ -418,7 +448,7 @@ pub fn complete_item(
     get_queue_item(store, item_id)
 }
 
-/// 1-click Re-Queue from session history, pre-populating the singer's prior `key_change` (US02).
+/// 1-click Re-Queue from session history, pre-populating the singer's prior DSP settings (US02).
 pub fn requeue_from_history(
     store: &mut Store,
     show_id: i64,
@@ -430,7 +460,7 @@ pub fn requeue_from_history(
             "requeue_from_history requires a completed item from the same show",
         ));
     }
-    add_walkup(
+    let created = add_walkup(
         store,
         show_id,
         WalkupInput {
@@ -441,6 +471,15 @@ pub fn requeue_from_history(
             song_artist: prior.song_artist,
             key_change: prior.key_change,
             notes: prior.notes,
+        },
+    )?;
+    edit_queue_item(
+        store,
+        created.id,
+        QueueItemPatch {
+            tempo_ratio: Some(prior.tempo_ratio),
+            multiplex_mode: Some(prior.multiplex_mode),
+            ..Default::default()
         },
     )
 }

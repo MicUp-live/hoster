@@ -201,44 +201,7 @@ impl BridgeState {
     }
 
     pub fn list_staging(&self, show_id: i64) -> Vec<QueueItem> {
-        let Ok(mut stmt) = self.store.conn().prepare(
-            "SELECT id, show_id, cloud_request_id, singer_name, track_id, song_id,
-                    song_title, song_artist, is_write_in, video_url, key_change,
-                    notes, decline_reason, played_disc, played_brand, status,
-                    local_rank, round, singer_turn, created_at, updated_at, performed_at
-             FROM queue_items WHERE show_id = ?1 AND status = 'pending' ORDER BY id ASC",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([show_id], |r| {
-            Ok(QueueItem {
-                id: r.get(0)?,
-                show_id: r.get(1)?,
-                cloud_request_id: r.get(2)?,
-                singer_name: r.get(3)?,
-                track_id: r.get(4)?,
-                song_id: r.get(5)?,
-                song_title: r.get(6)?,
-                song_artist: r.get(7)?,
-                is_write_in: r.get::<_, i64>(8)? != 0,
-                video_url: r.get(9)?,
-                key_change: r.get::<_, i64>(10)? as i8,
-                notes: r.get(11)?,
-                decline_reason: r.get(12)?,
-                played_disc: r.get(13)?,
-                played_brand: r.get(14)?,
-                status: r.get(15)?,
-                local_rank: r.get(16)?,
-                round: r.get(17)?,
-                singer_turn: r.get(18)?,
-                created_at: r.get(19)?,
-                updated_at: r.get(20)?,
-                performed_at: r.get(21)?,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
+        hoster_core::queue::list_staging_queue(&self.store, show_id).unwrap_or_default()
     }
 
     pub fn active_conflict(&self, show_id: i64) -> Option<Value> {

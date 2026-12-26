@@ -5,8 +5,10 @@ pub mod keyring;
 pub mod library_runtime;
 pub mod monitors;
 pub mod playback;
+pub mod playback_preview;
 pub mod playback_stage;
 pub mod playback_vibe;
+pub mod preview_commands;
 pub mod protocol;
 pub mod transport_commands;
 
@@ -179,8 +181,9 @@ pub fn run() {
             transport_commands::has_pat_configured,
             transport_commands::save_pat,
             transport_commands::clear_pat,
-            transport_commands::list_stage_monitors,
-            transport_commands::assign_stage_monitor,
+            preview_commands::list_stage_monitors,
+            preview_commands::assign_stage_monitor,
+            preview_commands::clear_stage_monitor_cmd,
             transport_commands::toggle_stage_capture_window_cmd,
             transport_commands::get_stage_projection_cmd,
             transport_commands::stage_toggle_fullscreen_cmd,
@@ -213,6 +216,17 @@ pub fn run() {
             transport_commands::set_vibe_trim_cmd,
             transport_commands::set_vibe_shuffle_cmd,
             transport_commands::dispatch_booth_action_cmd,
+            preview_commands::preview_load_track_cmd,
+            preview_commands::preview_load_queue_item_cmd,
+            preview_commands::preview_set_paused_cmd,
+            preview_commands::preview_set_dsp_cmd,
+            preview_commands::preview_seek_cmd,
+            preview_commands::preview_stop_cmd,
+            preview_commands::preview_apply_to_queue_item_cmd,
+            preview_commands::set_stage_gain_cmd,
+            preview_commands::set_talkover_cmd,
+            preview_commands::restart_stage_cmd,
+            preview_commands::stop_stage_cmd,
             cloud::list_cloud_events_cmd,
             cloud::attach_cloud_event_cmd,
             cloud::create_cloud_event_cmd,

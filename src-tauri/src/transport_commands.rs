@@ -11,17 +11,19 @@ use hoster_core::queue::connected_ops::{
 use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode};
 use hoster_core::queue::{
     call_to_stage, complete_item, defer_three, edit_queue_item, list_active_queue, recover_session,
+    stop_stage_item,
 };
-use hoster_core::stage::{DisplayStatus, MonitorDescriptor, StageProjection, StageScene};
+use hoster_core::stage::{StageProjection, StageScene};
 use hoster_core::store::Store;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::commands::{
     TransportState, build_and_emit_projection, build_projection, find_track_for_item,
     require_booth, resolve_played_disc_brand,
 };
 use crate::playback::StageTrackLoad;
+use crate::preview_commands::sync_transport_to_item;
 use crate::{ShellState, keyring, monitors};
 
 #[tauri::command]
@@ -48,40 +50,6 @@ pub fn save_pat(
 pub fn clear_pat(window: WebviewWindow) -> Result<(), String> {
     require_booth(&window)?;
     keyring::delete_pat().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn list_stage_monitors(
-    app: AppHandle,
-    window: WebviewWindow,
-) -> Result<Vec<MonitorDescriptor>, String> {
-    require_booth(&window)?;
-    Ok(monitors::enumerate_monitors(&app))
-}
-
-#[tauri::command]
-pub fn assign_stage_monitor(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    monitor_id: String,
-) -> Result<DisplayStatus, String> {
-    require_booth(&window)?;
-    let available = monitors::enumerate_monitors(&app);
-    {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(json) = serde_json::to_string(&monitor_id) {
-            let _ = store.set_setting("preferred_stage_monitor", &json);
-        }
-    }
-    let mut mgr = state
-        .display_manager
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let status = mgr.assign_monitor(monitor_id, &available).clone();
-    monitors::apply_stage_window_binding(&app, &mgr);
-    let _ = app.emit_to("booth", "stage:display-status", &status);
-    Ok(status)
 }
 
 #[tauri::command]
@@ -209,8 +177,9 @@ fn start_stage_audio_for_item(
     state: &ShellState,
     store: &Store,
     item: &QueueItem,
-    tr: &TransportState,
+    tr: &mut TransportState,
 ) {
+    sync_transport_to_item(tr, Some(item));
     let Some(track) = find_track_for_item(store, item) else {
         return;
     };
@@ -219,8 +188,8 @@ fn start_stage_audio_for_item(
         path: PathBuf::from(&track.file_path),
         format: track.format,
         semitones: item.key_change,
-        tempo_ratio: tr.tempo_ratio,
-        multiplex: parse_multiplex(&tr.multiplex_mode),
+        tempo_ratio: item.tempo_ratio,
+        multiplex: parse_multiplex(&item.multiplex_mode),
         cached_lufs: track.integrated_lufs,
         cached_lead_in_ms: track.lead_in_ms.map(|v| v.max(0) as u64),
         cached_tail_out_ms: track.tail_out_ms.map(|v| v.max(0) as u64),
@@ -235,7 +204,28 @@ pub fn set_tempo_cmd(
     tempo_ratio: f32,
 ) -> Result<TransportState, String> {
     require_booth(&window)?;
-    let clamped = tempo_ratio.clamp(0.80, 1.20);
+    let clamped = if tempo_ratio.is_finite() {
+        tempo_ratio.clamp(0.80, 1.20)
+    } else {
+        1.0
+    };
+    {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(rec) = recover_session(&store)
+            && let Some(show) = rec.active_show
+            && let Ok(queue) = list_active_queue(&store, show.id)
+            && let Some(first) = queue.first()
+        {
+            let _ = edit_queue_item(
+                &store,
+                first.id,
+                QueueItemPatch {
+                    tempo_ratio: Some(clamped),
+                    ..Default::default()
+                },
+            );
+        }
+    }
     state.playback.set_tempo(clamped);
     let tr = {
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,17 +277,22 @@ pub fn set_audio_output_cmd(
         "unified_stereo".to_string()
     };
 
-    let vibe_db = state
-        .transport
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .vibe_intermission_db;
+    let (vibe_db, stage_gain_db, talkover_active) = {
+        let tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            tr.vibe_intermission_db,
+            tr.stage_gain_db,
+            tr.talkover_active,
+        )
+    };
     let cfg = MixerConfig {
         vibe_intermission_db: vibe_db,
         routing: parsed_routing,
         ..MixerConfig::default()
     };
     state.playback.reconfigure_audio(cleaned_dev.clone(), cfg)?;
+    state.playback.set_stage_gain_db(stage_gain_db);
+    state.playback.set_talkover(talkover_active);
 
     {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,7 +405,7 @@ pub fn dispatch_booth_action_cmd(
                     if tr.is_playing && tr.scene != StageScene::Performance {
                         tr.scene = StageScene::Performance;
                         tr.vibe_playing = false;
-                        start_stage_audio_for_item(&state, &store, &first, &tr);
+                        start_stage_audio_for_item(&state, &store, &first, &mut tr);
                     } else {
                         state.playback.set_stage_paused(!tr.is_playing);
                     }
@@ -427,6 +422,7 @@ pub fn dispatch_booth_action_cmd(
                             }
                             tr.scene = StageScene::CallToStage;
                             tr.is_playing = false;
+                            sync_transport_to_item(&mut tr, Some(&first));
                             state.playback.send_mixer_cmd(MixerCommand::CallToStage);
                         }
                         StageScene::CallToStage => {
@@ -440,7 +436,7 @@ pub fn dispatch_booth_action_cmd(
                             tr.scene = StageScene::Performance;
                             tr.is_playing = true;
                             tr.vibe_playing = false;
-                            start_stage_audio_for_item(&state, &store, &first, &tr);
+                            start_stage_audio_for_item(&state, &store, &first, &mut tr);
                         }
                         StageScene::Performance => {
                             tr.is_playing = !tr.is_playing;
@@ -458,6 +454,12 @@ pub fn dispatch_booth_action_cmd(
                     } else {
                         let _ = complete_item(&store, show.id, first.id, &disc, &brand);
                     }
+                    let next_head = list_active_queue(&store, show.id)
+                        .ok()
+                        .and_then(|q| q.into_iter().next());
+                    sync_transport_to_item(&mut tr, next_head.as_ref());
+                } else {
+                    sync_transport_to_item(&mut tr, None);
                 }
                 state.playback.stop_stage();
                 tr.scene = StageScene::Idle;
@@ -471,6 +473,10 @@ pub fn dispatch_booth_action_cmd(
                     } else {
                         let _ = defer_three(&mut store, show.id, first.id);
                     }
+                    let next_head = list_active_queue(&store, show.id)
+                        .ok()
+                        .and_then(|q| q.into_iter().next());
+                    sync_transport_to_item(&mut tr, next_head.as_ref());
                 }
                 state.playback.stop_stage();
                 tr.scene = StageScene::Idle;
@@ -483,9 +489,47 @@ pub fn dispatch_booth_action_cmd(
                     "left_mono" => "right_mono".to_string(),
                     _ => "stereo".to_string(),
                 };
+                if let Some((_, first)) = active_head {
+                    let _ = edit_queue_item(
+                        &store,
+                        first.id,
+                        QueueItemPatch {
+                            multiplex_mode: Some(tr.multiplex_mode.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
                 state
                     .playback
                     .set_multiplex(parse_multiplex(&tr.multiplex_mode));
+            }
+            BoothAction::RestartStage => {
+                state.playback.seek_stage_ms(0);
+                state.playback.set_stage_paused(false);
+                if tr.scene == StageScene::Performance {
+                    tr.is_playing = true;
+                }
+            }
+            BoothAction::StopStage => {
+                if let Some((show, first)) = active_head {
+                    if show.mode == ShowMode::Offline && first.status == "up_next" {
+                        let _ = stop_stage_item(&store, show.id, first.id);
+                    }
+                    let next_head = list_active_queue(&store, show.id)
+                        .ok()
+                        .and_then(|q| q.into_iter().next());
+                    sync_transport_to_item(&mut tr, next_head.as_ref());
+                } else {
+                    sync_transport_to_item(&mut tr, None);
+                }
+                state.playback.stop_stage();
+                tr.scene = StageScene::Idle;
+                tr.is_playing = false;
+                tr.vibe_playing = true;
+            }
+            BoothAction::ToggleTalkover => {
+                tr.talkover_active = !tr.talkover_active;
+                state.playback.set_talkover(tr.talkover_active);
             }
             BoothAction::VibeTogglePlayPause => {
                 tr.vibe_playing = !tr.vibe_playing;

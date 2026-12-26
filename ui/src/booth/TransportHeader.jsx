@@ -1,4 +1,5 @@
 import { useState } from 'preact/hooks'
+import { StageConfidenceMirror } from './StageConfidenceMirror.jsx'
 
 function formatTime(ms) {
   const totalSec = Math.max(0, Math.floor((ms ?? 0) / 1000))
@@ -11,9 +12,17 @@ export function TransportHeader({
   transport,
   activeSinger,
   stageProjection = null,
+  cdgFrameRgba = null,
+  displayStatus = null,
+  monitors = [],
   stageWindowOpen = false,
   audioDevices = [],
   onAction,
+  onRestartStage,
+  onStopStage,
+  onSetTalkover,
+  onSetStageGain,
+  onSelectMonitor,
   onToggleStageWindow,
   onSetTempo,
   onSeekStage,
@@ -28,12 +37,17 @@ export function TransportHeader({
   outboxPending,
   syncHealth = null,
 }) {
-  const [vibeOpen, setVibeOpen] = useState(false)
-  const [vibeDraft, setVibeDraft] = useState('')
+  const [bgPanelOpen, setBgPanelOpen] = useState(false)
+  const [bgFolderDraft, setBgFolderDraft] = useState('')
 
   const keyChange = activeSinger?.key_change ?? 0
   const keyLabel = keyChange > 0 ? `+${keyChange}` : `${keyChange}`
-  const tempoRatio = transport.tempo_ratio ?? 1.0
+  const tempoRatio = activeSinger?.tempo_ratio ?? transport.tempo_ratio ?? 1.0
+  const muxMode = activeSinger?.multiplex_mode ?? transport.multiplex_mode ?? 'stereo'
+  const selectedMonitorId =
+    displayStatus?.status === 'attached'
+      ? displayStatus.monitor?.id ?? ''
+      : displayStatus?.preferred_monitor_id ?? ''
   const defaultAudioDev = audioDevices.find((d) => d.is_default)
   const defaultAudioLabel = defaultAudioDev
     ? `Default (${defaultAudioDev.name})`
@@ -60,32 +74,32 @@ export function TransportHeader({
     onSeekStage(Math.round(frac * durationMs))
   }
 
-  const handleVibeSubmit = (e) => {
+  const handleBgFolderSubmit = (e) => {
     e.preventDefault()
-    if (!vibeDraft.trim()) return
-    onLoadVibeFolder(vibeDraft.trim())
-    setVibeDraft('')
-    setVibeOpen(false)
+    if (!bgFolderDraft.trim()) return
+    onLoadVibeFolder(bgFolderDraft.trim())
+    setBgFolderDraft('')
+    setBgPanelOpen(false)
   }
 
   return (
-    <header class="booth-transport sticker-card" aria-label="Transport and Vibe Controls">
+    <header class="booth-transport sticker-card" aria-label="Transport and BG Music Controls">
       <div class="transport-row">
         <div class="transport-brand">
-          <span class="brand-dot" aria-hidden="true" />
+          <StageConfidenceMirror projection={stageProjection} cdgFrameRgba={cdgFrameRgba} />
           <div>
             <h1 class="booth-title">MicUp.live Hoster</h1>
             <p class="booth-subtitle">
               {activeSinger
                 ? `${activeSinger.singer_name} — ${activeSinger.song_title}`
                 : transport.vibe_now_playing
-                  ? `Vibe: ${transport.vibe_now_playing}`
-                  : 'Intermission — Vibe Bus Ready'}
+                  ? `BG Music: ${transport.vibe_now_playing}`
+                  : 'Intermission — BG Music Ready'}
             </p>
           </div>
         </div>
 
-        <div class="transport-actions">
+        <div class="transport-actions" aria-label="Stage Media Controls">
           <button
             type="button"
             class="btn btn--accent"
@@ -96,8 +110,26 @@ export function TransportHeader({
               : transport.scene === 'call_to_stage'
                 ? 'Start Singer'
                 : transport.is_playing
-                  ? 'Pause Stage'
-                  : 'Resume Stage'}
+                  ? 'Pause'
+                  : 'Resume'}
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            title="Restart current song from 0:00"
+            disabled={transport.scene !== 'performance'}
+            onClick={() => onRestartStage?.()}
+          >
+            ↺ 0:00
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm btn--danger"
+            title="Stop stage playback and fade back to BG Music without completing"
+            disabled={transport.scene === 'idle'}
+            onClick={() => onStopStage?.()}
+          >
+            ■ Stop
           </button>
           <button
             type="button"
@@ -106,7 +138,16 @@ export function TransportHeader({
           >
             Complete &amp; Next
           </button>
-          <button type="button" class="btn" onClick={onOpenWalkup}>
+          <button
+            type="button"
+            class={transport.talkover_active ? 'btn btn--sm btn--accent' : 'btn btn--sm'}
+            aria-pressed={Boolean(transport.talkover_active)}
+            title="Duck music by -18 dB for booth announcements"
+            onClick={() => onSetTalkover?.(!transport.talkover_active)}
+          >
+            {transport.talkover_active ? 'Mic Duck: ON' : 'Mic Duck'}
+          </button>
+          <button type="button" class="btn btn--sm" onClick={onOpenWalkup}>
             + Walk-Up
           </button>
         </div>
@@ -167,24 +208,43 @@ export function TransportHeader({
             class="btn btn--sm"
             onClick={() => onAction('cycle_multiplex')}
           >
-            Mux: {transport.multiplex_mode}
+            Mux: {muxMode}
           </button>
         </div>
 
         <div class="transport-stage-vibe">
-          <div class="stage-confidence-pill" aria-label="Stage Display Confidence Preview">
-            <span class="mono-pill">
-              Stage: {stageProjection?.scene ?? transport.scene}
-              {stageProjection?.on_stage ? ` · ${stageProjection.on_stage.singer_name}` : ''}
-            </span>
-          </div>
+          <label class="monitor-select-wrap">
+            <span class="dsp-label">STAGE TV</span>
+            <select
+              class="field-select"
+              aria-label="Stage display monitor"
+              value={stageWindowOpen ? '__capture__' : selectedMonitorId}
+              onChange={(e) => {
+                const val = e.currentTarget.value
+                if (val === '__capture__') {
+                  onToggleStageWindow?.(true)
+                } else {
+                  if (stageWindowOpen) onToggleStageWindow?.(false)
+                  onSelectMonitor?.(val)
+                }
+              }}
+            >
+              <option value="">Auto Secondary</option>
+              {monitors.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} ({m.width}×{m.height}){m.is_primary ? ' · Primary' : ''}
+                </option>
+              ))}
+              <option value="__capture__">Capture Window (1280×720)</option>
+            </select>
+          </label>
           {onToggleStageWindow && (
             <button
               type="button"
               class={stageWindowOpen ? 'btn btn--sm btn--go' : 'btn btn--sm'}
               onClick={() => onToggleStageWindow(!stageWindowOpen)}
             >
-              {stageWindowOpen ? 'Hide Stage Window' : 'Open Stage Window'}
+              {stageWindowOpen ? 'Hide Stage' : 'Show Stage'}
             </button>
           )}
 
@@ -193,12 +253,12 @@ export function TransportHeader({
             class="btn btn--sm"
             onClick={() => onAction('vibe_toggle_play_pause')}
           >
-            Vibe: {transport.vibe_playing ? 'On' : 'Paused'}
+            BG Music: {transport.vibe_playing ? 'On' : 'Paused'}
           </button>
           <button
             type="button"
             class="btn btn--sm"
-            aria-label="Skip vibe track"
+            aria-label="Skip BG music track"
             onClick={() => onAction('vibe_skip_track')}
           >
             ⏭
@@ -206,9 +266,9 @@ export function TransportHeader({
           <button
             type="button"
             class="btn btn--sm"
-            onClick={() => setVibeOpen((v) => !v)}
+            onClick={() => setBgPanelOpen((v) => !v)}
           >
-            Audio &amp; Vibe
+            Audio &amp; BG Music
           </button>
 
           <button type="button" class="btn btn--sm" onClick={onOpenSync}>
@@ -225,32 +285,30 @@ export function TransportHeader({
         </div>
       </div>
 
-      {vibeOpen && (
+      {bgPanelOpen && (
         <div class="audio-vibe-panel">
-          <form class="inline-form" onSubmit={handleVibeSubmit}>
-            <label for="vibe-folder-input" class="sr-only">
-              Vibe intermission music folder path
+          <form class="inline-form" onSubmit={handleBgFolderSubmit}>
+            <label for="bg-folder-input" class="sr-only">
+              BG Music folder path
             </label>
             <input
-              id="vibe-folder-input"
+              id="bg-folder-input"
               class="field-input"
               type="text"
-              placeholder="/path/to/intermission-music-folder"
-              value={vibeDraft}
-              onInput={(e) => setVibeDraft(e.currentTarget.value)}
+              placeholder="/path/to/bg-music-folder"
+              value={bgFolderDraft}
+              onInput={(e) => setBgFolderDraft(e.currentTarget.value)}
             />
             {onPickFolder && (
               <button
                 type="button"
                 class="btn btn--sm"
                 onClick={async () => {
-                  const picked = await onPickFolder('Select Vibe Intermission Music Folder').catch(
-                    () => null
-                  )
+                  const picked = await onPickFolder('Select BG Music Folder').catch(() => null)
                   if (picked) {
-                    setVibeDraft(picked)
+                    setBgFolderDraft(picked)
                     onLoadVibeFolder(picked)
-                    setVibeOpen(false)
+                    setBgPanelOpen(false)
                   }
                 }}
               >
@@ -258,7 +316,7 @@ export function TransportHeader({
               </button>
             )}
             <button type="submit" class="btn btn--accent btn--sm">
-              Load Vibe Folder
+              Load BG Music Folder
             </button>
             <button
               type="button"
@@ -268,15 +326,27 @@ export function TransportHeader({
               Shuffle: {transport.vibe_shuffle ? 'On' : 'Off'}
             </button>
             <label class="dsp-group">
-              <span class="dsp-label">TRIM {Math.round(transport.vibe_intermission_db ?? -6)}dB</span>
+              <span class="dsp-label">BG TRIM {Math.round(transport.vibe_intermission_db ?? -6)}dB</span>
               <input
                 type="range"
                 min="-30"
                 max="0"
                 step="1"
-                aria-label="Vibe intermission volume trim dB"
+                aria-label="BG Music intermission volume trim dB"
                 value={transport.vibe_intermission_db ?? -6}
                 onInput={(e) => onSetVibeTrim?.(Number(e.currentTarget.value))}
+              />
+            </label>
+            <label class="dsp-group">
+              <span class="dsp-label">STAGE VOL {Math.round(transport.stage_gain_db ?? 0)}dB</span>
+              <input
+                type="range"
+                min="-30"
+                max="6"
+                step="1"
+                aria-label="Stage Bus volume trim dB"
+                value={transport.stage_gain_db ?? 0}
+                onInput={(e) => onSetStageGain?.(Number(e.currentTarget.value))}
               />
             </label>
           </form>
@@ -314,7 +384,7 @@ export function TransportHeader({
                 }
               >
                 <option value="unified_stereo">Single Stereo (Ch 1/2)</option>
-                <option value="split_four_channel">Dual-Bus Split (Stage 1/2 · Vibe 3/4)</option>
+                <option value="split_four_channel">Dual-Bus Split (Stage 1/2 · BG/Cue 3/4)</option>
               </select>
             </label>
           </div>

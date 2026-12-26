@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'preact/hooks'
 import { isImeComposing } from '../shared/shortcuts.js'
+import {
+  computeWaitTimesMs,
+  formatDurationMs,
+  formatWaitLabel,
+  getTrackStatus,
+} from './queueHelpers.js'
 
 export function QueuePane({
   show,
@@ -7,6 +13,8 @@ export function QueuePane({
   queue,
   history,
   conflict,
+  queueTrackMeta = {},
+  activePtsMs = 0,
   onCreateOfflineShow,
   onEditItem,
   onListTrackVersions,
@@ -18,6 +26,8 @@ export function QueuePane({
   onUpdateAnnouncement,
   onTriageStaging,
   onCallToStage,
+  onPreviewItem,
+  onStartLinkTrack,
   onDeferThree,
   onStepItemKey,
   onMoveItem,
@@ -37,7 +47,10 @@ export function QueuePane({
   const [editDraft, setEditDraft] = useState({ singer_name: '', song_title: '', song_artist: '', notes: '' })
   const [versionMenuId, setVersionMenuId] = useState(null)
   const [versionOptions, setVersionOptions] = useState([])
+  const [expandedRowId, setExpandedRowId] = useState(null)
   const [dragIdx, setDragIdx] = useState(null)
+
+  const waitTimesMs = computeWaitTimesMs(queue, queueTrackMeta, activePtsMs)
 
   useEffect(() => {
     setAnnouncementDraft(show?.announcement ?? '')
@@ -254,8 +267,11 @@ export function QueuePane({
                 const isUpNext = item.status === 'up_next'
                 const stageLocked = idx < 3
                 const keyBadge = item.key_change > 0 ? `+${item.key_change}` : `${item.key_change}`
+                const trackStatus = getTrackStatus(item, queueTrackMeta)
+                const meta = queueTrackMeta[item.id] ?? queueTrackMeta[String(item.id)]
                 const isEditing = editingId === item.id
                 const isPickingVersion = versionMenuId === item.id
+                const isRowExpanded = expandedRowId === item.id
                 return (
                   <li
                     key={item.id}
@@ -281,9 +297,25 @@ export function QueuePane({
                         {!isUpNext && stageLocked && (
                           <span class="status-chip status-chip--lock">LOCKED</span>
                         )}
+                        {trackStatus === 'missing' && (
+                          <span class="status-chip status-chip--warn">NO LOCAL FILE</span>
+                        )}
+                        {trackStatus === 'unavailable' && (
+                          <span class="status-chip status-chip--warn">UNAVAILABLE</span>
+                        )}
                         {item.key_change !== 0 && (
                           <span class="mono-pill">Key {keyBadge}</span>
                         )}
+                        {item.tempo_ratio && Math.abs(item.tempo_ratio - 1.0) > 0.005 && (
+                          <span class="mono-pill">{Number(item.tempo_ratio).toFixed(2)}x</span>
+                        )}
+                        {item.multiplex_mode && item.multiplex_mode !== 'stereo' && (
+                          <span class="mono-pill">{item.multiplex_mode}</span>
+                        )}
+                        <span class="pane-meta">
+                          {meta?.duration_ms ? `${formatDurationMs(meta.duration_ms)} · ` : ''}
+                          {idx === 0 && isUpNext ? 'Now' : formatWaitLabel(waitTimesMs[idx])}
+                        </span>
                       </div>
                       <p class="song-line">
                         {item.song_title} — <span class="muted">{item.song_artist}</span>
@@ -374,50 +406,23 @@ export function QueuePane({
                       >
                         Call
                       </button>
-                      {onEditItem && (
+                      {(trackStatus === 'missing' || trackStatus === 'unavailable') &&
+                        onStartLinkTrack && (
+                          <button
+                            type="button"
+                            class="btn btn--sm btn--accent"
+                            onClick={() => onStartLinkTrack(item)}
+                          >
+                            Link Track
+                          </button>
+                        )}
+                      {trackStatus === 'ready' && onPreviewItem && (
                         <button
                           type="button"
                           class="btn btn--sm"
-                          onClick={() => {
-                            if (isEditing) {
-                              setEditingId(null)
-                            } else {
-                              setEditingId(item.id)
-                              setEditDraft({
-                                singer_name: item.singer_name,
-                                song_title: item.song_title,
-                                song_artist: item.song_artist,
-                                notes: item.notes ?? '',
-                              })
-                            }
-                          }}
+                          onClick={() => onPreviewItem(item.id)}
                         >
-                          Edit
-                        </button>
-                      )}
-                      {onListTrackVersions && (
-                        <button
-                          type="button"
-                          class="btn btn--sm"
-                          onClick={async () => {
-                            if (isPickingVersion) {
-                              setVersionMenuId(null)
-                              return
-                            }
-                            try {
-                              const opts = await onListTrackVersions(
-                                item.song_title,
-                                item.song_artist
-                              )
-                              setVersionOptions(Array.isArray(opts) ? opts : [])
-                              setVersionMenuId(item.id)
-                            } catch {
-                              setVersionOptions([])
-                              setVersionMenuId(item.id)
-                            }
-                          }}
-                        >
-                          Ver
+                          Preview
                         </button>
                       )}
                       {item.video_url && (
@@ -434,7 +439,7 @@ export function QueuePane({
                             class="btn btn--sm"
                             onClick={() => onFinishExternalVideo(item.id)}
                           >
-                            Complete &amp; Vibe
+                            Complete &amp; BG Music
                           </button>
                         </>
                       )}
@@ -464,29 +469,88 @@ export function QueuePane({
                       <button
                         type="button"
                         class="btn btn--sm"
-                        aria-label={`Move ${item.singer_name} up`}
-                        disabled={idx === 0}
-                        onClick={() => onMoveItem(idx, -1)}
+                        aria-expanded={isRowExpanded}
+                        aria-label={`More actions for ${item.singer_name}`}
+                        onClick={() => setExpandedRowId(isRowExpanded ? null : item.id)}
                       >
-                        ↑
+                        {isRowExpanded ? 'Less ▴' : '⋯'}
                       </button>
-                      <button
-                        type="button"
-                        class="btn btn--sm"
-                        aria-label={`Move ${item.singer_name} down`}
-                        disabled={idx === queue.length - 1}
-                        onClick={() => onMoveItem(idx, 1)}
-                      >
-                        ↓
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn--sm btn--danger"
-                        aria-label={`Remove ${item.singer_name}`}
-                        onClick={() => onRemoveItem(item.id)}
-                      >
-                        ×
-                      </button>
+                      {isRowExpanded && (
+                        <>
+                          {onEditItem && (
+                            <button
+                              type="button"
+                              class="btn btn--sm"
+                              onClick={() => {
+                                if (isEditing) {
+                                  setEditingId(null)
+                                } else {
+                                  setEditingId(item.id)
+                                  setEditDraft({
+                                    singer_name: item.singer_name,
+                                    song_title: item.song_title,
+                                    song_artist: item.song_artist,
+                                    notes: item.notes ?? '',
+                                  })
+                                }
+                              }}
+                            >
+                              Edit
+                            </button>
+                          )}
+                          {onListTrackVersions && (
+                            <button
+                              type="button"
+                              class="btn btn--sm"
+                              onClick={async () => {
+                                if (isPickingVersion) {
+                                  setVersionMenuId(null)
+                                  return
+                                }
+                                try {
+                                  const opts = await onListTrackVersions(
+                                    item.song_title,
+                                    item.song_artist
+                                  )
+                                  setVersionOptions(Array.isArray(opts) ? opts : [])
+                                  setVersionMenuId(item.id)
+                                } catch {
+                                  setVersionOptions([])
+                                  setVersionMenuId(item.id)
+                                }
+                              }}
+                            >
+                              Ver
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            class="btn btn--sm"
+                            aria-label={`Move ${item.singer_name} up`}
+                            disabled={idx === 0}
+                            onClick={() => onMoveItem(idx, -1)}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn--sm"
+                            aria-label={`Move ${item.singer_name} down`}
+                            disabled={idx === queue.length - 1}
+                            onClick={() => onMoveItem(idx, 1)}
+                          >
+                            ↓
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn--sm btn--danger"
+                            aria-label={`Remove ${item.singer_name}`}
+                            onClick={() => onRemoveItem(item.id)}
+                          >
+                            ×
+                          </button>
+                        </>
+                      )}
                     </div>
                   </li>
                 )

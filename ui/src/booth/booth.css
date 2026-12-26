@@ -1,9 +1,9 @@
 /* Booth Console — Dark Sticker Energy (100% design tokens, zero hardcoded colors) */
 
 .booth-shell {
-  display: grid;
-  grid-template-rows: auto 1fr;
-  gap: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
   height: 100vh;
   padding: var(--space-4);
   background-color: var(--color-bg);
@@ -142,6 +142,7 @@
 }
 
 .booth-columns {
+  flex: 1;
   display: grid;
   grid-template-columns: 1.2fr 1fr;
   gap: var(--space-4);

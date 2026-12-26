@@ -64,7 +64,7 @@ pub struct ShowRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueItem {
     pub id: i64,
     pub show_id: i64,
@@ -77,6 +77,8 @@ pub struct QueueItem {
     pub is_write_in: bool,
     pub video_url: String,
     pub key_change: i8,
+    pub tempo_ratio: f32,
+    pub multiplex_mode: String,
     pub notes: String,
     pub decline_reason: String,
     pub played_disc: String,
@@ -109,10 +111,12 @@ pub struct QueueItemPatch {
     pub song_title: Option<String>,
     pub song_artist: Option<String>,
     pub key_change: Option<i8>,
+    pub tempo_ratio: Option<f32>,
+    pub multiplex_mode: Option<String>,
     pub notes: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveredSession {
     pub active_show: Option<ShowRecord>,
     pub active_queue: Vec<QueueItem>,
@@ -170,6 +174,14 @@ pub(crate) fn map_show_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShowReco
 }
 
 pub(crate) fn map_queue_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
+    let raw_tempo: f64 = row.get(22)?;
+    let tempo_ratio = if raw_tempo.is_finite() {
+        (raw_tempo as f32).clamp(0.80, 1.20)
+    } else {
+        1.0
+    };
+    let raw_mux: String = row.get(23)?;
+    let multiplex_mode = normalize_multiplex_mode(&raw_mux).to_string();
     Ok(QueueItem {
         id: row.get(0)?,
         show_id: row.get(1)?,
@@ -182,6 +194,8 @@ pub(crate) fn map_queue_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Qu
         is_write_in: row.get::<_, i64>(8)? != 0,
         video_url: row.get(9)?,
         key_change: row.get::<_, i64>(10)?.clamp(-6, 6) as i8,
+        tempo_ratio,
+        multiplex_mode,
         notes: row.get(11)?,
         decline_reason: row.get(12)?,
         played_disc: row.get(13)?,
@@ -194,4 +208,13 @@ pub(crate) fn map_queue_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Qu
         updated_at: row.get(20)?,
         performed_at: row.get(21)?,
     })
+}
+
+#[must_use]
+pub fn normalize_multiplex_mode(mode: &str) -> &'static str {
+    match mode.trim() {
+        "left_mono" => "left_mono",
+        "right_mono" => "right_mono",
+        _ => "stereo",
+    }
 }

@@ -52,45 +52,7 @@ pub fn build_client() -> Result<MicupClient, String> {
 }
 
 pub fn list_staging_items(store: &Store, show_id: i64) -> Vec<QueueItem> {
-    let Ok(mut stmt) = store.conn().prepare(
-        "SELECT id, show_id, cloud_request_id, singer_name, track_id, song_id,
-                song_title, song_artist, is_write_in, video_url, key_change,
-                notes, decline_reason, played_disc, played_brand, status,
-                local_rank, round, singer_turn, created_at, updated_at, performed_at
-         FROM queue_items WHERE show_id = ?1 AND status = 'pending'
-         ORDER BY id ASC",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([show_id], |row| {
-        Ok(QueueItem {
-            id: row.get(0)?,
-            show_id: row.get(1)?,
-            cloud_request_id: row.get(2)?,
-            singer_name: row.get(3)?,
-            track_id: row.get(4)?,
-            song_id: row.get(5)?,
-            song_title: row.get(6)?,
-            song_artist: row.get(7)?,
-            is_write_in: row.get::<_, i64>(8)? != 0,
-            video_url: row.get(9)?,
-            key_change: row.get::<_, i64>(10)? as i8,
-            notes: row.get(11)?,
-            decline_reason: row.get(12)?,
-            played_disc: row.get(13)?,
-            played_brand: row.get(14)?,
-            status: row.get(15)?,
-            local_rank: row.get(16)?,
-            round: row.get(17)?,
-            singer_turn: row.get(18)?,
-            created_at: row.get(19)?,
-            updated_at: row.get(20)?,
-            performed_at: row.get(21)?,
-        })
-    }) else {
-        return Vec::new();
-    };
-    rows.flatten().collect()
+    hoster_core::queue::list_staging_queue(store, show_id).unwrap_or_default()
 }
 
 /// Inspects `sync_outbox` for any paused 409 conflict requiring explicit host choice.

@@ -13,11 +13,14 @@ use hoster_core::queue::{
 };
 use hoster_core::stage::{DisplayStatus, StageProjection, StageScene};
 use hoster_core::store::{LibraryRoot, Store, TrackRecord};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::cloud::{ConflictNotice, find_active_conflict, list_staging_items};
-use crate::playback::StageCueOverview;
+use crate::playback::PreviewStateDto;
+use crate::preview_commands::{QueueTrackMeta, build_queue_track_meta, sync_transport_to_item};
+pub use crate::preview_commands::{TransportState, WalkupRequestDto};
 use crate::{ShellState, keyring};
 
 pub fn require_booth(window: &WebviewWindow) -> Result<(), String> {
@@ -40,59 +43,12 @@ pub struct BoothSnapshot {
     pub library_roots: Vec<LibraryRoot>,
     pub brand_preferences: Vec<String>,
     pub transport: TransportState,
+    pub preview: PreviewStateDto,
+    pub queue_track_meta: HashMap<i64, QueueTrackMeta>,
     pub outbox_pending: usize,
     pub active_conflict: Option<ConflictNotice>,
     pub linked_songbook: Option<crate::cloud_extra::LinkedSongbook>,
     pub available_track_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransportState {
-    pub scene: StageScene,
-    pub is_playing: bool,
-    pub tempo_ratio: f32,
-    pub multiplex_mode: String,
-    pub vibe_playing: bool,
-    pub vibe_shuffle: bool,
-    pub vibe_intermission_db: f32,
-    pub audio_device: Option<String>,
-    pub audio_routing: String,
-    pub audio_pts_ms: u64,
-    pub duration_ms: u64,
-    pub vibe_now_playing: Option<String>,
-    pub cue: StageCueOverview,
-}
-
-impl Default for TransportState {
-    fn default() -> Self {
-        Self {
-            scene: StageScene::Idle,
-            is_playing: false,
-            tempo_ratio: 1.0,
-            multiplex_mode: "stereo".to_string(),
-            vibe_playing: true,
-            vibe_shuffle: true,
-            vibe_intermission_db: -6.0,
-            audio_device: None,
-            audio_routing: "unified_stereo".to_string(),
-            audio_pts_ms: 0,
-            duration_ms: 0,
-            vibe_now_playing: None,
-            cue: StageCueOverview::default(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WalkupRequestDto {
-    pub show_id: i64,
-    pub singer_name: String,
-    pub track_id: Option<i64>,
-    pub song_id: Option<String>,
-    pub song_title: String,
-    pub song_artist: String,
-    pub key_change: Option<i8>,
-    pub notes: Option<String>,
 }
 
 pub fn find_track_for_item(store: &Store, item: &QueueItem) -> Option<TrackRecord> {
@@ -182,10 +138,9 @@ pub fn get_booth_snapshot(
     let library_roots = store.list_library_roots().map_err(|e| e.to_string())?;
     let brand_preferences = store.list_brand_preferences().map_err(|e| e.to_string())?;
     let linked_songbook = crate::cloud_extra::load_linked_songbook(&store);
-    let available_track_count = store
-        .list_tracks()
-        .map(|ts| ts.into_iter().filter(|t| t.is_available).count())
-        .unwrap_or(0);
+    let all_tracks = store.list_tracks().unwrap_or_default();
+    let available_track_count = all_tracks.iter().filter(|t| t.is_available).count();
+    let queue_track_meta = build_queue_track_meta(&recovered.active_queue, &all_tracks);
     let display_status = state
         .display_manager
         .lock()
@@ -213,6 +168,8 @@ pub fn get_booth_snapshot(
         library_roots,
         brand_preferences,
         transport,
+        preview: state.playback.preview_state(),
+        queue_track_meta,
         outbox_pending,
         active_conflict,
         linked_songbook,
@@ -311,11 +268,25 @@ pub fn add_walkup_cmd(
     let item = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let show = get_show(&store, req.show_id).map_err(|e| e.to_string())?;
-        if show.mode == ShowMode::Connected {
+        let created = if show.mode == ShowMode::Connected {
             connected_add_walkup_after_stage_lock(&mut store, req.show_id, input)
                 .map_err(|e| e.to_string())?
         } else {
             add_walkup(&mut store, req.show_id, input).map_err(|e| e.to_string())?
+        };
+        if req.tempo_ratio.is_some() || req.multiplex_mode.is_some() {
+            edit_queue_item(
+                &store,
+                created.id,
+                QueueItemPatch {
+                    tempo_ratio: req.tempo_ratio,
+                    multiplex_mode: req.multiplex_mode,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            created
         }
     };
     let _ = build_and_emit_projection(&app, &state);
@@ -349,6 +320,7 @@ pub fn call_to_stage_cmd(
         }
         tr.scene = StageScene::CallToStage;
         tr.is_playing = false;
+        sync_transport_to_item(&mut tr, Some(&item));
     }
     state.playback.send_mixer_cmd(MixerCommand::CallToStage);
     let _ = build_and_emit_projection(&app, &state);
@@ -382,10 +354,17 @@ pub fn complete_item_cmd(
     };
     state.playback.stop_stage();
     {
+        let next_head = {
+            let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            list_active_queue(&store, show_id)
+                .ok()
+                .and_then(|q| q.into_iter().next())
+        };
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
         tr.scene = StageScene::Idle;
         tr.is_playing = false;
         tr.vibe_playing = true;
+        sync_transport_to_item(&mut tr, next_head.as_ref());
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(item)
@@ -420,6 +399,7 @@ pub fn defer_three_cmd(
         tr.scene = StageScene::Idle;
         tr.is_playing = false;
         tr.vibe_playing = true;
+        sync_transport_to_item(&mut tr, queue.first());
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(queue)
@@ -472,7 +452,7 @@ pub fn remove_queue_item_cmd(
     item_id: i64,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    let was_on_stage = {
+    let (was_on_stage, next_head) = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let item = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
         let was_on_stage = item.status == "up_next";
@@ -482,7 +462,10 @@ pub fn remove_queue_item_cmd(
         } else {
             remove_queue_item(&store, item_id).map_err(|e| e.to_string())?;
         }
-        was_on_stage
+        let next_head = list_active_queue(&store, show.id)
+            .ok()
+            .and_then(|q| q.into_iter().next());
+        (was_on_stage, next_head)
     };
     if was_on_stage {
         state.playback.stop_stage();
@@ -490,6 +473,7 @@ pub fn remove_queue_item_cmd(
         tr.scene = StageScene::Idle;
         tr.is_playing = false;
         tr.vibe_playing = true;
+        sync_transport_to_item(&mut tr, next_head.as_ref());
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(())
@@ -569,7 +553,7 @@ pub fn requeue_from_history_cmd(
         let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
         if show.mode == ShowMode::Connected {
             let hist = get_queue_item(&store, history_item_id).map_err(|e| e.to_string())?;
-            connected_add_walkup_after_stage_lock(
+            let created = connected_add_walkup_after_stage_lock(
                 &mut store,
                 show_id,
                 WalkupInput {
@@ -580,6 +564,16 @@ pub fn requeue_from_history_cmd(
                     song_artist: hist.song_artist,
                     key_change: hist.key_change,
                     notes: hist.notes,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            edit_queue_item(
+                &store,
+                created.id,
+                QueueItemPatch {
+                    tempo_ratio: Some(hist.tempo_ratio),
+                    multiplex_mode: Some(hist.multiplex_mode),
+                    ..Default::default()
                 },
             )
             .map_err(|e| e.to_string())?

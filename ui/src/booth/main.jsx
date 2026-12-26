@@ -1,60 +1,36 @@
 import { render } from 'preact'
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
-import { listen } from '@tauri-apps/api/event'
 import '../styles/tokens.css'
 import '../styles/base.css'
 import './booth.css'
 import { loadCustomizationProfile, profileSignal } from '../shared/profile.js'
 import { buildShortcutMap, matchKeyboardEvent } from '../shared/shortcuts.js'
 import { TransportHeader } from './TransportHeader.jsx'
+import { PreviewDeck } from './PreviewDeck.jsx'
 import { QueuePane } from './QueuePane.jsx'
 import { LibraryPane } from './LibraryPane.jsx'
 import { SyncDialog, WalkupDialog } from './BoothModals.jsx'
-
-async function invokeTauri(cmd, args = {}) {
-  const internals = window.__TAURI_INTERNALS__
-  if (!internals || typeof internals.invoke !== 'function') {
-    return null
-  }
-  return internals.invoke(cmd, args)
-}
+import {
+  INITIAL_SNAPSHOT,
+  buildSyncDialogHandlers,
+  invokeTauri,
+  subscribeBoothEvents,
+} from './ipc.js'
+import { collectTonightSingers } from './queueHelpers.js'
 
 export function BoothApp() {
   const searchInputRef = useRef(null)
   const handleActionRef = useRef(null)
-  const [snapshot, setSnapshot] = useState({
-    active_show: null,
-    staging_queue: [],
-    active_queue: [],
-    history: [],
-    display_status: { status: 'detached', preferred_monitor_id: null },
-    pat_configured: false,
-    library_roots: [],
-    brand_preferences: [],
-    outbox_pending: 0,
-    active_conflict: null,
-    transport: {
-      scene: 'idle',
-      is_playing: false,
-      tempo_ratio: 1.0,
-      multiplex_mode: 'stereo',
-      vibe_playing: true,
-      vibe_shuffle: true,
-      vibe_intermission_db: -6.0,
-      audio_device: null,
-      audio_routing: 'unified_stereo',
-      audio_pts_ms: 0,
-      duration_ms: 0,
-      vibe_now_playing: null,
-      cue: { lead_in_ms: 0, tail_out_ms: 0, waveform_peaks: [] },
-    },
-  })
+  const [snapshot, setSnapshot] = useState(INITIAL_SNAPSHOT)
   const [stageWindowOpen, setStageWindowOpen] = useState(false)
+  const [cdgFrameRgba, setCdgFrameRgba] = useState(null)
+  const [monitors, setMonitors] = useState([])
   const [audioDevices, setAudioDevices] = useState([])
   const [scanProgress, setScanProgress] = useState(null)
   const [syncHealth, setSyncHealth] = useState({ status: 'online', message: '' })
   const [query, setQuery] = useState('')
   const [results, setResults] = useState([])
+  const [linkingItem, setLinkingItem] = useState(null)
   const [walkupOpen, setWalkupOpen] = useState(false)
   const [walkupTrack, setWalkupTrack] = useState(null)
   const [syncOpen, setSyncOpen] = useState(false)
@@ -65,10 +41,14 @@ export function BoothApp() {
   }
 
   const refresh = async () => {
-    const snap = await invokeTauri('get_booth_snapshot')
+    const [snap, devs, mons] = await Promise.all([
+      invokeTauri('get_booth_snapshot'),
+      invokeTauri('list_audio_devices_cmd'),
+      invokeTauri('list_stage_monitors'),
+    ])
     if (snap) setSnapshot(snap)
-    const devs = await invokeTauri('list_audio_devices_cmd')
     if (Array.isArray(devs)) setAudioDevices(devs)
+    if (Array.isArray(mons)) setMonitors(mons)
   }
 
   const runIpc = async (fn) => {
@@ -99,29 +79,14 @@ export function BoothApp() {
     loadCustomizationProfile().catch(reportError)
     refresh().catch(reportError)
 
-    if (!window.__TAURI_INTERNALS__) return undefined
-    let disposed = false
-    const cleanups = []
-
-    Promise.all([
-      listen('booth:action', (event) => {
-        if (event?.payload) {
-          runIpc(() => handleActionRef.current?.(event.payload))
-        }
-      }),
-      listen('stage:window-visibility', (event) => {
-        if (typeof event?.payload === 'boolean') {
-          setStageWindowOpen(event.payload)
-        }
-      }),
-      listen('stage:projection', (event) => {
-        if (event?.payload) {
-          setSnapshot((prev) => ({ ...prev, stage_projection: event.payload }))
-        }
-      }),
-      listen('playback:tick', (event) => {
-        const tick = event?.payload
-        if (!tick) return
+    return subscribeBoothEvents({
+      onAction: (action) => runIpc(() => handleActionRef.current?.(action)),
+      onStageWindowVisibility: setStageWindowOpen,
+      onStageProjection: (p) => setSnapshot((prev) => ({ ...prev, stage_projection: p })),
+      onCdgFrame: setCdgFrameRgba,
+      onDisplayStatus: (d) => setSnapshot((prev) => ({ ...prev, display_status: d })),
+      onPreviewTick: (pv) => setSnapshot((prev) => ({ ...prev, preview: pv })),
+      onPlaybackTick: (tick) =>
         setSnapshot((prev) => ({
           ...prev,
           transport: {
@@ -132,47 +97,18 @@ export function BoothApp() {
             vibe_now_playing: tick.vibe_now_playing ?? null,
             cue: tick.cue ?? prev.transport.cue,
           },
-        }))
-      }),
-      listen('playback:error', (event) => {
-        if (event?.payload) {
-          reportError(event.payload)
-        }
+        })),
+      onPlaybackError: (msg) => {
+        if (msg) reportError(msg)
         refresh().catch(reportError)
-      }),
-      listen('playback:eof', () => {
-        runIpc(() => handleActionRef.current?.('complete_and_next'))
-      }),
-      listen('booth:snapshot-updated', () => {
-        refresh().catch(reportError)
-      }),
-      listen('booth:conflict', (event) => {
-        if (event?.payload) {
-          setSnapshot((prev) => ({ ...prev, active_conflict: event.payload }))
-        }
-      }),
-      listen('library:scan-progress', (event) => {
-        const p = event?.payload
-        if (!p) return
-        setScanProgress(p.phase === 'done' ? null : p)
-      }),
-      listen('booth:sync-health', (event) => {
-        if (event?.payload) setSyncHealth(event.payload)
-      }),
-    ])
-      .then((unsubs) => {
-        if (disposed) {
-          unsubs.forEach((u) => u())
-        } else {
-          cleanups.push(...unsubs)
-        }
-      })
-      .catch(reportError)
-
-    return () => {
-      disposed = true
-      cleanups.forEach((u) => u())
-    }
+      },
+      onPlaybackEof: () => runIpc(() => handleActionRef.current?.('complete_and_next')),
+      onSnapshotUpdated: () => refresh().catch(reportError),
+      onConflict: (c) => setSnapshot((prev) => ({ ...prev, active_conflict: c })),
+      onScanProgress: (p) => setScanProgress(p.phase === 'done' ? null : p),
+      onSyncHealth: setSyncHealth,
+      onError: reportError,
+    })
   }, [])
 
   useEffect(() => {
@@ -236,18 +172,60 @@ export function BoothApp() {
     await refresh()
   }
 
+  const tonightSingers = useMemo(
+    () => collectTonightSingers(snapshot.active_queue, snapshot.history, snapshot.staging_queue),
+    [snapshot.active_queue, snapshot.history, snapshot.staging_queue]
+  )
+
   return (
     <main class="booth-shell">
       <TransportHeader
         transport={snapshot.transport}
         activeSinger={snapshot.active_queue[0] ?? null}
         stageProjection={snapshot.stage_projection}
+        cdgFrameRgba={cdgFrameRgba}
+        displayStatus={snapshot.display_status}
+        monitors={monitors}
         stageWindowOpen={stageWindowOpen}
         audioDevices={audioDevices}
         patConfigured={snapshot.pat_configured}
         outboxPending={snapshot.outbox_pending}
         syncHealth={syncHealth}
         onAction={(a) => runIpc(() => handleAction(a))}
+        onRestartStage={() =>
+          runIpc(async () => {
+            await invokeTauri('restart_stage_cmd')
+            await refresh()
+          })
+        }
+        onStopStage={() =>
+          runIpc(async () => {
+            await invokeTauri('stop_stage_cmd')
+            await refresh()
+          })
+        }
+        onSetTalkover={(active) =>
+          runIpc(async () => {
+            await invokeTauri('set_talkover_cmd', { active })
+            await refresh()
+          })
+        }
+        onSetStageGain={(db) =>
+          runIpc(async () => {
+            await invokeTauri('set_stage_gain_cmd', { db })
+            await refresh()
+          })
+        }
+        onSelectMonitor={(monitorId) =>
+          runIpc(async () => {
+            if (!monitorId) {
+              await invokeTauri('clear_stage_monitor_cmd')
+            } else {
+              await invokeTauri('assign_stage_monitor', { monitorId })
+            }
+            await refresh()
+          })
+        }
         onToggleStageWindow={(open) =>
           runIpc(async () => {
             setStageWindowOpen(open)
@@ -310,6 +288,43 @@ export function BoothApp() {
         </div>
       )}
 
+      <PreviewDeck
+        preview={snapshot.preview}
+        audioRouting={snapshot.transport?.audio_routing}
+        onTogglePause={(paused) =>
+          runIpc(() => invokeTauri('preview_set_paused_cmd', { paused }))
+        }
+        onSetDsp={(patch) =>
+          runIpc(() =>
+            invokeTauri('preview_set_dsp_cmd', {
+              keyChange: patch.key_change ?? null,
+              tempoRatio: patch.tempo_ratio ?? null,
+              multiplexMode: patch.multiplex_mode ?? null,
+            })
+          )
+        }
+        onSeek={(targetMs) => runIpc(() => invokeTauri('preview_seek_cmd', { targetMs }))}
+        onStop={() => runIpc(() => invokeTauri('preview_stop_cmd'))}
+        onApplyToQueueItem={(itemId) =>
+          runIpc(async () => {
+            await invokeTauri('preview_apply_to_queue_item_cmd', { itemId })
+            await refresh()
+          })
+        }
+        onQueueWithSettings={(pv) => {
+          setWalkupTrack({
+            title: pv.title,
+            artist: pv.artist,
+            track_id: pv.track_id,
+            song_id: '',
+            key_change: pv.key_change,
+            tempo_ratio: pv.tempo_ratio,
+            multiplex_mode: pv.multiplex_mode,
+          })
+          setWalkupOpen(true)
+        }}
+      />
+
       <div class="booth-columns">
         <QueuePane
           show={snapshot.active_show}
@@ -317,6 +332,17 @@ export function BoothApp() {
           queue={snapshot.active_queue}
           history={snapshot.history}
           conflict={snapshot.active_conflict}
+          queueTrackMeta={snapshot.queue_track_meta ?? {}}
+          activePtsMs={snapshot.transport?.audio_pts_ms ?? 0}
+          onPreviewItem={(itemId) =>
+            runIpc(() => invokeTauri('preview_load_queue_item_cmd', { itemId }))
+          }
+          onStartLinkTrack={(item) => {
+            setLinkingItem(item)
+            const q = `${item.song_title} ${item.song_artist}`.trim()
+            runIpc(() => handleQueryChange(q))
+            searchInputRef.current?.focus()
+          }}
           onCreateOfflineShow={(name, venue) => runIpc(() => handleCreateOfflineShow(name, venue))}
           onEditItem={(patch) =>
             runIpc(async () => {
@@ -470,6 +496,18 @@ export function BoothApp() {
           linkedSongbook={snapshot.linked_songbook ?? null}
           availableTrackCount={snapshot.available_track_count ?? 0}
           scanProgress={scanProgress}
+          linkingItem={linkingItem}
+          onCancelLinking={() => setLinkingItem(null)}
+          onLinkTrack={(itemId, trackId) =>
+            runIpc(async () => {
+              await invokeTauri('swap_queue_item_version_cmd', { itemId, trackId })
+              setLinkingItem(null)
+              await refresh()
+            })
+          }
+          onPreviewTrack={(trackId) =>
+            runIpc(() => invokeTauri('preview_load_track_cmd', { trackId }))
+          }
           onOpenSync={() => setSyncOpen(true)}
           onQuickSyncSongbook={(songbookId, songbookName) =>
             runIpc(async () => {
@@ -522,6 +560,7 @@ export function BoothApp() {
       <WalkupDialog
         open={walkupOpen}
         initialTrack={walkupTrack}
+        tonightSingers={tonightSingers}
         onClose={() => setWalkupOpen(false)}
         onSubmit={(req) => runIpc(() => handleWalkupSubmit(req))}
       />
@@ -531,54 +570,7 @@ export function BoothApp() {
         patConfigured={snapshot.pat_configured}
         linkedSongbook={snapshot.linked_songbook ?? null}
         onClose={() => setSyncOpen(false)}
-        onSavePat={async (pat) => {
-          await invokeTauri('save_pat', { pat })
-          setSyncHealth({ status: 'online', message: '' })
-          await refresh()
-        }}
-        onValidatePat={() => invokeTauri('validate_pat_cmd')}
-        onClearPat={() =>
-          runIpc(async () => {
-            await invokeTauri('clear_pat')
-            await refresh()
-          })
-        }
-        onListEvents={() => invokeTauri('list_cloud_events_cmd')}
-        onAttachEvent={async (event) => {
-          await invokeTauri('attach_cloud_event_cmd', { event })
-          await refresh()
-        }}
-        onCreateEvent={async (name, venueName, songbookId) => {
-          await invokeTauri('create_cloud_event_cmd', { name, venueName, songbookId })
-          await refresh()
-        }}
-        onListSongbooks={() => invokeTauri('list_cloud_songbooks_cmd')}
-        onLinkSongbook={async (songbookId, songbookName) => {
-          await invokeTauri('link_songbook_cmd', { songbookId, songbookName })
-          await refresh()
-        }}
-        onUnlinkSongbook={async () => {
-          await invokeTauri('unlink_songbook_cmd')
-          await refresh()
-        }}
-        onSyncSongbook={async (songbookId, songbookName, pruneMissing) => {
-          const res = await invokeTauri('sync_songbook_upload_cmd', {
-            songbookId,
-            songbookName,
-            pruneMissing,
-          })
-          await refresh()
-          return res
-        }}
-        onPullSongbook={async (songbookId, remotePrefix, localPrefix) => {
-          const res = await invokeTauri('pull_songbook_cmd', {
-            songbookId,
-            remotePrefix,
-            localPrefix,
-          })
-          await refresh()
-          return res
-        }}
+        {...buildSyncDialogHandlers({ refresh, runIpc, setSyncHealth })}
       />
     </main>
   )

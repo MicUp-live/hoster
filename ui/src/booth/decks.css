@@ -1,0 +1,107 @@
+/* Preview (PFL) Deck & Stage Confidence Mirror — Dark Sticker Energy tokens only */
+
+.stage-mirror {
+  width: 112px;
+  height: 64px;
+  background-color: var(--color-bg);
+  border: var(--border-width) solid var(--color-border-strong);
+  border-radius: var(--radius-btn);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.stage-mirror-canvas {
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  display: block;
+}
+
+.stage-mirror-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 2px var(--space-1);
+  text-align: center;
+  width: 100%;
+}
+
+.stage-mirror-badge {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--color-accent);
+}
+
+.stage-mirror-text {
+  font-size: 10px;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.preview-deck {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-left: var(--stripe-onstage) solid var(--color-chorus);
+}
+
+.preview-deck-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.preview-deck-meta,
+.preview-deck-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.preview-scrub-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.preview-scrub-track {
+  position: relative;
+  height: 12px;
+  background-color: var(--color-bg);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-btn);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.preview-scrub-fill {
+  height: 100%;
+  background-color: var(--color-chorus);
+  pointer-events: none;
+}
+
+.linking-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--color-warning-tint);
+  border: var(--border-width) solid var(--color-warning-border);
+  border-radius: var(--radius-card);
+  font-size: var(--text-xs);
+  color: var(--color-text-bright);
+}
