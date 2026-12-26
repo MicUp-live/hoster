@@ -12,6 +12,10 @@ license = "GPL-3.0-only"
 repository = "https://github.com/micup-live/hoster"
 
 [workspace.dependencies]
+hex = "0.4"
+rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3"
 thiserror = "2.0"

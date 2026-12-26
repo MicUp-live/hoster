@@ -1,0 +1,352 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "applied migration {version} ({name}) checksum mismatch: expected {expected}, found {actual}"
+    )]
+    MigrationTampered {
+        version: i64,
+        name: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "0001_initial",
+    sql: include_str!("migrations/0001_initial.sql"),
+}];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackRecord {
+    pub id: i64,
+    pub root_id: Option<i64>,
+    pub song_id: String,
+    pub canonical_key: String,
+    pub file_path: String,
+    pub format: String,
+    pub artist: String,
+    pub title: String,
+    pub genre: String,
+    pub disc: String,
+    pub brand: String,
+    pub duration_ms: Option<i64>,
+    pub integrated_lufs: Option<f64>,
+    pub true_peak_dbtp: Option<f64>,
+    pub lead_in_ms: Option<i64>,
+    pub tail_out_ms: Option<i64>,
+    pub mtime_ns: i64,
+    pub file_size: i64,
+    pub is_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewTrack {
+    pub root_id: Option<i64>,
+    pub song_id: String,
+    pub canonical_key: String,
+    pub file_path: String,
+    pub format: String,
+    pub artist: String,
+    pub title: String,
+    pub genre: String,
+    pub disc: String,
+    pub brand: String,
+    pub mtime_ns: i64,
+    pub file_size: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryRoot {
+    pub id: i64,
+    pub path: String,
+    pub last_scanned_at: Option<String>,
+    pub scan_status: String,
+    pub track_count: i64,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens a file-backed SQLite store with WAL, foreign keys, and checksummed migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::initialize(conn, MIGRATIONS)
+    }
+
+    /// Opens an in-memory SQLite store for headless tests.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::initialize(conn, MIGRATIONS)
+    }
+
+    /// Opens a file-backed SQLite store with an explicit migration list (used by HC07 tamper tests).
+    pub fn open_with_migrations(
+        path: impl AsRef<Path>,
+        migrations: &[Migration],
+    ) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::initialize(conn, migrations)
+    }
+
+    fn initialize(mut conn: Connection, migrations: &[Migration]) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5_000)?;
+
+        apply_migrations(&mut conn, migrations)?;
+        Ok(Self { conn })
+    }
+
+    #[must_use]
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn upsert_library_root(&self, path: &str) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO library_roots (path) VALUES (?1)
+             ON CONFLICT(path) DO NOTHING",
+            params![path],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM library_roots WHERE path = ?1",
+            params![path],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_library_roots(&self) -> Result<Vec<LibraryRoot>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, last_scanned_at, scan_status, track_count
+             FROM library_roots ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LibraryRoot {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                last_scanned_at: row.get(2)?,
+                scan_status: row.get(3)?,
+                track_count: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn upsert_track(&self, track: &NewTrack) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO tracks (
+                root_id, song_id, canonical_key, file_path, format,
+                artist, title, genre, disc, brand, mtime_ns, file_size, is_available
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+             ON CONFLICT(file_path) DO UPDATE SET
+                root_id = excluded.root_id,
+                song_id = excluded.song_id,
+                canonical_key = excluded.canonical_key,
+                format = excluded.format,
+                artist = excluded.artist,
+                title = excluded.title,
+                genre = excluded.genre,
+                disc = excluded.disc,
+                brand = excluded.brand,
+                mtime_ns = excluded.mtime_ns,
+                file_size = excluded.file_size,
+                is_available = 1",
+            params![
+                track.root_id,
+                track.song_id,
+                track.canonical_key,
+                track.file_path,
+                track.format,
+                track.artist,
+                track.title,
+                track.genre,
+                track.disc,
+                track.brand,
+                track.mtime_ns,
+                track.file_size,
+            ],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM tracks WHERE file_path = ?1",
+            params![track.file_path],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn mark_track_unavailable(&self, file_path: &str) -> Result<usize, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE tracks SET is_available = 0 WHERE file_path = ?1",
+            params![file_path],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_tracks(&self) -> Result<Vec<TrackRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, root_id, song_id, canonical_key, file_path, format,
+                    artist, title, genre, disc, brand, duration_ms,
+                    integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
+                    mtime_ns, file_size, is_available
+             FROM tracks ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TrackRecord {
+                id: row.get(0)?,
+                root_id: row.get(1)?,
+                song_id: row.get(2)?,
+                canonical_key: row.get(3)?,
+                file_path: row.get(4)?,
+                format: row.get(5)?,
+                artist: row.get(6)?,
+                title: row.get(7)?,
+                genre: row.get(8)?,
+                disc: row.get(9)?,
+                brand: row.get(10)?,
+                duration_ms: row.get(11)?,
+                integrated_lufs: row.get(12)?,
+                true_peak_dbtp: row.get(13)?,
+                lead_in_ms: row.get(14)?,
+                tail_out_ms: row.get(15)?,
+                mtime_ns: row.get(16)?,
+                file_size: row.get(17)?,
+                is_available: row.get::<_, i64>(18)? != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn set_brand_preferences(&mut self, brands: &[String]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM brand_preferences", [])?;
+        for (idx, brand) in brands.iter().enumerate() {
+            let trimmed = brand.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO brand_preferences (brand, priority) VALUES (?1, ?2)",
+                params![trimmed, idx as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_brand_preferences(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT brand FROM brand_preferences ORDER BY priority ASC")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn set_setting(&self, key: &str, value_json: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![key, value_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn unix_epoch_secs_str() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs.to_string()
+}
+
+fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version    INTEGER PRIMARY KEY,
+            name       TEXT NOT NULL,
+            sha256     TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        );",
+    )?;
+
+    for migration in migrations {
+        let actual_hash = sha256_hex(migration.sql);
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT name, sha256 FROM schema_migrations WHERE version = ?1",
+                params![migration.version],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((applied_name, expected_hash)) = existing {
+            if expected_hash != actual_hash {
+                return Err(StoreError::MigrationTampered {
+                    version: migration.version,
+                    name: applied_name,
+                    expected: expected_hash,
+                    actual: actual_hash,
+                });
+            }
+            continue;
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(migration.sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, sha256, applied_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                migration.version,
+                migration.name,
+                actual_hash,
+                unix_epoch_secs_str(),
+            ],
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
