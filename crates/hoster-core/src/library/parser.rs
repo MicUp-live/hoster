@@ -12,10 +12,37 @@ pub struct ParsedTrackMeta {
     pub genre: String,
 }
 
+const KNOWN_BRAND_NAMES: &[&str] = &[
+    "Sound Choice",
+    "Chartbuster",
+    "Sunfly",
+    "Zoom",
+    "Karaoke Version",
+    "KaraFun",
+    "Pop Hits Monthly",
+    "SBI Karaoke",
+    "Party Tyme",
+    "DK Karaoke",
+    "Legend",
+    "Music Maestro",
+    "Top Hits Monthly",
+    "Mr. Entertainer",
+    "Easy Karaoke",
+    "Sybersound",
+    "Proburn",
+    "All Star Karaoke",
+];
+
 /// Resolves common karaoke manufacturer disc-code prefixes to canonical brand names.
 #[must_use]
 pub fn resolve_brand_from_disc(disc: &str) -> Option<&'static str> {
-    let upper = disc.trim().to_ascii_uppercase();
+    let trimmed = disc.trim();
+    for &known in KNOWN_BRAND_NAMES {
+        if trimmed.eq_ignore_ascii_case(known) {
+            return Some(known);
+        }
+    }
+    let upper = trimmed.to_ascii_uppercase();
     let prefix: String = upper
         .chars()
         .take_while(|c| c.is_ascii_alphabetic())
@@ -59,25 +86,30 @@ pub fn looks_like_disc_code(token: &str) -> bool {
     (1..=6).contains(&alpha_prefix) && has_digit && valid_chars
 }
 
-/// Extracts trailing `[Brand]` or `(Brand)` tag from a filename stem if present.
+/// Extracts trailing `[Brand/Disc]` (arbitrary) or `(Known Brand/Disc)` from a filename stem.
+/// Parenthesized title modifiers like `(feat. X)` or `(1999)` are preserved intact in the title.
 fn strip_bracketed_brand(stem: &str) -> (String, Option<String>) {
     let trimmed = stem.trim();
-    for (open, close) in [('[', ']'), ('(', ')')] {
-        if let Some(rest) = trimmed.strip_suffix(close)
-            && let Some(idx) = rest.rfind(open)
+    if let Some(rest) = trimmed.strip_suffix(']')
+        && let Some(idx) = rest.rfind('[')
+    {
+        let inside = rest[idx + 1..].trim();
+        let before = rest[..idx].trim();
+        if !before.is_empty() && !inside.is_empty() && inside.len() <= 32 {
+            return (before.to_string(), Some(inside.to_string()));
+        }
+    }
+    if let Some(rest) = trimmed.strip_suffix(')')
+        && let Some(idx) = rest.rfind('(')
+    {
+        let inside = rest[idx + 1..].trim();
+        let before = rest[..idx].trim();
+        if !before.is_empty()
+            && !inside.is_empty()
+            && inside.len() <= 32
+            && (looks_like_disc_code(inside) || resolve_brand_from_disc(inside).is_some())
         {
-            let inside = rest[idx + 1..].trim();
-            let before = rest[..idx].trim();
-            if !before.is_empty() && !inside.is_empty() && inside.len() <= 32 {
-                // Avoid stripping vocal/mix descriptors like "(Acoustic)" or "(Duet)" as a brand.
-                let lower = inside.to_ascii_lowercase();
-                if !matches!(
-                    lower.as_str(),
-                    "acoustic" | "duet" | "live" | "remix" | "explicit" | "clean" | "radio edit"
-                ) {
-                    return (before.to_string(), Some(inside.to_string()));
-                }
-            }
+            return (before.to_string(), Some(inside.to_string()));
         }
     }
     (trimmed.to_string(), None)
@@ -90,7 +122,7 @@ pub fn parse_filename(path: &Path) -> ParsedTrackMeta {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown");
-    let (stem, bracket_brand) = strip_bracketed_brand(raw_stem);
+    let (stem, bracket_tag) = strip_bracketed_brand(raw_stem);
 
     let parts: Vec<&str> = stem
         .split(" - ")
@@ -98,27 +130,32 @@ pub fn parse_filename(path: &Path) -> ParsedTrackMeta {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let (artist, title, disc) = match parts.as_slice() {
-        [first, second, third, ..] if looks_like_disc_code(first) => (
+    let mut explicit_brand = String::new();
+    let (artist, title, mut disc) = match parts.as_slice() {
+        [first, second, rest @ ..] if !rest.is_empty() && looks_like_disc_code(first) => (
             (*second).to_string(),
-            (*third).to_string(),
+            rest.join(" - "),
             (*first).to_string(),
         ),
-        [first, second, third] if looks_like_disc_code(third) => (
-            (*first).to_string(),
-            (*second).to_string(),
-            (*third).to_string(),
-        ),
-        [first, second, third, fourth, ..] if looks_like_disc_code(second) => {
-            // e.g. `Sound Choice - SC8812-04 - Queen - Bohemian Rhapsody`
-            let _ = first;
+        [first, second, third, rest @ ..] if !rest.is_empty() && looks_like_disc_code(second) => {
+            explicit_brand = (*first).to_string();
             (
                 (*third).to_string(),
-                (*fourth).to_string(),
+                rest.join(" - "),
                 (*second).to_string(),
             )
         }
-        [first, second, ..] => ((*first).to_string(), (*second).to_string(), String::new()),
+        [first, mid @ .., last] if !mid.is_empty() && looks_like_disc_code(last) => {
+            ((*first).to_string(), mid.join(" - "), (*last).to_string())
+        }
+        [first, second, rest @ ..] => {
+            let title = if rest.is_empty() {
+                (*second).to_string()
+            } else {
+                format!("{second} - {}", rest.join(" - "))
+            };
+            ((*first).to_string(), title, String::new())
+        }
         [only] => (
             "Unknown Artist".to_string(),
             (*only).to_string(),
@@ -131,7 +168,18 @@ pub fn parse_filename(path: &Path) -> ParsedTrackMeta {
         ),
     };
 
-    let mut brand = bracket_brand.unwrap_or_default();
+    let mut brand = explicit_brand;
+    if let Some(tag) = bracket_tag {
+        if disc.is_empty() && looks_like_disc_code(&tag) {
+            disc = tag.clone();
+        }
+        if brand.is_empty() {
+            brand = resolve_brand_from_disc(&tag)
+                .map(str::to_string)
+                .unwrap_or(tag);
+        }
+    }
+
     if brand.is_empty() && !disc.is_empty() {
         if let Some(resolved) = resolve_brand_from_disc(&disc) {
             brand = resolved.to_string();
@@ -151,13 +199,17 @@ pub fn parse_filename(path: &Path) -> ParsedTrackMeta {
     }
 }
 
-/// Parses metadata from filename and enriches missing/generic fields with embedded
-/// audio/video tags (ID3v2, Vorbis Comments, MP4 atoms) via `lofty` when available.
+/// Parses metadata from `display_path`'s filename and enriches missing/generic fields
+/// from embedded audio/video tags on `tag_source_path` (which may be a companion audio
+/// file for `.cdg`/`.lrc` pairs).
 #[must_use]
-pub fn parse_file_metadata(path: &Path) -> ParsedTrackMeta {
-    let mut meta = parse_filename(path);
+pub fn parse_file_metadata_with_tag_source(
+    display_path: &Path,
+    tag_source_path: &Path,
+) -> ParsedTrackMeta {
+    let mut meta = parse_filename(display_path);
 
-    let ext = path
+    let ext = tag_source_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -169,7 +221,7 @@ pub fn parse_file_metadata(path: &Path) -> ParsedTrackMeta {
         return meta;
     }
 
-    let Ok(probe) = Probe::open(path) else {
+    let Ok(probe) = Probe::open(tag_source_path) else {
         return meta;
     };
     let Ok(tagged_file) = probe.read() else {
@@ -213,4 +265,10 @@ pub fn parse_file_metadata(path: &Path) -> ParsedTrackMeta {
     }
 
     meta
+}
+
+/// Convenience wrapper when display filename and tag source are the same file.
+#[must_use]
+pub fn parse_file_metadata(path: &Path) -> ParsedTrackMeta {
+    parse_file_metadata_with_tag_source(path, path)
 }

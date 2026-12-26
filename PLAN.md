@@ -33,7 +33,7 @@
 
 ---
 
-### [ ] W02 — SQLite WAL Store, Library Scanner, `trk_` Identity & `< 50ms` Search
+### [x] W02 — SQLite WAL Store, Library Scanner, `trk_` Identity & `< 50ms` Search
 - **Covers:** `US01`, `HC03` (`song_id`), `HC07` (schema/migrations), `HC10`
 - **Deliverables:**
   - `hoster_core::store`: `rusqlite` WAL setup (`foreign_keys = ON`, `synchronous = NORMAL`, `busy_timeout`), embedded SQL migrations (`0001_initial.sql`), and SHA-256 `schema_migrations` verifier (fails fast on tampered applied migration).
@@ -45,7 +45,7 @@
   - Cross-repo `song_id` parity test verifying identical `trk_<24-hex>` hashes against `../server/internal/catalog/compiler.go` test vectors (`HC03`).
   - 100,000-track synthetic library search contract asserting `< 50ms` query latency, typo tolerance, duplicate grouping, brand preference ordering, and missing-file `unavailable` marking (`US01`).
 - **Verification:** `mise run check`
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 9/9 contract tests passed across `hc03_song_id_and_parser_contract`, `hc07_store_migrations_contract`, `hc09_profile_contract`, and `us01_library_search_contract` including 100k-track typo, first-char typo, disc-prefix, and common-token `< 50ms` queries; `check:fitness` clean; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all High/Medium/Low findings resolved.
 
 ---
 

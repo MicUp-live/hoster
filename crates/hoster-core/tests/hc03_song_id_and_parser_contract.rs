@@ -62,6 +62,12 @@ fn hc03_song_id_matches_server_compiler_byte_for_byte() {
         );
     }
 
+    // Internal whitespace collapsing must match compiler.go::normalize.
+    assert_eq!(
+        compute_song_id("Toto\t  Band", "Africa  \n Live", "", "", "", ""),
+        compute_song_id("Toto Band", "Africa Live", "", "", "", "")
+    );
+
     // Distinct publishers for the same song produce distinct song_ids,
     // while sharing the same canonical_key for UI version grouping.
     let sc = compute_song_id(
@@ -108,6 +114,24 @@ fn hc03_filename_parser_extracts_disc_brand_artist_and_title() {
     assert_eq!(acoustic.artist, "Nirvana");
     assert_eq!(acoustic.title, "About A Girl (Acoustic)");
     assert_eq!(acoustic.brand, "");
+
+    let feat = parse_filename(Path::new(
+        "/tracks/Daft Punk - Get Lucky (feat. Pharrell).mp4",
+    ));
+    assert_eq!(feat.title, "Get Lucky (feat. Pharrell)");
+    assert_eq!(feat.brand, "");
+
+    let multi_dash = parse_filename(Path::new(
+        "/tracks/SC8812-04 - Pink Floyd - Another Brick in the Wall - Part 2.zip",
+    ));
+    assert_eq!(multi_dash.disc, "SC8812-04");
+    assert_eq!(multi_dash.artist, "Pink Floyd");
+    assert_eq!(multi_dash.title, "Another Brick in the Wall - Part 2");
+    assert_eq!(multi_dash.brand, "Sound Choice");
+
+    let bracket_disc = parse_filename(Path::new("/tracks/Queen - Killer Queen [SC8100-01].mp4"));
+    assert_eq!(bracket_disc.disc, "SC8100-01");
+    assert_eq!(bracket_disc.brand, "Sound Choice");
 
     assert_eq!(resolve_brand_from_disc("KV-9921"), Some("Karaoke Version"));
     assert_eq!(

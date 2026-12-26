@@ -20,6 +20,18 @@ fn hc07_store_enables_wal_foreign_keys_and_is_idempotent() {
             .expect("query foreign_keys");
         assert_eq!(foreign_keys, 1);
 
+        let synchronous: i64 = store
+            .conn()
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .expect("query synchronous");
+        assert_eq!(synchronous, 1, "synchronous must be NORMAL (1)");
+
+        let busy_timeout: i64 = store
+            .conn()
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .expect("query busy_timeout");
+        assert!(busy_timeout >= 5_000, "busy_timeout must be configured");
+
         let root_id = store
             .upsert_library_root("/karaoke/main")
             .expect("insert root");

@@ -178,4 +178,27 @@ fn us01_100k_library_search_meets_50ms_latency_typo_grouping_and_brand_order() {
         disc_elapsed.as_millis()
     );
     assert!(disc_hits.iter().any(|g| g.title == "Bohemian Rhapsody"));
+
+    // 3. First-character typo ("ueen") must still match Queen in < 50ms
+    let typo_start = Instant::now();
+    let typo_hits = index.search("ueen bohemian", 10);
+    let typo_elapsed = typo_start.elapsed();
+    assert!(
+        typo_elapsed.as_millis() < 50,
+        "100k first-char typo search took {}ms (budget: < 50ms)",
+        typo_elapsed.as_millis()
+    );
+    assert_eq!(typo_hits.len(), 1);
+    assert_eq!(typo_hits[0].artist, "Queen");
+
+    // 4. Common-token query matching 100k tracks must still return top 20 in < 50ms
+    let common_start = Instant::now();
+    let common_hits = index.search("track", 20);
+    let common_elapsed = common_start.elapsed();
+    assert!(
+        common_elapsed.as_millis() < 50,
+        "100k common-token search took {}ms (budget: < 50ms)",
+        common_elapsed.as_millis()
+    );
+    assert_eq!(common_hits.len(), 20);
 }

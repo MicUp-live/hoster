@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -108,10 +108,10 @@ impl Store {
     }
 
     fn initialize(mut conn: Connection, migrations: &[Migration]) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "busy_timeout", 5_000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5_000)?;
 
         apply_migrations(&mut conn, migrations)?;
         Ok(Self { conn })
@@ -244,15 +244,18 @@ impl Store {
     pub fn set_brand_preferences(&mut self, brands: &[String]) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM brand_preferences", [])?;
-        for (idx, brand) in brands.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        let mut priority = 0i64;
+        for brand in brands {
             let trimmed = brand.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
                 continue;
             }
             tx.execute(
-                "INSERT INTO brand_preferences (brand, priority) VALUES (?1, ?2)",
-                params![trimmed, idx as i64],
+                "INSERT OR IGNORE INTO brand_preferences (brand, priority) VALUES (?1, ?2)",
+                params![trimmed, priority],
             )?;
+            priority += 1;
         }
         tx.commit()?;
         Ok(())
@@ -302,7 +305,8 @@ fn unix_epoch_secs_str() -> String {
 }
 
 fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
-    conn.execute_batch(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version    INTEGER PRIMARY KEY,
             name       TEXT NOT NULL,
@@ -313,7 +317,7 @@ fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(
 
     for migration in migrations {
         let actual_hash = sha256_hex(migration.sql);
-        let existing: Option<(String, String)> = conn
+        let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT name, sha256 FROM schema_migrations WHERE version = ?1",
                 params![migration.version],
@@ -333,7 +337,6 @@ fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(
             continue;
         }
 
-        let tx = conn.transaction()?;
         tx.execute_batch(migration.sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, sha256, applied_at)
@@ -345,8 +348,8 @@ fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(
                 unix_epoch_secs_str(),
             ],
         )?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }

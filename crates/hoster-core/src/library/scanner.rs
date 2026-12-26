@@ -10,7 +10,7 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::library::identity::{canonical_key, compute_song_id};
-use crate::library::parser::parse_file_metadata;
+use crate::library::parser::parse_file_metadata_with_tag_source;
 use crate::store::{NewTrack, Store, StoreError};
 
 #[derive(Debug, Error)]
@@ -93,40 +93,73 @@ pub fn classify_media_format(path: &Path) -> Option<&'static str> {
         "cdg" => Some("cdg_pair"),
         "lrc" => Some("audio_lrc"),
         "mp4" | "webm" | "mkv" => Some("video"),
-        "mp3" | "ogg" | "wav" | "flac" | "m4a" => Some("audio"),
+        "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus" => Some("audio"),
         _ => None,
     }
 }
 
-fn has_companion_audio(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
+fn is_audio_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus"
+    )
+}
+
+fn find_companion_audio(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if let (Some(c_stem), Some(c_ext)) = (
+            candidate.file_stem().and_then(|s| s.to_str()),
+            candidate.extension().and_then(|s| s.to_str()),
+        ) && c_stem.eq_ignore_ascii_case(stem)
+            && is_audio_ext(c_ext)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_companion_lyric_files(audio_path: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Some(parent) = audio_path.parent() else {
+        return found;
     };
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
+    let Some(stem) = audio_path.file_stem().and_then(|s| s.to_str()) else {
+        return found;
     };
-    let stem_lower = stem.to_ascii_lowercase();
     let Ok(entries) = fs::read_dir(parent) else {
-        return false;
+        return found;
     };
     for entry in entries.flatten() {
         let candidate = entry.path();
-        let Some(c_stem) = candidate.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(c_ext) = candidate.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if c_stem.eq_ignore_ascii_case(&stem_lower)
-            && matches!(
-                c_ext.to_ascii_lowercase().as_str(),
-                "mp3" | "ogg" | "wav" | "flac" | "m4a"
-            )
+        if let (Some(c_stem), Some(c_ext)) = (
+            candidate.file_stem().and_then(|s| s.to_str()),
+            candidate.extension().and_then(|s| s.to_str()),
+        ) && c_stem.eq_ignore_ascii_case(stem)
+            && matches!(c_ext.to_ascii_lowercase().as_str(), "cdg" | "lrc")
         {
-            return true;
+            found.push(candidate);
         }
     }
-    false
+    found
+}
+
+/// Canonicalizes a path even if the leaf file has already been deleted by
+/// canonicalizing its existing parent directory and re-attaching the filename.
+fn canonicalize_maybe_missing(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = parent.canonicalize()
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
 }
 
 fn file_mtime_and_size(path: &Path) -> (i64, i64) {
@@ -150,6 +183,40 @@ fn unix_epoch_secs_str() -> String {
         .unwrap_or_else(|_| "0".to_string())
 }
 
+fn build_new_track(
+    root_id: i64,
+    display_path: &Path,
+    tag_source_path: &Path,
+    fmt: &str,
+) -> NewTrack {
+    let (mtime_ns, file_size) = file_mtime_and_size(display_path);
+    let meta = parse_file_metadata_with_tag_source(display_path, tag_source_path);
+    let song_id = compute_song_id(
+        &meta.artist,
+        &meta.title,
+        &meta.genre,
+        &meta.disc,
+        "",
+        &meta.brand,
+    );
+    let canon = canonical_key(&meta.artist, &meta.title);
+
+    NewTrack {
+        root_id: Some(root_id),
+        song_id,
+        canonical_key: canon,
+        file_path: display_path.to_string_lossy().into_owned(),
+        format: fmt.to_string(),
+        artist: meta.artist,
+        title: meta.title,
+        genre: meta.genre,
+        disc: meta.disc,
+        brand: meta.brand,
+        mtime_ns,
+        file_size,
+    }
+}
+
 /// Recursively scans a library root, indexing new/modified karaoke tracks and
 /// flagging missing tracks `is_available = false` without deleting history.
 pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, ScanError> {
@@ -163,7 +230,6 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
     let root_str = canonical_root.to_string_lossy().into_owned();
     let root_id = store.upsert_library_root(&root_str)?;
 
-    // Snapshot existing (file_path -> (mtime_ns, file_size, is_available)) under this root.
     let mut existing: HashMap<String, (i64, i64, bool)> = HashMap::new();
     {
         let mut stmt = store.conn().prepare(
@@ -183,9 +249,11 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
         }
     }
 
-    // First pass: discover candidate files and track paired stems so sibling audio isn't duplicated.
+    // Single pass: collect candidate files, paired lyric stems, and audio stem->path map (O(1) lookup).
     let mut all_files = Vec::new();
     let mut paired_stems: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut audio_by_stem: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
+
     for entry in WalkDir::new(&canonical_root)
         .follow_links(false)
         .into_iter()
@@ -198,11 +266,15 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
         let Some(fmt) = classify_media_format(&path) else {
             continue;
         };
-        if (fmt == "cdg_pair" || fmt == "audio_lrc")
-            && let Some(parent) = path.parent()
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        if let (Some(parent), Some(stem)) =
+            (path.parent(), path.file_stem().and_then(|s| s.to_str()))
         {
-            paired_stems.insert((parent.to_path_buf(), stem.to_ascii_lowercase()));
+            let key = (parent.to_path_buf(), stem.to_ascii_lowercase());
+            if fmt == "cdg_pair" || fmt == "audio_lrc" {
+                paired_stems.insert(key);
+            } else if fmt == "audio" {
+                audio_by_stem.entry(key).or_insert_with(|| path.clone());
+            }
         }
         all_files.push((path, fmt));
     }
@@ -215,16 +287,30 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
     let mut to_upsert: Vec<NewTrack> = Vec::new();
 
     for (path, fmt) in all_files {
+        let stem_key = path.parent().and_then(|p| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| (p.to_path_buf(), s.to_ascii_lowercase()))
+        });
+
         if fmt == "audio"
-            && let Some(parent) = path.parent()
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && paired_stems.contains(&(parent.to_path_buf(), stem.to_ascii_lowercase()))
+            && let Some(ref key) = stem_key
+            && paired_stems.contains(key)
         {
             continue;
         }
-        if (fmt == "cdg_pair" || fmt == "audio_lrc") && !has_companion_audio(&path) {
-            continue;
-        }
+
+        let tag_source: PathBuf = if fmt == "cdg_pair" || fmt == "audio_lrc" {
+            let Some(ref key) = stem_key else {
+                continue;
+            };
+            let Some(audio_path) = audio_by_stem.get(key) else {
+                continue;
+            };
+            audio_path.clone()
+        } else {
+            path.clone()
+        };
 
         let path_str = path.to_string_lossy().into_owned();
         seen_paths.insert(path_str.clone());
@@ -240,31 +326,7 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
             continue;
         }
 
-        let meta = parse_file_metadata(&path);
-        let song_id = compute_song_id(
-            &meta.artist,
-            &meta.title,
-            &meta.genre,
-            &meta.disc,
-            "",
-            &meta.brand,
-        );
-        let canon = canonical_key(&meta.artist, &meta.title);
-
-        to_upsert.push(NewTrack {
-            root_id: Some(root_id),
-            song_id,
-            canonical_key: canon,
-            file_path: path_str,
-            format: fmt.to_string(),
-            artist: meta.artist,
-            title: meta.title,
-            genre: meta.genre,
-            disc: meta.disc,
-            brand: meta.brand,
-            mtime_ns,
-            file_size,
-        });
+        to_upsert.push(build_new_track(root_id, &path, &tag_source, fmt));
     }
 
     let tx = store.conn_mut().transaction()?;
@@ -326,57 +388,93 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
     Ok(report)
 }
 
-/// Applies a single incremental filesystem watch event to the SQLite store.
+fn refresh_root_track_count(store: &Store, root_id: i64) -> Result<(), ScanError> {
+    store.conn().execute(
+        "UPDATE library_roots
+         SET track_count = (SELECT COUNT(*) FROM tracks WHERE root_id = ?1 AND is_available = 1)
+         WHERE id = ?1",
+        params![root_id],
+    )?;
+    Ok(())
+}
+
+/// Applies a single incremental filesystem watch event to the SQLite store,
+/// handling canonical path resolution and `.cdg`/`.lrc` <-> companion audio symmetry.
 pub fn apply_watch_event(
     store: &Store,
     root_id: i64,
     event: &WatchEvent,
 ) -> Result<bool, ScanError> {
+    let mut mutated = false;
+
     match event {
-        WatchEvent::Removed(path) => {
+        WatchEvent::Removed(raw_path) => {
+            let path = canonicalize_maybe_missing(raw_path);
             let path_str = path.to_string_lossy();
-            let changed = store.mark_track_unavailable(&path_str)?;
-            Ok(changed > 0)
+            if store.mark_track_unavailable(&path_str)? > 0 {
+                mutated = true;
+            }
+            // If an audio file was removed, any sibling .cdg/.lrc pair without another audio file is now unavailable.
+            if classify_media_format(&path) == Some("audio") {
+                for lyric_path in find_companion_lyric_files(&path) {
+                    if find_companion_audio(&lyric_path).is_none() {
+                        let lyric_canon = canonicalize_maybe_missing(&lyric_path);
+                        if store.mark_track_unavailable(&lyric_canon.to_string_lossy())? > 0 {
+                            mutated = true;
+                        }
+                    }
+                }
+            }
         }
-        WatchEvent::Changed(path) => {
+        WatchEvent::Changed(raw_path) => {
+            let path = canonicalize_maybe_missing(raw_path);
             if !path.is_file() {
-                let path_str = path.to_string_lossy();
-                let changed = store.mark_track_unavailable(&path_str)?;
-                return Ok(changed > 0);
+                if store.mark_track_unavailable(&path.to_string_lossy())? > 0 {
+                    mutated = true;
+                }
+            } else if let Some(fmt) = classify_media_format(&path) {
+                match fmt {
+                    "audio" => {
+                        let companions = find_companion_lyric_files(&path);
+                        if companions.is_empty() {
+                            let track = build_new_track(root_id, &path, &path, fmt);
+                            store.upsert_track(&track)?;
+                            mutated = true;
+                        } else {
+                            // Companion .cdg/.lrc owns the logical track; retire any standalone audio row.
+                            store.mark_track_unavailable(&path.to_string_lossy())?;
+                            for lyric_path in companions {
+                                let lyric_canon = canonicalize_maybe_missing(&lyric_path);
+                                if let Some(lyric_fmt) = classify_media_format(&lyric_canon) {
+                                    let track =
+                                        build_new_track(root_id, &lyric_canon, &path, lyric_fmt);
+                                    store.upsert_track(&track)?;
+                                    mutated = true;
+                                }
+                            }
+                        }
+                    }
+                    "cdg_pair" | "audio_lrc" => {
+                        if let Some(audio_path) = find_companion_audio(&path) {
+                            let audio_canon = canonicalize_maybe_missing(&audio_path);
+                            store.mark_track_unavailable(&audio_canon.to_string_lossy())?;
+                            let track = build_new_track(root_id, &path, &audio_canon, fmt);
+                            store.upsert_track(&track)?;
+                            mutated = true;
+                        }
+                    }
+                    _ => {
+                        let track = build_new_track(root_id, &path, &path, fmt);
+                        store.upsert_track(&track)?;
+                        mutated = true;
+                    }
+                }
             }
-            let Some(fmt) = classify_media_format(path) else {
-                return Ok(false);
-            };
-            if (fmt == "cdg_pair" || fmt == "audio_lrc") && !has_companion_audio(path) {
-                return Ok(false);
-            }
-            let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
-            let (mtime_ns, file_size) = file_mtime_and_size(&canonical_path);
-            let meta = parse_file_metadata(&canonical_path);
-            let song_id = compute_song_id(
-                &meta.artist,
-                &meta.title,
-                &meta.genre,
-                &meta.disc,
-                "",
-                &meta.brand,
-            );
-            let canon = canonical_key(&meta.artist, &meta.title);
-            store.upsert_track(&NewTrack {
-                root_id: Some(root_id),
-                song_id,
-                canonical_key: canon,
-                file_path: canonical_path.to_string_lossy().into_owned(),
-                format: fmt.to_string(),
-                artist: meta.artist,
-                title: meta.title,
-                genre: meta.genre,
-                disc: meta.disc,
-                brand: meta.brand,
-                mtime_ns,
-                file_size,
-            })?;
-            Ok(true)
         }
     }
+
+    if mutated {
+        refresh_root_track_count(store, root_id)?;
+    }
+    Ok(mutated)
 }
