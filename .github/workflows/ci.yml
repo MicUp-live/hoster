@@ -82,4 +82,4 @@ jobs:
         run: |
           npm --prefix ui ci
           npm --prefix ui run build
-          cargo build --manifest-path src-tauri/Cargo.toml --release
+          cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol
