@@ -8,6 +8,7 @@ description = "Headless domain, audio/media engine, and sync core for micup.live
 
 [dependencies]
 hex.workspace = true
+lofty.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 sha2.workspace = true
