@@ -1,12 +1,12 @@
 use std::time::Instant;
 
 use hoster_core::queue::{
-    QueueItemPatch, ShowMode, WalkupInput, add_walkup, call_to_stage, complete_item,
+    QueueError, QueueItemPatch, ShowMode, WalkupInput, add_walkup, call_to_stage, complete_item,
     create_offline_show, defer_three, edit_queue_item, list_active_queue, list_history,
     recover_session, remove_queue_item, reorder_active_queue, requeue_from_history,
     set_show_status,
 };
-use hoster_core::store::Store;
+use hoster_core::store::{NewTrack, Store};
 use rusqlite::params;
 use tempfile::tempdir;
 
@@ -26,22 +26,63 @@ fn us02_hc05_offline_show_manual_fifo_reorder_defer_and_history_requeue() {
     let resumed = set_show_status(&store, show.id, "active").expect("resume show");
     assert_eq!(resumed.status, "active");
 
-    // 2. Chronological FIFO walk-up additions (including repeat singer — no shadow round-robin!)
+    // 2. Real track_id FK + chronological FIFO walk-up additions (including key clamping & repeat singer)
+    let root_id = store.upsert_library_root("/karaoke").expect("root");
+    let track_a = store
+        .upsert_track(&NewTrack {
+            root_id: Some(root_id),
+            song_id: "trk_a".to_string(),
+            canonical_key: "queen:::bohemian rhapsody".to_string(),
+            file_path: "/karaoke/SC8812-04 - Queen - Bohemian Rhapsody.zip".to_string(),
+            format: "cdg_zip".to_string(),
+            artist: "Queen".to_string(),
+            title: "Bohemian Rhapsody".to_string(),
+            genre: "Rock".to_string(),
+            disc: "SC8812-04".to_string(),
+            brand: "Sound Choice".to_string(),
+            mtime_ns: 1,
+            file_size: 100,
+        })
+        .expect("insert track_a");
+    let track_b = store
+        .upsert_track(&NewTrack {
+            root_id: Some(root_id),
+            song_id: "trk_b".to_string(),
+            canonical_key: "queen:::bohemian rhapsody".to_string(),
+            file_path: "/karaoke/SF120-01 - Queen - Bohemian Rhapsody.zip".to_string(),
+            format: "cdg_zip".to_string(),
+            artist: "Queen".to_string(),
+            title: "Bohemian Rhapsody".to_string(),
+            genre: "Rock".to_string(),
+            disc: "SF120-01".to_string(),
+            brand: "Sunfly".to_string(),
+            mtime_ns: 1,
+            file_size: 100,
+        })
+        .expect("insert track_b");
+
     let mut ids = Vec::new();
-    for (singer, title, key) in [
-        ("Alice", "Bohemian Rhapsody", -2),
+    for (idx, (singer, title, key)) in [
+        ("Alice", "Bohemian Rhapsody", -12), // clamps to -6
         ("Alice", "Don't Stop Me Now", 1),
         ("Bob", "Africa", 0),
         ("Carol", "Dreams", 3),
         ("Dave", "Mr. Brightside", -1),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let item = add_walkup(
             &mut store,
             show.id,
             WalkupInput {
                 singer_name: singer.to_string(),
-                track_id: None,
-                song_id: String::new(),
+                track_id: if idx == 0 { Some(track_a) } else { None },
+                song_id: if idx == 0 {
+                    "trk_a".to_string()
+                } else {
+                    String::new()
+                },
                 song_title: title.to_string(),
                 song_artist: "Artist".to_string(),
                 key_change: key,
@@ -49,6 +90,10 @@ fn us02_hc05_offline_show_manual_fifo_reorder_defer_and_history_requeue() {
             },
         )
         .expect("add walkup");
+        if idx == 0 {
+            assert_eq!(item.key_change, -6);
+            assert_eq!(item.track_id, Some(track_a));
+        }
         ids.push(item.id);
     }
 
@@ -56,17 +101,21 @@ fn us02_hc05_offline_show_manual_fifo_reorder_defer_and_history_requeue() {
     let names: Vec<&str> = queue.iter().map(|q| q.singer_name.as_str()).collect();
     assert_eq!(names, vec!["Alice", "Alice", "Bob", "Carol", "Dave"]);
 
-    // 3. Inline edit (key + notes) and manual reorder
+    // 3. Inline edit (track/version swap + key + notes) and manual reorder
     let edited = edit_queue_item(
         &store,
         ids[0],
         QueueItemPatch {
+            track_id: Some(Some(track_b)),
+            song_id: Some("trk_b".to_string()),
             key_change: Some(-3),
             notes: Some("needs extra reverb".to_string()),
             ..Default::default()
         },
     )
     .expect("edit item");
+    assert_eq!(edited.track_id, Some(track_b));
+    assert_eq!(edited.song_id, "trk_b");
     assert_eq!(edited.key_change, -3);
     assert_eq!(edited.notes, "needs extra reverb");
 
@@ -120,8 +169,28 @@ fn us02_hc05_offline_show_manual_fifo_reorder_defer_and_history_requeue() {
     );
     assert_eq!(requeued.status, "accepted");
 
+    // Completed items cannot be edited or removed.
+    assert!(matches!(
+        remove_queue_item(&store, completed.id),
+        Err(QueueError::InvalidState(_))
+    ));
+    assert!(matches!(
+        edit_queue_item(&store, completed.id, QueueItemPatch::default()),
+        Err(QueueError::InvalidState(_))
+    ));
+
     let ended = set_show_status(&store, show.id, "ended").expect("end show");
     assert_eq!(ended.status, "ended");
+
+    // Ended shows reject further mutations and cannot be reopened.
+    assert!(matches!(
+        set_show_status(&store, show.id, "active"),
+        Err(QueueError::InvalidState(_))
+    ));
+    assert!(matches!(
+        defer_three(&mut store, show.id, requeued.id),
+        Err(QueueError::InvalidState(_))
+    ));
 }
 
 #[test]

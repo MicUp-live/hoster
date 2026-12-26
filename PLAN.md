@@ -82,7 +82,7 @@
 
 ---
 
-### [ ] W05 — Offline Standalone Show & Manual Queue Management
+### [x] W05 — Offline Standalone Show & Manual Queue Management
 - **Covers:** `US02`, `HC05`, `HC10`
 - **Deliverables:**
   - `hoster_core::queue` Offline Mode: air-gapped show lifecycle (`create`, `pause`, `resume`, `end`), walk-up singer submission (singer name, track rendition, `-6..=+6` semitone key, private booth note).
@@ -93,7 +93,7 @@
   - Air-gapped Offline Show lifecycle contract test asserting zero network socket calls, manual FIFO/reorder/defer semantics, and absence of shadow multi-round rotation (`US02`, `HC05`).
   - Mid-show store close/reopen crash continuity contract test (`HC10`).
 - **Verification:** `mise run check`
-- **Evidence:** _Pending_
+- **Evidence:** `mise run check` passed (`test:rust` 18/18 contract tests including `us02_hc05_offline_show_manual_fifo_reorder_defer_and_history_requeue` and `hc10_mid_show_crash_and_restart_restores_queue_history_and_vibe_cursor_under_1s`; `check:fitness` clean with 0 hotspot warnings; `lint:shell` clean; `test:ui` 2/2; `ui:build` clean); zero-context read-only diff review completed with all Medium/Low findings resolved.
 
 ---
 
