@@ -73,8 +73,27 @@ function StageApp() {
         })
     }
 
+    const onKeyDown = (e) => {
+      if (!window.__TAURI_INTERNALS__) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        window.__TAURI_INTERNALS__.invoke('stage_escape_cmd').catch(() => {})
+      } else if (e.key === 'F11') {
+        e.preventDefault()
+        window.__TAURI_INTERNALS__.invoke('stage_toggle_fullscreen_cmd').catch(() => {})
+      }
+    }
+    const onDblClick = () => {
+      if (!window.__TAURI_INTERNALS__) return
+      window.__TAURI_INTERNALS__.invoke('stage_toggle_fullscreen_cmd').catch(() => {})
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('dblclick', onDblClick)
+
     return () => {
       disposed = true
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('dblclick', onDblClick)
       unlistenProjection?.()
       unlistenCdg?.()
       unlistenTick?.()

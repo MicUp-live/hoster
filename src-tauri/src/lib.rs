@@ -172,6 +172,8 @@ pub fn run() {
             transport_commands::assign_stage_monitor,
             transport_commands::toggle_stage_capture_window_cmd,
             transport_commands::get_stage_projection_cmd,
+            transport_commands::stage_toggle_fullscreen_cmd,
+            transport_commands::stage_escape_cmd,
             transport_commands::edit_queue_item_cmd,
             transport_commands::list_track_versions_cmd,
             commands::get_booth_snapshot,

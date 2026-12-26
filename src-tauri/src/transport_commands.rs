@@ -105,6 +105,18 @@ pub fn get_stage_projection_cmd(state: State<'_, ShellState>) -> Result<StagePro
     build_projection(&state).map_err(|_| "stage projection unavailable".to_string())
 }
 
+/// Safe window-only toggle (`F11` / double-click on Stage window): fullscreens on its current monitor.
+#[tauri::command]
+pub fn stage_toggle_fullscreen_cmd(app: AppHandle) {
+    monitors::toggle_stage_fullscreen(&app);
+}
+
+/// Safe window-only escape hatch (`Escape` on Stage window): exits fullscreen or hides Stage window.
+#[tauri::command]
+pub fn stage_escape_cmd(app: AppHandle) {
+    monitors::escape_stage_window(&app);
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EditQueueItemDto {
     pub item_id: i64,
