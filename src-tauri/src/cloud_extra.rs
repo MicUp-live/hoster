@@ -440,16 +440,13 @@ pub async fn update_cloud_show_settings_cmd(
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let show =
             hoster_core::queue::get_show(&store, patch.show_id).map_err(|e| e.to_string())?;
-        if let Some(ref rot) = patch.rotation_mode {
-            hoster_core::queue::update_show_rotation_mode(&store, show.id, rot)
-                .map_err(|e| e.to_string())?;
-        }
         show.cloud_event_id
             .ok_or_else(|| "show is not linked to a micup.live cloud event".to_string())?
     };
 
+    let rotation_mode = patch.rotation_mode.clone();
     let mut body = serde_json::Map::new();
-    if let Some(rot) = patch.rotation_mode {
+    if let Some(ref rot) = rotation_mode {
         body.insert("rotation_mode".to_string(), serde_json::json!(rot));
     }
     if let Some(v) = patch.auto_accept {
@@ -478,6 +475,12 @@ pub async fn update_cloud_show_settings_cmd(
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    if let Some(ref rot) = rotation_mode {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        hoster_core::queue::update_show_rotation_mode(&store, patch.show_id, rot)
+            .map_err(|e| e.to_string())?;
+    }
 
     let _ = build_and_emit_projection(&app, &state);
     let _ = app.emit_to("booth", "booth:snapshot-updated", ());

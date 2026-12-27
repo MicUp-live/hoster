@@ -178,10 +178,10 @@ fn start_stage_audio_for_item(
     store: &Store,
     item: &QueueItem,
     tr: &mut TransportState,
-) {
+) -> bool {
     sync_transport_to_item(tr, Some(item));
     let Some(track) = find_track_for_item(store, item) else {
-        return;
+        return false;
     };
     state.playback.load_and_play_stage(StageTrackLoad {
         track_id: Some(track.id),
@@ -194,6 +194,7 @@ fn start_stage_audio_for_item(
         cached_lead_in_ms: track.lead_in_ms.map(|v| v.max(0) as u64),
         cached_tail_out_ms: track.tail_out_ms.map(|v| v.max(0) as u64),
     });
+    true
 }
 
 #[tauri::command]
@@ -272,12 +273,6 @@ pub fn set_audio_output_cmd(
     } else {
         OutputRouting::UnifiedStereo
     };
-    let routing_str = if parsed_routing == OutputRouting::SplitFourChannel {
-        "split_four_channel".to_string()
-    } else {
-        "unified_stereo".to_string()
-    };
-
     let (vibe_db, stage_gain_db, talkover_active) = {
         let tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -291,7 +286,12 @@ pub fn set_audio_output_cmd(
         routing: parsed_routing,
         ..MixerConfig::default()
     };
-    state.playback.reconfigure_audio(cleaned_dev.clone(), cfg)?;
+    let (_sr, eff_routing) = state.playback.reconfigure_audio(cleaned_dev.clone(), cfg)?;
+    let routing_str = if eff_routing == OutputRouting::SplitFourChannel {
+        "split_four_channel".to_string()
+    } else {
+        "unified_stereo".to_string()
+    };
     state.playback.set_stage_gain_db(stage_gain_db);
     state.playback.set_talkover(talkover_active);
 
@@ -406,12 +406,13 @@ pub fn dispatch_booth_action_cmd(
         match action {
             BoothAction::TogglePlayPause => {
                 if let Some((_, first)) = active_head {
-                    tr.is_playing = !tr.is_playing;
-                    if tr.is_playing && tr.scene != StageScene::Performance {
-                        tr.scene = StageScene::Performance;
-                        tr.vibe_playing = false;
-                        start_stage_audio_for_item(&state, &store, &first, &mut tr);
+                    if tr.scene != StageScene::Performance {
+                        if start_stage_audio_for_item(&state, &store, &first, &mut tr) {
+                            tr.scene = StageScene::Performance;
+                            tr.is_playing = true;
+                        }
                     } else {
+                        tr.is_playing = !tr.is_playing;
                         state.playback.set_stage_paused(!tr.is_playing);
                     }
                 }
@@ -438,10 +439,10 @@ pub fn dispatch_booth_action_cmd(
                                     let _ = call_to_stage(&mut store, show.id, first.id);
                                 }
                             }
-                            tr.scene = StageScene::Performance;
-                            tr.is_playing = true;
-                            tr.vibe_playing = false;
-                            start_stage_audio_for_item(&state, &store, &first, &mut tr);
+                            if start_stage_audio_for_item(&state, &store, &first, &mut tr) {
+                                tr.scene = StageScene::Performance;
+                                tr.is_playing = true;
+                            }
                         }
                         StageScene::Performance => {
                             tr.is_playing = !tr.is_playing;
@@ -469,7 +470,6 @@ pub fn dispatch_booth_action_cmd(
                 state.playback.stop_stage();
                 tr.scene = StageScene::Idle;
                 tr.is_playing = false;
-                tr.vibe_playing = true;
             }
             BoothAction::DeferSingerThree => {
                 if let Some((show, first)) = active_head {
@@ -486,7 +486,6 @@ pub fn dispatch_booth_action_cmd(
                 state.playback.stop_stage();
                 tr.scene = StageScene::Idle;
                 tr.is_playing = false;
-                tr.vibe_playing = true;
             }
             BoothAction::CycleMultiplex => {
                 tr.multiplex_mode = match tr.multiplex_mode.as_str() {
@@ -530,7 +529,6 @@ pub fn dispatch_booth_action_cmd(
                 state.playback.stop_stage();
                 tr.scene = StageScene::Idle;
                 tr.is_playing = false;
-                tr.vibe_playing = true;
             }
             BoothAction::ToggleTalkover => {
                 tr.talkover_active = !tr.talkover_active;

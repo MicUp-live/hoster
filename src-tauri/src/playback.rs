@@ -22,7 +22,7 @@ use crate::playback_vibe::{VibeWorkerMsg, spawn_vibe_worker};
 type AudioReconfigReq = (
     Option<String>,
     MixerConfig,
-    mpsc::SyncSender<Result<u32, String>>,
+    mpsc::SyncSender<Result<(u32, OutputRouting), String>>,
 );
 
 fn rebind_workers(
@@ -168,9 +168,9 @@ impl PlaybackRuntime {
                             }
                             match AudioOutputStream::start(dev.as_deref(), cfg) {
                                 Ok((stream, handles)) => {
-                                    let sr = stream.sample_rate;
+                                    let (sr, routing) = (stream.sample_rate, stream.routing);
                                     active_dev = dev;
-                                    active_cfg = cfg;
+                                    active_cfg = MixerConfig { routing, ..cfg };
                                     active_stream = Some(stream);
                                     rebind_workers(
                                         &host_clock,
@@ -186,7 +186,7 @@ impl PlaybackRuntime {
                                         &host_gain_bits,
                                         &host_talkover,
                                     );
-                                    let _ = reply.send(Ok(sr));
+                                    let _ = reply.send(Ok((sr, routing)));
                                 }
                                 Err(e) => {
                                     if same_device
@@ -364,7 +364,7 @@ impl PlaybackRuntime {
         &self,
         device_name: Option<String>,
         cfg: MixerConfig,
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, OutputRouting), String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let tx = self
             .audio_reconfig_tx

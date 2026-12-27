@@ -89,6 +89,7 @@ impl MicupClient {
             return Err(ClientError::InsecureBaseUrl);
         }
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| ClientError::Transport(e.to_string()))?;

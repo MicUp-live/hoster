@@ -64,6 +64,7 @@ pub struct AudioOutputStream {
     _stream: cpal::Stream,
     pub sample_rate: u32,
     pub channels: u16,
+    pub routing: OutputRouting,
     stream_failed: Arc<AtomicBool>,
 }
 
@@ -129,6 +130,7 @@ impl AudioOutputStream {
                 _stream: stream,
                 sample_rate,
                 channels,
+                routing: cfg.routing,
                 stream_failed,
             },
             handles,

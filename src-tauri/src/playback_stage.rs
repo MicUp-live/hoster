@@ -12,11 +12,11 @@ use hoster_core::media::cdg::{CDG_HEIGHT, CDG_WIDTH, CdgPlayer};
 use hoster_core::media::decoder::{DecodedAudio, decode_audio_bytes, decode_audio_file};
 use hoster_core::media::lrc::LrcDocument;
 use hoster_core::media::zip_archive::load_cdg_zip_from_path;
-use hoster_core::stage::{StageMediaRegistry, StageVisualMode};
+use hoster_core::stage::{StageMediaRegistry, StageScene, StageVisualMode};
 use hoster_core::store::Store;
 use rtrb::Producer;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::playback_vibe::{find_companion_audio, resample_stereo};
 
@@ -35,6 +35,16 @@ pub enum StageWorkerMsg {
         stage_tx: Option<Producer<[f32; 2]>>,
     },
     Shutdown,
+}
+
+fn reset_shell_transport_idle(app: &AppHandle) {
+    if let Some(st) = app.try_state::<crate::ShellState>() {
+        let mut tr = st.transport.lock().unwrap_or_else(|e| e.into_inner());
+        if tr.scene == StageScene::Performance || tr.is_playing {
+            tr.scene = StageScene::Idle;
+            tr.is_playing = false;
+        }
+    }
 }
 
 fn emit_cdg_frame(app: &AppHandle, frame: String) {
@@ -336,6 +346,7 @@ pub fn spawn_stage_worker(
                                 }
                                 Err(err_msg) => {
                                     clear_stage(&mut active, &mut paused, &mut seek_guard);
+                                    reset_shell_transport_idle(&app);
                                     push_mixer_cmds(&cmd_tx, &[MixerCommand::StageDecodeError]);
                                     let _ = app.emit_to("booth", "playback:error", err_msg);
                                 }
@@ -414,6 +425,7 @@ pub fn spawn_stage_worker(
                             clock = new_clock;
                             stage_tx = new_tx;
                             clear_stage(&mut active, &mut paused, &mut seek_guard);
+                            reset_shell_transport_idle(&app);
                         }
                         StageWorkerMsg::Shutdown => {
                             shutdown = true;
@@ -504,6 +516,7 @@ pub fn spawn_stage_worker(
                                 MixerCommand::ResetStageClock,
                             ],
                         );
+                        reset_shell_transport_idle(&app);
                         let _ = app.emit_to("booth", "playback:eof", ());
                     }
 

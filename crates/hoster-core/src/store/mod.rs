@@ -169,30 +169,13 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn upsert_track(&self, track: &NewTrack) -> Result<i64, StoreError> {
-        self.conn.execute(
-            "INSERT INTO tracks (
-                root_id, song_id, canonical_key, file_path, format,
-                artist, title, genre, disc, brand, mtime_ns, file_size, is_available
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
-             ON CONFLICT(file_path) DO UPDATE SET
-                root_id = excluded.root_id,
-                song_id = excluded.song_id,
-                canonical_key = excluded.canonical_key,
-                format = excluded.format,
-                artist = excluded.artist,
-                title = excluded.title,
-                genre = excluded.genre,
-                disc = excluded.disc,
-                brand = excluded.brand,
-                duration_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.duration_ms END,
-                integrated_lufs = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.integrated_lufs END,
-                true_peak_dbtp = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.true_peak_dbtp END,
-                lead_in_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.lead_in_ms END,
-                tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
-                mtime_ns = excluded.mtime_ns,
-                file_size = excluded.file_size,
-                is_available = 1",
+    fn execute_track_upsert(
+        conn: &Connection,
+        sql: &str,
+        track: &NewTrack,
+    ) -> Result<(), StoreError> {
+        conn.execute(
+            sql,
             params![
                 track.root_id,
                 track.song_id,
@@ -208,6 +191,29 @@ impl Store {
                 track.file_size,
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn upsert_track(&self, track: &NewTrack) -> Result<i64, StoreError> {
+        Self::execute_track_upsert(
+            &self.conn,
+            "INSERT INTO tracks (
+                root_id, song_id, canonical_key, file_path, format,
+                artist, title, genre, disc, brand, mtime_ns, file_size, is_available
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+             ON CONFLICT(file_path) DO UPDATE SET
+                root_id = excluded.root_id, song_id = excluded.song_id,
+                canonical_key = excluded.canonical_key, format = excluded.format,
+                artist = excluded.artist, title = excluded.title, genre = excluded.genre,
+                disc = excluded.disc, brand = excluded.brand,
+                duration_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.duration_ms END,
+                integrated_lufs = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.integrated_lufs END,
+                true_peak_dbtp = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.true_peak_dbtp END,
+                lead_in_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.lead_in_ms END,
+                tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
+                mtime_ns = excluded.mtime_ns, file_size = excluded.file_size, is_available = 1",
+            track,
+        )?;
         let id: i64 = self.conn.query_row(
             "SELECT id FROM tracks WHERE file_path = ?1",
             params![track.file_path],
@@ -218,47 +224,26 @@ impl Store {
 
     /// Upserts a batch of tracks in a single SQLite transaction, preserving existing `root_id`.
     pub fn upsert_tracks_batch(&mut self, tracks: &[NewTrack]) -> Result<usize, StoreError> {
+        const SQL: &str = "INSERT INTO tracks (
+                root_id, song_id, canonical_key, file_path, format,
+                artist, title, genre, disc, brand, mtime_ns, file_size, is_available
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+             ON CONFLICT(file_path) DO UPDATE SET
+                song_id = excluded.song_id, canonical_key = excluded.canonical_key,
+                format = excluded.format, artist = excluded.artist, title = excluded.title,
+                genre = excluded.genre, disc = excluded.disc, brand = excluded.brand,
+                duration_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.duration_ms END,
+                integrated_lufs = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.integrated_lufs END,
+                true_peak_dbtp = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.true_peak_dbtp END,
+                lead_in_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.lead_in_ms END,
+                tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
+                mtime_ns = excluded.mtime_ns, file_size = excluded.file_size, is_available = 1";
         let tx = self.conn.transaction()?;
-        let mut count = 0usize;
         for track in tracks {
-            if tx
-                .execute(
-                    "INSERT INTO tracks (
-                        root_id, song_id, canonical_key, file_path, format,
-                        artist, title, genre, disc, brand, mtime_ns, file_size, is_available
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
-                     ON CONFLICT(file_path) DO UPDATE SET
-                        song_id = excluded.song_id,
-                        canonical_key = excluded.canonical_key,
-                        format = excluded.format,
-                        artist = excluded.artist,
-                        title = excluded.title,
-                        genre = excluded.genre,
-                        disc = excluded.disc,
-                        brand = excluded.brand,
-                        is_available = 1",
-                    params![
-                        track.root_id,
-                        track.song_id,
-                        track.canonical_key,
-                        track.file_path,
-                        track.format,
-                        track.artist,
-                        track.title,
-                        track.genre,
-                        track.disc,
-                        track.brand,
-                        track.mtime_ns,
-                        track.file_size,
-                    ],
-                )
-                .is_ok()
-            {
-                count += 1;
-            }
+            Self::execute_track_upsert(&tx, SQL, track)?;
         }
         tx.commit()?;
-        Ok(count)
+        Ok(tracks.len())
     }
 
     pub fn mark_track_unavailable(&self, file_path: &str) -> Result<usize, StoreError> {

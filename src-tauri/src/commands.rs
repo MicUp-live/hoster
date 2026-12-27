@@ -222,7 +222,6 @@ pub fn set_show_status_cmd(
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
         tr.scene = StageScene::Idle;
         tr.is_playing = false;
-        tr.vibe_playing = true;
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)
@@ -551,6 +550,9 @@ pub fn requeue_from_history_cmd(
         let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
         if show.mode == ShowMode::Connected {
             let hist = get_queue_item(&store, history_item_id).map_err(|e| e.to_string())?;
+            if hist.show_id != show_id || hist.status != "completed" {
+                return Err("history item must be a completed item from this show".to_string());
+            }
             let created = connected_add_walkup_after_stage_lock(
                 &mut store,
                 show_id,

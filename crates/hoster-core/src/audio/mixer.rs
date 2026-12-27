@@ -325,8 +325,10 @@ impl RealtimeMixer {
                 }
                 MixerCommand::StartStage => {
                     self.stage_paused = false;
-                    self.stage_pause_gain = 1.0;
-                    self.stage_seek_gain = 1.0;
+                    if self.env_stage == 0.0 {
+                        self.stage_pause_gain = 1.0;
+                        self.stage_seek_gain = 1.0;
+                    }
                     self.begin_fade(
                         BusState::CrossfadeToStage,
                         1.0,
@@ -335,8 +337,6 @@ impl RealtimeMixer {
                     );
                 }
                 MixerCommand::FinishStage | MixerCommand::StageDecodeError => {
-                    self.stage_paused = false;
-                    self.stage_pause_gain = 1.0;
                     self.begin_fade(
                         BusState::CrossfadeToVibe,
                         0.0,

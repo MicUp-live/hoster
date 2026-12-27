@@ -74,6 +74,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Run tests and install UI dependencies (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cargo test --workspace --locked
+          mise run ui:install
+
       - name: Build native installer bundles (Linux/macOS)
         if: runner.os != 'Windows'
         env:
@@ -86,9 +92,16 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          cargo test --workspace --locked
-          mise run ui:install
           mise run bundle -- --target ${{ matrix.target }}
+
+      - name: Run tests and build UI (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export RUBBERBAND_LIB_DIR="$(cygpath -w "${VCPKG_INSTALLATION_ROOT}/installed/x64-windows/lib")"
+          cargo test --workspace --locked
+          npm --prefix ui ci
+          npm --prefix ui run build
 
       - name: Build native installer bundles (Windows)
         if: runner.os == 'Windows'
@@ -99,9 +112,6 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           export RUBBERBAND_LIB_DIR="$(cygpath -w "${VCPKG_INSTALLATION_ROOT}/installed/x64-windows/lib")"
-          cargo test --workspace --locked
-          npm --prefix ui ci
-          npm --prefix ui run build
           # Configure bundle.windows.signCommand in tauri.conf.json when a Windows Authenticode cert is provisioned.
           npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build --target ${{ matrix.target }}
 

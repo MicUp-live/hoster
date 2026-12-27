@@ -343,9 +343,8 @@ pub fn set_brand_preferences_cmd(
     store
         .set_brand_preferences(&brands)
         .map_err(|e| e.to_string())?;
-    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
     let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    *index = SearchIndex::build(tracks, &brands);
+    index.set_brand_preferences(&brands);
     Ok(())
 }
 

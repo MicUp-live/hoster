@@ -233,7 +233,6 @@ pub fn poll_and_merge_cloud_queue(
                 effective_ver,
                 body.current_round,
                 &body.requests,
-                force_full,
             )?;
             Ok(PollSyncOutcome::Merged {
                 queue_version: effective_ver,
@@ -249,16 +248,13 @@ fn merge_cloud_requests(
     queue_version: i64,
     current_round: i64,
     requests: &[CloudRequest],
-    overwrite_pending: bool,
 ) -> Result<usize, SyncError> {
     let now = now_rfc3339();
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let pending_cloud_ids: HashSet<String> = if overwrite_pending {
-        HashSet::new()
-    } else {
+    let pending_cloud_ids: HashSet<String> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT target_cloud_id FROM sync_outbox
              WHERE show_id = ?1 AND target_cloud_id IS NOT NULL",
@@ -266,15 +262,11 @@ fn merge_cloud_requests(
         let rows = stmt.query_map(params![show_id], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<HashSet<_>, _>>()?
     };
-    let has_pending_reorder = if overwrite_pending {
-        false
-    } else {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE show_id = ?1 AND op_kind = 'reorder')",
-            params![show_id],
-            |row| row.get::<_, i64>(0),
-        )? != 0
-    };
+    let has_pending_reorder = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE show_id = ?1 AND op_kind = 'reorder')",
+        params![show_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0;
 
     for req in requests {
         if pending_cloud_ids.contains(&req.id) {

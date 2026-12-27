@@ -299,12 +299,21 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
     let mut all_files = Vec::new();
     let mut paired_stems: HashSet<(PathBuf, String)> = HashSet::new();
     let mut audio_by_stem: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
+    let mut errored_dirs: Vec<PathBuf> = Vec::new();
+    let mut unpathed_walk_error = false;
 
-    for entry in WalkDir::new(&canonical_root)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
+    for res in WalkDir::new(&canonical_root).follow_links(false) {
+        let entry = match res {
+            Ok(e) => e,
+            Err(err) => {
+                if let Some(p) = err.path() {
+                    errored_dirs.push(p.to_path_buf());
+                } else {
+                    unpathed_walk_error = true;
+                }
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -420,13 +429,20 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
         report.indexed += 1;
     }
 
-    for (old_path, &(_, _, was_avail)) in &existing {
-        if !seen_paths.contains(old_path) && was_avail {
-            tx.execute(
-                "UPDATE tracks SET is_available = 0 WHERE file_path = ?1",
-                params![old_path],
-            )?;
-            report.marked_unavailable += 1;
+    if !unpathed_walk_error {
+        for (old_path, &(_, _, was_avail)) in &existing {
+            if !seen_paths.contains(old_path)
+                && was_avail
+                && !errored_dirs
+                    .iter()
+                    .any(|d| Path::new(old_path).starts_with(d))
+            {
+                tx.execute(
+                    "UPDATE tracks SET is_available = 0 WHERE file_path = ?1",
+                    params![old_path],
+                )?;
+                report.marked_unavailable += 1;
+            }
         }
     }
 
@@ -552,6 +568,11 @@ pub fn apply_watch_event(
                     "cdg_pair" | "audio_lrc" => {
                         if let Some(audio_path) = find_companion_audio(&path) {
                             let audio_canon = canonicalize_maybe_missing(&audio_path);
+                            if let Some(ref root) = root_canon
+                                && !audio_canon.starts_with(root)
+                            {
+                                return Ok(false);
+                            }
                             store.mark_track_unavailable(&audio_canon.to_string_lossy())?;
                             let track = build_new_track(root_id, &path, &audio_canon, fmt);
                             store.upsert_track(&track)?;

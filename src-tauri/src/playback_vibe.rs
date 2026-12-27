@@ -150,19 +150,17 @@ pub fn spawn_vibe_worker(
                             }
                         }
                         VibeWorkerMsg::Skip => {
-                            if let Some(pl) = playlist.as_mut() {
+                            if samples.is_empty()
+                                && let Some(pl) = playlist.as_mut()
+                            {
                                 pl.next_track();
-                                persist_vibe_cursor(
-                                    db_path.as_ref(),
-                                    folder_path.as_ref(),
-                                    pl.cursor(),
-                                );
                             }
                             samples.clear();
                             cursor = 0;
-                            next_preloaded = None;
-                            preload_rx = None;
-                            preload_gen = preload_gen.wrapping_add(1);
+                            if next_preloaded.is_none() {
+                                preload_rx = None;
+                                preload_gen = preload_gen.wrapping_add(1);
+                            }
                             failed_streak = 0;
                         }
                         VibeWorkerMsg::RebindTx(new_tx, new_sr) => {
@@ -236,6 +234,9 @@ pub fn spawn_vibe_worker(
                 {
                     if cursor >= samples.len() {
                         if let Some((title, track_cursor, buf)) = next_preloaded.take() {
+                            if let Some(pl) = playlist.as_mut() {
+                                pl.next_track();
+                            }
                             *vibe_now_playing.lock().unwrap_or_else(|e| e.into_inner()) = title;
                             persist_vibe_cursor(
                                 db_path.as_ref(),
@@ -281,7 +282,6 @@ pub fn spawn_vibe_worker(
                             && let Some(next_path) = pl.current_track().map(Path::to_path_buf)
                         {
                             let next_idx = pl.cursor();
-                            pl.next_track();
                             preload_rx = Some(spawn_vibe_preload(
                                 preload_gen,
                                 next_path,
