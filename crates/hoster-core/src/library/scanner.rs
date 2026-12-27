@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -217,6 +218,42 @@ fn build_new_track(
     }
 }
 
+fn build_tracks_parallel(
+    root_id: i64,
+    pending: &[(PathBuf, PathBuf, &'static str)],
+) -> Vec<NewTrack> {
+    if pending.len() <= 1 {
+        return pending
+            .iter()
+            .map(|(p, tag, fmt)| build_new_track(root_id, p, tag, fmt))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(pending.len());
+    let next_idx = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next_idx = &next_idx;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= pending.len() {
+                        break;
+                    }
+                    let (path, tag_src, fmt) = &pending[i];
+                    let _ = tx.send(build_new_track(root_id, path, tag_src, fmt));
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect()
+    })
+}
+
 /// Recursively scans a library root, indexing new/modified karaoke tracks and
 /// flagging missing tracks `is_available = false` without deleting history.
 pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, ScanError> {
@@ -284,7 +321,7 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
         ..Default::default()
     };
     let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut to_upsert: Vec<NewTrack> = Vec::new();
+    let mut pending: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
 
     for (path, fmt) in all_files {
         let stem_key = path.parent().and_then(|p| {
@@ -326,8 +363,10 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
             continue;
         }
 
-        to_upsert.push(build_new_track(root_id, &path, &tag_source, fmt));
+        pending.push((path, tag_source, fmt));
     }
+
+    let to_upsert = build_tracks_parallel(root_id, &pending);
 
     let tx = store.conn_mut().transaction()?;
     for track in &to_upsert {

@@ -2,6 +2,7 @@ use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -213,26 +214,57 @@ pub async fn scan_library_root_cmd(
             })
             .collect();
         let total = unanalyzed.len();
-        for (idx, track) in unanalyzed.iter().enumerate() {
-            if let Ok(Some((dur, lufs, peak, lead, tail))) =
-                catch_unwind(AssertUnwindSafe(|| analyze_single_track(track)))
-            {
-                let _ = bg_store.update_track_analysis(track.id, dur, lufs, peak, lead, tail);
-            }
-            if idx % 5 == 0 || idx + 1 == total {
-                let _ = app_clone.emit_to(
-                    "booth",
-                    "library:scan-progress",
-                    LibraryScanProgress {
-                        root_path: trimmed.clone(),
-                        phase: "analyzing".to_string(),
-                        discovered: report.discovered,
-                        indexed: report.indexed,
-                        analyzed: idx + 1,
-                        total_to_analyze: total,
-                    },
-                );
-            }
+        if total > 0 {
+            // Reserve one core so booth UI and real-time audio stay responsive during large scans.
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .saturating_sub(1)
+                .max(1)
+                .min(total);
+            let next_idx = AtomicUsize::new(0);
+            let (tx, rx) = mpsc::channel();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    let next_idx = &next_idx;
+                    let tracks = &unanalyzed;
+                    s.spawn(move || {
+                        loop {
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= tracks.len() {
+                                break;
+                            }
+                            let res =
+                                catch_unwind(AssertUnwindSafe(|| analyze_single_track(&tracks[i])))
+                                    .ok()
+                                    .flatten();
+                            let _ = tx.send((tracks[i].id, res));
+                        }
+                    });
+                }
+                drop(tx);
+                for (completed, (track_id, analysis)) in rx.into_iter().enumerate() {
+                    if let Some((dur, lufs, peak, lead, tail)) = analysis {
+                        let _ =
+                            bg_store.update_track_analysis(track_id, dur, lufs, peak, lead, tail);
+                    }
+                    if completed % 5 == 0 || completed + 1 == total {
+                        let _ = app_clone.emit_to(
+                            "booth",
+                            "library:scan-progress",
+                            LibraryScanProgress {
+                                root_path: trimmed.clone(),
+                                phase: "analyzing".to_string(),
+                                discovered: report.discovered,
+                                indexed: report.indexed,
+                                analyzed: completed + 1,
+                                total_to_analyze: total,
+                            },
+                        );
+                    }
+                }
+            });
         }
 
         let _ = app_clone.emit_to(
