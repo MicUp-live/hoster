@@ -46,7 +46,7 @@ export function eventToShortcut(event) {
   const parts = []
   if (event.ctrlKey) parts.push('ctrl')
   if (event.altKey) parts.push('alt')
-  if (event.shiftKey && key.length === 1 && /[a-zA-Z]/.test(key)) {
+  if (event.shiftKey && (key.length > 1 || /[a-zA-Z]/.test(key))) {
     parts.push('shift')
   }
   if (event.metaKey) parts.push('meta')

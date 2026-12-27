@@ -6,6 +6,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+TAURI_CLI_VERSION="${TAURI_CLI_VERSION:-2.5.0}"
+
 case "$(uname -s)" in
   Darwin)
     if command -v brew >/dev/null 2>&1; then
@@ -26,5 +28,5 @@ esac
 if cargo tauri --version >/dev/null 2>&1; then
   exec cargo tauri build "$@"
 else
-  exec npx --yes @tauri-apps/cli@2 build "$@"
+  exec npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build "$@"
 fi
