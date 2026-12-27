@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -7,7 +7,7 @@ use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audio::mixer::{MixerConfig, MixerHandles, OutputRouting, RealtimeMixer};
+use crate::audio::mixer::{AudioClock, MixerConfig, MixerHandles, OutputRouting, RealtimeMixer};
 
 #[derive(Debug, Error)]
 pub enum AudioOutputError {
@@ -192,15 +192,41 @@ pub struct PreviewOutputStream {
     pub sample_rate: u32,
     muted: Arc<AtomicBool>,
     flush: Arc<AtomicBool>,
+    seek_pts_ns: Arc<AtomicU64>,
+    tempo_ratio_bits: Arc<AtomicU32>,
+    clock: Arc<AudioClock>,
 }
 
 impl PreviewOutputStream {
+    #[must_use]
+    pub fn clock(&self) -> Arc<AudioClock> {
+        Arc::clone(&self.clock)
+    }
+
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Release);
     }
 
     pub fn request_flush(&self) {
         self.flush.store(true, Ordering::Release);
+    }
+
+    pub fn seek_pts_ms(&self, target_ms: u64) {
+        let ns = target_ms.saturating_mul(1_000_000);
+        self.seek_pts_ns.store(ns, Ordering::Release);
+        self.flush.store(true, Ordering::Release);
+        self.clock.store_pts_ns(ns, ns);
+    }
+
+    pub fn set_tempo_ratio(&self, ratio: f32) {
+        let clamped = if ratio.is_finite() {
+            ratio.clamp(0.80, 1.20)
+        } else {
+            1.0
+        };
+        self.tempo_ratio_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        self.clock.store_tempo_ratio(clamped);
     }
 
     pub fn start(device_name: &str) -> Result<(Self, Producer<[f32; 2]>), AudioOutputError> {
@@ -223,21 +249,40 @@ impl PreviewOutputStream {
         let (tx, mut rx) = RingBuffer::<[f32; 2]>::new(ring_frames);
         let muted = Arc::new(AtomicBool::new(true));
         let flush = Arc::new(AtomicBool::new(false));
+        let seek_pts_ns = Arc::new(AtomicU64::new(u64::MAX));
+        let tempo_ratio_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let clock = Arc::new(AudioClock::new());
         let cb_muted = Arc::clone(&muted);
         let cb_flush = Arc::clone(&flush);
+        let cb_seek = Arc::clone(&seek_pts_ns);
+        let cb_tempo = Arc::clone(&tempo_ratio_bits);
+        let cb_clock = Arc::clone(&clock);
+        let ns_per_frame = 1_000_000_000.0_f64 / f64::from(sample_rate.max(1));
+        let mut audio_pts_ns_f64 = 0.0_f64;
+        let mut visual_pts_ns_f64 = 0.0_f64;
 
         let stream_config: cpal::StreamConfig = chosen_cfg.into();
         let render_stereo = move |out: &mut [f32]| {
+            let pending_seek = cb_seek.swap(u64::MAX, Ordering::AcqRel);
+            if pending_seek != u64::MAX {
+                audio_pts_ns_f64 = pending_seek as f64;
+                visual_pts_ns_f64 = pending_seek as f64;
+            }
             if cb_flush.swap(false, Ordering::AcqRel) {
                 while rx.pop().is_ok() {}
             }
             let is_muted = cb_muted.load(Ordering::Acquire);
+            let tempo_ratio = f64::from(f32::from_bits(cb_tempo.load(Ordering::Acquire)));
             let frames = out.len() / ch_usize;
             for f in 0..frames {
                 let [l, r] = if is_muted {
                     [0.0, 0.0]
+                } else if let Ok(frame) = rx.pop() {
+                    audio_pts_ns_f64 += ns_per_frame;
+                    visual_pts_ns_f64 += ns_per_frame * tempo_ratio;
+                    frame
                 } else {
-                    rx.pop().unwrap_or([0.0, 0.0])
+                    [0.0, 0.0]
                 };
                 let base = f * ch_usize;
                 if ch_usize == 1 {
@@ -250,6 +295,7 @@ impl PreviewOutputStream {
                     }
                 }
             }
+            cb_clock.store_pts_ns(audio_pts_ns_f64 as u64, visual_pts_ns_f64 as u64);
         };
 
         let stream = match sample_format {
@@ -312,6 +358,9 @@ impl PreviewOutputStream {
                 sample_rate,
                 muted,
                 flush,
+                seek_pts_ns,
+                tempo_ratio_bits,
+                clock,
             },
             tx,
         ))

@@ -34,9 +34,9 @@ pub enum StageWorkerMsg {
     },
 }
 
-fn emit_cdg_frame(app: &AppHandle, rgba: Vec<u8>) {
-    let _ = app.emit_to("stage", "stage:cdg-frame", &rgba);
-    let _ = app.emit_to("booth", "stage:cdg-frame", rgba);
+fn emit_cdg_frame(app: &AppHandle, frame: String) {
+    let _ = app.emit_to("stage", "stage:cdg-frame", &frame);
+    let _ = app.emit_to("booth", "stage:cdg-frame", frame);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,7 +309,7 @@ pub fn spawn_stage_worker(
                                     if let Some(cdg) = prepared.cdg.as_mut()
                                         && cdg.seek_ms(start_ms)
                                     {
-                                        emit_cdg_frame(&app, cdg.render_rgba());
+                                        emit_cdg_frame(&app, cdg.render_indexed_packet_base64());
                                     }
                                     active = Some(prepared);
                                     paused = false;
@@ -374,7 +374,7 @@ pub fn spawn_stage_worker(
                                 if let Some(cdg) = a.cdg.as_mut()
                                     && cdg.seek_ms(clamped)
                                 {
-                                    emit_cdg_frame(&app, cdg.render_rgba());
+                                    emit_cdg_frame(&app, cdg.render_indexed_packet_base64());
                                 }
                                 if let Ok(mut guard) = cmd_tx.lock()
                                     && let Some(tx) = guard.as_mut()
@@ -504,7 +504,7 @@ pub fn spawn_stage_worker(
                             && cdg.seek_ms(pts_ms)
                         {
                             last_cdg = Instant::now();
-                            emit_cdg_frame(&app, cdg.render_rgba());
+                            emit_cdg_frame(&app, cdg.render_indexed_packet_base64());
                         }
                         if let Some(lrc) = a.lrc.as_ref() {
                             let idx = lrc.active_line_index(pts_ms);

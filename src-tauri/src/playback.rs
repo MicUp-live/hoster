@@ -88,25 +88,34 @@ impl PlaybackRuntime {
                 }
             });
 
-        let (output_sr, initial_clock, cmd_tx, stage_tx, vibe_tx, preview_tx) =
-            match init_rx.recv().ok().flatten() {
-                Some((sr, handles)) => (
-                    sr,
-                    handles.clock,
-                    Arc::new(Mutex::new(Some(handles.cmd_tx))),
-                    Some(handles.stage_tx),
-                    Some(handles.vibe_tx),
-                    Some(handles.preview_tx),
-                ),
-                None => (
-                    48_000,
-                    Arc::new(AudioClock::new()),
-                    Arc::new(Mutex::new(None)),
-                    None,
-                    None,
-                    None,
-                ),
-            };
+        let (
+            output_sr,
+            initial_clock,
+            initial_preview_clock,
+            cmd_tx,
+            stage_tx,
+            vibe_tx,
+            preview_tx,
+        ) = match init_rx.recv().ok().flatten() {
+            Some((sr, handles)) => (
+                sr,
+                handles.clock,
+                handles.preview_clock,
+                Arc::new(Mutex::new(Some(handles.cmd_tx))),
+                Some(handles.stage_tx),
+                Some(handles.vibe_tx),
+                Some(handles.preview_tx),
+            ),
+            None => (
+                48_000,
+                Arc::new(AudioClock::new()),
+                Arc::new(AudioClock::new()),
+                Arc::new(Mutex::new(None)),
+                None,
+                None,
+                None,
+            ),
+        };
 
         let clock = Arc::new(Mutex::new(Arc::clone(&initial_clock)));
         let active_visual = Arc::new(Mutex::new(StageVisualMode::IdleBackdrop));
@@ -148,6 +157,7 @@ impl PlaybackRuntime {
             app,
             output_sr,
             initial_preview_device,
+            initial_preview_clock,
             Arc::clone(&cmd_tx),
             preview_tx,
             preview_rx,
@@ -192,9 +202,11 @@ impl PlaybackRuntime {
         let _ = self
             .vibe_ctrl
             .send(VibeWorkerMsg::RebindTx(Some(handles.vibe_tx), sr));
-        let _ = self
-            .preview_ctrl
-            .send(PreviewWorkerMsg::RebindTx(Some(handles.preview_tx), sr));
+        let _ = self.preview_ctrl.send(PreviewWorkerMsg::RebindTx {
+            preview_tx: Some(handles.preview_tx),
+            output_sr: sr,
+            clock: handles.preview_clock,
+        });
         Ok(sr)
     }
 

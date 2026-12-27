@@ -185,6 +185,62 @@ impl CdgPlayer {
             }
         }
     }
+
+    /// Renders a compact base64-encoded indexed frame (`17 * 4` RGBA CLUT bytes + `300 * 216`
+    /// palette indices, where index 16 is transparent) to avoid serializing 259 KB RGBA JSON arrays.
+    #[must_use]
+    pub fn render_indexed_packet_base64(&self) -> String {
+        let mut raw = Vec::with_capacity(68 + CDG_WIDTH * CDG_HEIGHT);
+        for rgba in &self.state.clut {
+            raw.extend_from_slice(rgba);
+        }
+        raw.extend_from_slice(&[0, 0, 0, 0]);
+        let h_off = usize::from(self.state.h_offset);
+        let v_off = usize::from(self.state.v_offset);
+        for y in 0..CDG_HEIGHT {
+            let in_border_y = !(BORDER_Y..(CDG_HEIGHT - BORDER_Y)).contains(&y);
+            for x in 0..CDG_WIDTH {
+                let in_border_x = !(BORDER_X..(CDG_WIDTH - BORDER_X)).contains(&x);
+                let color_idx = if in_border_x || in_border_y {
+                    self.state.border_color & 0x0F
+                } else {
+                    let sx = (x + h_off).min(CDG_WIDTH - 1);
+                    let sy = (y + v_off).min(CDG_HEIGHT - 1);
+                    self.state.pixels[sy * CDG_WIDTH + sx] & 0x0F
+                };
+                if self.state.transparent_color == Some(color_idx) {
+                    raw.push(16);
+                } else {
+                    raw.push(color_idx);
+                }
+            }
+        }
+        encode_base64(&raw)
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[must_use]

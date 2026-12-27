@@ -57,6 +57,8 @@ pub enum MixerCommand {
     SetTempoRatio(f32),
     ResetStageClock,
     SeekStagePtsMs(u64),
+    SetPreviewTempoRatio(f32),
+    SeekPreviewPtsMs(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,6 +138,16 @@ impl AudioClock {
     pub fn tempo_ratio(&self) -> f32 {
         f32::from_bits(self.tempo_ratio_bits.load(Ordering::Acquire))
     }
+
+    pub(crate) fn store_pts_ns(&self, audio_ns: u64, visual_ns: u64) {
+        self.audio_pts_ns.store(audio_ns, Ordering::Release);
+        self.visual_pts_ns.store(visual_ns, Ordering::Release);
+    }
+
+    pub(crate) fn store_tempo_ratio(&self, ratio: f32) {
+        self.tempo_ratio_bits
+            .store(ratio.to_bits(), Ordering::Release);
+    }
 }
 
 /// Producer-side handle for pushing stereo `[L, R]` frames and lock-free mixer commands.
@@ -145,6 +157,7 @@ pub struct MixerHandles {
     pub preview_tx: Producer<[f32; 2]>,
     pub cmd_tx: Producer<MixerCommand>,
     pub clock: Arc<AudioClock>,
+    pub preview_clock: Arc<AudioClock>,
 }
 
 /// Strictly real-time, lock-free, zero-allocation dual-bus + PFL preview audio mixer (HC01, HC02).
@@ -155,6 +168,7 @@ pub struct RealtimeMixer {
     preview_rx: Consumer<[f32; 2]>,
     cmd_rx: Consumer<MixerCommand>,
     clock: Arc<AudioClock>,
+    preview_clock: Arc<AudioClock>,
     sample_rate: u32,
     routing: OutputRouting,
     state: BusState,
@@ -178,6 +192,9 @@ pub struct RealtimeMixer {
     tempo_ratio: f64,
     audio_pts_ns_f64: f64,
     visual_pts_ns_f64: f64,
+    preview_tempo_ratio: f64,
+    preview_audio_pts_ns_f64: f64,
+    preview_visual_pts_ns_f64: f64,
 }
 
 impl RealtimeMixer {
@@ -191,6 +208,7 @@ impl RealtimeMixer {
         let (preview_tx, preview_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(64);
         let clock = Arc::new(AudioClock::new());
+        let preview_clock = Arc::new(AudioClock::new());
 
         let sr = cfg.sample_rate.max(1);
         let fade_to_stage_frames =
@@ -210,6 +228,7 @@ impl RealtimeMixer {
             preview_rx,
             cmd_rx,
             clock: Arc::clone(&clock),
+            preview_clock: Arc::clone(&preview_clock),
             sample_rate: sr,
             routing: cfg.routing,
             state: BusState::IdleVibe,
@@ -233,6 +252,9 @@ impl RealtimeMixer {
             tempo_ratio: 1.0,
             audio_pts_ns_f64: 0.0,
             visual_pts_ns_f64: 0.0,
+            preview_tempo_ratio: 1.0,
+            preview_audio_pts_ns_f64: 0.0,
+            preview_visual_pts_ns_f64: 0.0,
         };
 
         let handles = MixerHandles {
@@ -241,6 +263,7 @@ impl RealtimeMixer {
             preview_tx,
             cmd_tx,
             clock,
+            preview_clock,
         };
         (mixer, handles)
     }
@@ -323,12 +346,16 @@ impl RealtimeMixer {
                 self.preview_mix = 0.0;
             }
 
+            let mut preview_consumed = false;
             let preview_frame = if self.preview_active || self.preview_mix > 0.0 {
                 match self.preview_rx.pop() {
-                    Ok([l, r]) => [
-                        if l.is_finite() { l } else { 0.0 },
-                        if r.is_finite() { r } else { 0.0 },
-                    ],
+                    Ok([l, r]) => {
+                        preview_consumed = true;
+                        [
+                            if l.is_finite() { l } else { 0.0 },
+                            if r.is_finite() { r } else { 0.0 },
+                        ]
+                    }
                     Err(_) => [0.0, 0.0],
                 }
             } else {
@@ -378,7 +405,7 @@ impl RealtimeMixer {
                 }
             }
 
-            // Only advance Stage PTS when an actual Stage frame was consumed (never during xrun silence).
+            // Only advance Stage/Preview PTS when an actual frame was consumed (never during xrun silence).
             if stage_consumed
                 && matches!(
                     self.state,
@@ -388,18 +415,22 @@ impl RealtimeMixer {
                 self.audio_pts_ns_f64 += ns_per_frame;
                 self.visual_pts_ns_f64 += ns_per_frame * self.tempo_ratio;
             }
+            if preview_consumed && self.preview_active {
+                self.preview_audio_pts_ns_f64 += ns_per_frame;
+                self.preview_visual_pts_ns_f64 += ns_per_frame * self.preview_tempo_ratio;
+            }
         }
 
         if xruns > 0 {
             self.clock.xrun_count.fetch_add(xruns, Ordering::Relaxed);
         }
         self.clock
-            .audio_pts_ns
-            .store(self.audio_pts_ns_f64 as u64, Ordering::Release);
-        self.clock
-            .visual_pts_ns
-            .store(self.visual_pts_ns_f64 as u64, Ordering::Release);
+            .store_pts_ns(self.audio_pts_ns_f64 as u64, self.visual_pts_ns_f64 as u64);
         self.clock.state.store(self.state as u8, Ordering::Release);
+        self.preview_clock.store_pts_ns(
+            self.preview_audio_pts_ns_f64 as u64,
+            self.preview_visual_pts_ns_f64 as u64,
+        );
     }
 
     fn drain_commands(&mut self) {
@@ -498,6 +529,21 @@ impl RealtimeMixer {
                     let ns = (target_ms as f64) * 1_000_000.0;
                     self.audio_pts_ns_f64 = ns;
                     self.visual_pts_ns_f64 = ns;
+                }
+                MixerCommand::SetPreviewTempoRatio(ratio) => {
+                    if !ratio.is_finite() {
+                        continue;
+                    }
+                    let clamped = ratio.clamp(0.80, 1.20);
+                    self.preview_tempo_ratio = f64::from(clamped);
+                    self.preview_clock.store_tempo_ratio(clamped);
+                }
+                MixerCommand::SeekPreviewPtsMs(target_ms) => {
+                    while self.preview_rx.pop().is_ok() {}
+                    let ns = (target_ms as f64) * 1_000_000.0;
+                    self.preview_audio_pts_ns_f64 = ns;
+                    self.preview_visual_pts_ns_f64 = ns;
+                    self.preview_clock.store_pts_ns(ns as u64, ns as u64);
                 }
             }
         }

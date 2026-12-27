@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
+import { drawCdgFrame } from '../shared/cdgFrame.js'
 import './decks.css'
 
 export function StageConfidenceMirror({ projection, cdgFrameRgba, fill = false }) {
@@ -8,19 +9,8 @@ export function StageConfidenceMirror({ projection, cdgFrameRgba, fill = false }
   const isCdg = scene === 'performance' && visual.kind === 'cdg_canvas'
 
   useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas || !cdgFrameRgba || !isCdg) return
-    const width = visual.width || 300
-    const height = visual.height || 216
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width
-      canvas.height = height
-    }
-    const ctx = canvas.getContext('2d')
-    if (ctx && cdgFrameRgba.length === width * height * 4) {
-      const imageData = new ImageData(new Uint8ClampedArray(cdgFrameRgba), width, height)
-      ctx.putImageData(imageData, 0, 0)
-    }
+    if (!isCdg) return
+    drawCdgFrame(canvasRef.current, cdgFrameRgba, visual.width || 300, visual.height || 216)
   }, [cdgFrameRgba, isCdg, visual.width, visual.height])
 
   const activeLrcLine =

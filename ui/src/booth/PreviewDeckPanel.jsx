@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
+import { drawCdgFrame } from '../shared/cdgFrame.js'
 import { formatDurationMs } from './queueHelpers.js'
 
 export function PreviewDeckPanel({
@@ -20,18 +21,8 @@ export function PreviewDeckPanel({
   const isCdg = isActive && preview.visual_kind === 'cdg'
 
   useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas || !previewCdgRgba || !isCdg) return
-    const width = 300
-    const height = 216
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width
-      canvas.height = height
-    }
-    const ctx = canvas.getContext('2d')
-    if (ctx && previewCdgRgba.length === width * height * 4) {
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(previewCdgRgba), width, height), 0, 0)
-    }
+    if (!isCdg) return
+    drawCdgFrame(canvasRef.current, previewCdgRgba, 300, 216)
   }, [previewCdgRgba, isCdg])
 
   const keyChange = preview?.key_change ?? 0
@@ -40,7 +31,7 @@ export function PreviewDeckPanel({
   const mux = preview?.multiplex_mode ?? 'stereo'
   const durationMs = preview?.duration_ms ?? 0
   const posMs = preview?.position_ms ?? 0
-  const pct = durationMs > 0 ? Math.min(100, Math.round((posMs / durationMs) * 100)) : 0
+  const pct = durationMs > 0 ? Math.max(0, Math.min(100, (posMs / durationMs) * 100)) : 0
   const nextMux = mux === 'stereo' ? 'left_mono' : mux === 'left_mono' ? 'right_mono' : 'stereo'
 
   const handleScrub = (e) => {
@@ -137,7 +128,7 @@ export function PreviewDeckPanel({
             }
           }}
         >
-          <div class="preview-scrub-fill" style={{ width: `${pct}%` }} />
+          <div class="preview-scrub-fill" style={{ width: `${pct.toFixed(2)}%` }} />
         </div>
         <span class="cue-marker">{formatDurationMs(durationMs)}</span>
       </div>

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
+import { drawCdgFrame } from '../shared/cdgFrame.js'
 import { syncVideoToAudioClock } from './sync.js'
 import './stage.css'
 
@@ -30,19 +31,13 @@ export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) 
   ])
 
   useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas || !cdgFrameRgba || projection?.visual_mode?.kind !== 'cdg_canvas') return
-    const width = projection.visual_mode.width || 300
-    const height = projection.visual_mode.height || 216
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width
-      canvas.height = height
-    }
-    const ctx = canvas.getContext('2d')
-    if (ctx && cdgFrameRgba.length === width * height * 4) {
-      const imageData = new ImageData(new Uint8ClampedArray(cdgFrameRgba), width, height)
-      ctx.putImageData(imageData, 0, 0)
-    }
+    if (projection?.visual_mode?.kind !== 'cdg_canvas') return
+    drawCdgFrame(
+      canvasRef.current,
+      cdgFrameRgba,
+      projection.visual_mode.width || 300,
+      projection.visual_mode.height || 216
+    )
   }, [cdgFrameRgba, projection?.visual_mode])
 
   const scene = projection?.scene ?? 'idle'
