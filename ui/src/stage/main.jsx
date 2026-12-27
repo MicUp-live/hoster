@@ -19,6 +19,7 @@ const stageProjectionSignal = signal({
 })
 
 const cdgFrameSignal = signal(null)
+const stageTickSignal = signal({ audio_pts_ms: 0, is_playing: false })
 
 class StageErrorBoundary extends Component {
   constructor(props) {
@@ -79,11 +80,15 @@ function StageApp() {
         .then(async ({ getCurrentWebviewWindow }) => {
           // Backend uses `app.emit_to("stage", ...)`; webview-targeted events require a webview listener.
           const webview = getCurrentWebviewWindow()
-          const [u1, u2, u3] = await Promise.all([
+          const results = await Promise.allSettled([
             webview.listen('stage:projection', (event) => {
               const next = event.payload
               if (next?.scene !== 'performance' || next?.visual_mode?.kind !== 'cdg_canvas') {
                 cdgFrameSignal.value = null
+              }
+              stageTickSignal.value = {
+                audio_pts_ms: next?.audio_pts_ms ?? 0,
+                is_playing: next?.is_playing ?? false,
               }
               stageProjectionSignal.value = next
             }),
@@ -93,22 +98,31 @@ function StageApp() {
             webview.listen('playback:tick', (event) => {
               const tick = event.payload
               if (!tick) return
-              stageProjectionSignal.value = {
-                ...stageProjectionSignal.value,
+              stageTickSignal.value = {
                 audio_pts_ms: tick.audio_pts_ms,
                 is_playing: tick.is_playing,
-                visual_mode: tick.visual_mode ?? stageProjectionSignal.value.visual_mode,
+              }
+              const cur = stageProjectionSignal.value
+              if (cur?.scene === 'performance' && tick.visual_mode) {
+                const prevVm = cur.visual_mode
+                const nextVm = tick.visual_mode
+                const vmChanged =
+                  prevVm?.kind !== nextVm?.kind ||
+                  prevVm?.active_index !== nextVm?.active_index ||
+                  prevVm?.media_token !== nextVm?.media_token
+                if (vmChanged) {
+                  stageProjectionSignal.value = { ...cur, visual_mode: nextVm }
+                }
               }
             }),
           ])
+          const unsubs = results
+            .filter((r) => r.status === 'fulfilled')
+            .map((r) => r.value)
           if (disposed) {
-            u1()
-            u2()
-            u3()
+            unsubs.forEach((u) => u())
           } else {
-            unlistenProjection = u1
-            unlistenCdg = u2
-            unlistenTick = u3
+            unlistenProjection = () => unsubs.forEach((u) => u())
           }
         })
         .catch((err) => {
@@ -152,7 +166,8 @@ function StageApp() {
     <StageErrorBoundary resetKey={resetKey}>
       <StageDisplay
         projection={proj}
-        cdgFrameRgba={cdgFrameSignal.value}
+        cdgSignal={cdgFrameSignal}
+        tickSignal={stageTickSignal}
         showCornerQr={showCornerQr}
       />
     </StageErrorBoundary>

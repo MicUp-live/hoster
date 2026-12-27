@@ -50,12 +50,18 @@ export function BoothApp() {
 
   const refresh = async () => {
     const seq = ++refreshSeqRef.current
-    const [snap, devs, mons] = await Promise.all([
+    const [snapRes, devsRes, monsRes] = await Promise.allSettled([
       invokeTauri('get_booth_snapshot'),
       invokeTauri('list_audio_devices_cmd'),
       invokeTauri('list_stage_monitors'),
     ])
     if (seq !== refreshSeqRef.current) return
+    for (const r of [snapRes, devsRes, monsRes]) {
+      if (r.status === 'rejected') reportError(r.reason)
+    }
+    const snap = snapRes.status === 'fulfilled' ? snapRes.value : null
+    const devs = devsRes.status === 'fulfilled' ? devsRes.value : null
+    const mons = monsRes.status === 'fulfilled' ? monsRes.value : null
     if (snap) {
       setSnapshot(snap)
       if (snap.transport) {
@@ -139,7 +145,7 @@ export function BoothApp() {
           audio_pts_ms: tick.audio_pts_ms,
           duration_ms: tick.duration_ms,
           is_playing: tick.is_playing,
-          vibe_now_playing: tick.vibe_now_playing ?? null,
+          vibe_now_playing: tick.vibe_now_playing !== undefined ? tick.vibe_now_playing : stageTickSignal.value.vibe_now_playing,
           cue: tick.cue ?? stageTickSignal.value.cue,
         }
       },

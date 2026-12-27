@@ -172,7 +172,8 @@ export function LibraryPane({
             ) : (
               <ul class="library-list">
                 {results.map((group) => {
-                  const primary = group.renditions[0]
+                  const renditions = Array.isArray(group.renditions) ? group.renditions : []
+                  const primary = renditions[0]
                   const isOpen = expandedKey === group.canonical_key
                   return (
                     <li key={group.canonical_key} class="library-group">
@@ -187,7 +188,7 @@ export function LibraryPane({
                           )}
                         </div>
                         <div class="library-group-actions">
-                          {group.renditions.length > 1 && (
+                          {renditions.length > 1 && (
                             <button
                               type="button"
                               class="btn btn--sm"
@@ -195,7 +196,7 @@ export function LibraryPane({
                                 setExpandedKey(isOpen ? null : group.canonical_key)
                               }
                             >
-                              {group.renditions.length} versions
+                              {renditions.length} versions
                             </button>
                           )}
                           {primary && onPreviewTrack && (
@@ -225,7 +226,7 @@ export function LibraryPane({
 
                       {isOpen && (
                         <ul class="rendition-list">
-                          {group.renditions.map((r) => (
+                          {renditions.map((r) => (
                             <li key={r.id} class="rendition-row">
                               <span class="mono-pill">
                                 {r.brand || 'Unknown'} · {r.disc || r.format}

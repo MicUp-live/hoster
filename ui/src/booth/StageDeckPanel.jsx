@@ -24,14 +24,15 @@ export function StageDeckPanel({
   const [bgFolderOpen, setBgFolderOpen] = useState(false)
   const [bgFolderDraft, setBgFolderDraft] = useState('')
   const tick = stageTickSignal.value
+  const baseTransport = transportProp ?? {}
   const transport = {
-    ...transportProp,
-    audio_pts_ms: tick.audio_pts_ms ?? transportProp.audio_pts_ms,
-    duration_ms: tick.duration_ms ?? transportProp.duration_ms,
-    is_playing: tick.is_playing ?? transportProp.is_playing,
+    ...baseTransport,
+    audio_pts_ms: tick.audio_pts_ms ?? baseTransport.audio_pts_ms,
+    duration_ms: tick.duration_ms ?? baseTransport.duration_ms,
+    is_playing: tick.is_playing ?? baseTransport.is_playing,
     vibe_now_playing:
-      tick.vibe_now_playing !== undefined ? tick.vibe_now_playing : transportProp.vibe_now_playing,
-    cue: tick.cue ?? transportProp.cue,
+      tick.vibe_now_playing !== undefined ? tick.vibe_now_playing : baseTransport.vibe_now_playing,
+    cue: tick.cue ?? baseTransport.cue,
   }
 
   const keyChange = activeSinger?.key_change ?? 0

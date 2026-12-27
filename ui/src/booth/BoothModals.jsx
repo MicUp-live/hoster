@@ -83,8 +83,10 @@ export function SyncDialog({
 
   const handleSave = async (e) => {
     e.preventDefault()
-    if (!patInput.trim()) return
+    if (busy || !patInput.trim()) return
+    setBusy(true)
     setErrorMsg('')
+    setStatusMsg('')
     try {
       await onSavePat(patInput.trim())
       setPatInput('')
@@ -100,12 +102,15 @@ export function SyncDialog({
       }
     } catch (err) {
       setErrorMsg(String(err))
+    } finally {
+      setBusy(false)
     }
   }
 
   const handleCreateEvent = async (e) => {
     e.preventDefault()
-    if (!newEventName.trim() || !selectedSongbook || !onCreateEvent) return
+    if (busy || !newEventName.trim() || !selectedSongbook || !onCreateEvent) return
+    setBusy(true)
     setErrorMsg('')
     setStatusMsg('Creating cloud event on micup.live...')
     try {
@@ -116,11 +121,14 @@ export function SyncDialog({
     } catch (err) {
       setStatusMsg('')
       setErrorMsg(String(err))
+    } finally {
+      setBusy(false)
     }
   }
 
   const handlePull = async () => {
-    if (!selectedSongbook || !onPullSongbook) return
+    if (busy || !selectedSongbook || !onPullSongbook) return
+    setBusy(true)
     setErrorMsg('')
     setStatusMsg('Pulling cloud songbook songs to local library...')
     try {
@@ -131,11 +139,14 @@ export function SyncDialog({
     } catch (err) {
       setStatusMsg('')
       setErrorMsg(String(err))
+    } finally {
+      setBusy(false)
     }
   }
 
   const handleUpload = async () => {
-    if (!selectedSongbook) return
+    if (busy || !selectedSongbook) return
+    setBusy(true)
     setErrorMsg('')
     setStatusMsg('Uploading local library manifest to micup.live...')
     try {
@@ -145,6 +156,8 @@ export function SyncDialog({
     } catch (err) {
       setStatusMsg('')
       setErrorMsg(String(err))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -191,7 +204,7 @@ export function SyncDialog({
               value={patInput}
               onInput={(e) => setPatInput(e.currentTarget.value)}
             />
-            <button type="submit" class="btn btn--accent btn--sm">
+            <button type="submit" class="btn btn--accent btn--sm" disabled={busy}>
               Save PAT
             </button>
             {patConfigured && (
@@ -205,10 +218,19 @@ export function SyncDialog({
                     return
                   }
                   setConfirmClearPat(false)
-                  setEvents([])
-                  setSongbooks([])
-                  setSelectedSongbook('')
-                  await onClearPat?.()
+                  setBusy(true)
+                  setErrorMsg('')
+                  try {
+                    await onClearPat?.()
+                    setEvents([])
+                    setSongbooks([])
+                    setSelectedSongbook('')
+                    setStatusMsg('PAT cleared from OS Keyring.')
+                  } catch (err) {
+                    setErrorMsg(String(err))
+                  } finally {
+                    setBusy(false)
+                  }
                 }}
               >
                 {confirmClearPat ? 'Confirm Clear?' : 'Clear'}
@@ -233,12 +255,17 @@ export function SyncDialog({
                       <button
                         type="button"
                         class="btn btn--sm btn--go"
+                        disabled={busy}
                         onClick={async () => {
+                          setBusy(true)
+                          setErrorMsg('')
                           try {
                             await onAttachEvent(ev)
                             onClose()
                           } catch (err) {
                             setErrorMsg(String(err))
+                          } finally {
+                            setBusy(false)
                           }
                         }}
                       >
@@ -312,7 +339,7 @@ export function SyncDialog({
                 <button
                   type="button"
                   class="btn btn--accent btn--sm"
-                  disabled={!selectedSongbook}
+                  disabled={busy || !selectedSongbook}
                   onClick={handleUpload}
                 >
                   Sync Catalog
@@ -349,7 +376,7 @@ export function SyncDialog({
                   <button
                     type="submit"
                     class="btn btn--go btn--sm"
-                    disabled={!selectedSongbook || !newEventName.trim()}
+                    disabled={busy || !selectedSongbook || !newEventName.trim()}
                   >
                     Create
                   </button>
@@ -378,7 +405,7 @@ export function SyncDialog({
                   <button
                     type="button"
                     class="btn btn--sm"
-                    disabled={!selectedSongbook}
+                    disabled={busy || !selectedSongbook}
                     onClick={handlePull}
                   >
                     Pull Songs

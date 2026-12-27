@@ -25,17 +25,18 @@ export function StageBridge({
 
   const preppedId =
     previewQueueItemIdSignal.value ?? (previewProp?.active ? previewProp.queue_item_id : null)
-  const isPlaying = stageIsPlayingSignal.value ?? transport.is_playing
+  const isPlaying = stageIsPlayingSignal.value ?? transport?.is_playing ?? false
+  const scene = transport?.scene ?? 'idle'
   const previewIdx = preppedId ? queue.findIndex((q) => q.id === preppedId) : -1
-  const previewIsNotNext = transport.scene === 'idle' && previewIdx > 0
+  const previewIsNotNext = scene === 'idle' && previewIdx > 0
   const previewSinger = previewIsNotNext ? queue[previewIdx] : null
 
   const primaryLabel =
-    transport.scene === 'idle'
+    scene === 'idle'
       ? previewIsNotNext
         ? `Call #${previewIdx + 1} → Stage`
         : 'Call → Stage'
-      : transport.scene === 'call_to_stage'
+      : scene === 'call_to_stage'
         ? 'Start Singer ▶'
         : isPlaying
           ? 'Pause Stage'

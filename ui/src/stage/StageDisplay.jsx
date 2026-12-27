@@ -9,47 +9,83 @@ function qrDataUrl(svgMarkup) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`
 }
 
-export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) {
-  const videoRef = useRef(null)
+function StageCdgCanvas({ cdgSignal, cdgFrameRgba, width, height }) {
   const canvasRef = useRef(null)
-  const activeLrcRef = useRef(null)
-  const [videoFailedToken, setVideoFailedToken] = useState(null)
-
-  const mediaToken = projection?.visual_mode?.media_token ?? null
-  const videoFailed = Boolean(mediaToken && videoFailedToken === mediaToken)
+  const frame = cdgSignal ? cdgSignal.value : cdgFrameRgba
 
   useEffect(() => {
-    if (projection?.visual_mode?.kind === 'video' && !videoFailed) {
-      syncVideoToAudioClock(
-        videoRef.current,
-        projection.audio_pts_ms,
-        projection.tempo_ratio,
-        projection.is_playing ?? true
-      )
+    drawCdgFrame(canvasRef.current, frame, width || 300, height || 216)
+  }, [frame, width, height])
+
+  return <canvas ref={canvasRef} class="stage-cdg-canvas" />
+}
+
+function StageVideoPlayer({
+  mediaToken,
+  tickSignal,
+  fallbackPtsMs,
+  tempoRatio,
+  fallbackPlaying,
+  onStage,
+}) {
+  const videoRef = useRef(null)
+  const [videoFailedToken, setVideoFailedToken] = useState(null)
+  const tick = tickSignal?.value
+  const audioPtsMs = tick?.audio_pts_ms ?? fallbackPtsMs
+  const isPlaying = tick?.is_playing ?? fallbackPlaying
+  const videoFailed = !mediaToken || videoFailedToken === mediaToken
+
+  useEffect(() => {
+    if (!videoFailed) {
+      syncVideoToAudioClock(videoRef.current, audioPtsMs, tempoRatio, isPlaying)
     }
-  }, [
-    projection?.audio_pts_ms,
-    projection?.tempo_ratio,
-    projection?.is_playing,
-    projection?.visual_mode?.kind,
-    mediaToken,
-    videoFailed,
-  ])
+  }, [audioPtsMs, tempoRatio, isPlaying, mediaToken, videoFailed])
+
+  if (videoFailed) {
+    return (
+      <div class="stage-visualizer-card">
+        <p class="stage-eyebrow">NOW PERFORMING</p>
+        <h1 class="stage-singer-name">{onStage?.singer_name ?? 'Live on Stage'}</h1>
+        <p class="stage-song-meta">
+          {onStage ? `${onStage.song_title} — ${onStage.song_artist}` : ''}
+        </p>
+      </div>
+    )
+  }
+
+  return (
+    <video
+      key={mediaToken}
+      ref={videoRef}
+      class="stage-video-slave"
+      src={`stage-media://localhost/${mediaToken}`}
+      muted
+      autoPlay
+      playsInline
+      onLoadedMetadata={() =>
+        syncVideoToAudioClock(videoRef.current, audioPtsMs, tempoRatio, isPlaying)
+      }
+      onError={(e) => {
+        console.error('Stage video error', e?.currentTarget?.error)
+        setVideoFailedToken(mediaToken)
+      }}
+    />
+  )
+}
+
+export function StageDisplay({
+  projection,
+  cdgFrameRgba,
+  cdgSignal = null,
+  tickSignal = null,
+  showCornerQr = true,
+}) {
+  const activeLrcRef = useRef(null)
 
   useEffect(() => {
     if (projection?.visual_mode?.kind !== 'lrc') return
     activeLrcRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
   }, [projection?.visual_mode?.kind, projection?.visual_mode?.active_index])
-
-  useEffect(() => {
-    if (projection?.visual_mode?.kind !== 'cdg_canvas') return
-    drawCdgFrame(
-      canvasRef.current,
-      cdgFrameRgba,
-      projection.visual_mode.width || 300,
-      projection.visual_mode.height || 216
-    )
-  }, [cdgFrameRgba, projection?.visual_mode])
 
   const scene = projection?.scene ?? 'idle'
   const onStage = projection?.on_stage ?? null
@@ -114,38 +150,24 @@ export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) 
       {scene === 'performance' && (
         <section class="stage-perf-layer">
           {projection?.visual_mode?.kind === 'cdg_canvas' && (
-            <canvas ref={canvasRef} class="stage-cdg-canvas" />
+            <StageCdgCanvas
+              cdgSignal={cdgSignal}
+              cdgFrameRgba={cdgFrameRgba}
+              width={projection.visual_mode.width}
+              height={projection.visual_mode.height}
+            />
           )}
 
-          {projection?.visual_mode?.kind === 'video' &&
-            (videoFailed ? (
-              <div class="stage-visualizer-card">
-                <p class="stage-eyebrow">NOW PERFORMING</p>
-                <h1 class="stage-singer-name">{onStage?.singer_name ?? 'Live on Stage'}</h1>
-                <p class="stage-song-meta">
-                  {onStage ? `${onStage.song_title} — ${onStage.song_artist}` : ''}
-                </p>
-              </div>
-            ) : (
-              <video
-                key={mediaToken}
-                ref={videoRef}
-                class="stage-video-slave"
-                src={`stage-media://localhost/${mediaToken}`}
-                muted
-                autoPlay
-                playsInline
-                onLoadedMetadata={() =>
-                  syncVideoToAudioClock(
-                    videoRef.current,
-                    projection.audio_pts_ms,
-                    projection.tempo_ratio,
-                    projection.is_playing ?? true
-                  )
-                }
-                onError={(e) => { console.error('Stage video error', e?.currentTarget?.error); setVideoFailedToken(mediaToken) }}
-              />
-            ))}
+          {projection?.visual_mode?.kind === 'video' && (
+            <StageVideoPlayer
+              mediaToken={projection.visual_mode.media_token ?? null}
+              tickSignal={tickSignal}
+              fallbackPtsMs={projection.audio_pts_ms}
+              tempoRatio={projection.tempo_ratio}
+              fallbackPlaying={projection.is_playing ?? true}
+              onStage={onStage}
+            />
+          )}
 
           {projection?.visual_mode?.kind === 'lrc' && (
             <div class="stage-lrc-box">

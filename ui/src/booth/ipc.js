@@ -16,7 +16,7 @@ export function subscribeBoothEvents(handlers) {
   // events to webview-scoped listeners, not global `@tauri-apps/api/event` `listen`.
   const webview = getCurrentWebviewWindow()
 
-  Promise.all([
+  Promise.allSettled([
     webview.listen('booth:action', (e) => e?.payload && handlers.onAction(e.payload)),
     webview.listen('stage:window-visibility', (e) => {
       if (typeof e?.payload === 'boolean') handlers.onStageWindowVisibility(e.payload)
@@ -33,15 +33,19 @@ export function subscribeBoothEvents(handlers) {
     webview.listen('booth:conflict', (e) => e?.payload && handlers.onConflict(e.payload)),
     webview.listen('library:scan-progress', (e) => e?.payload && handlers.onScanProgress(e.payload)),
     webview.listen('booth:sync-health', (e) => e?.payload && handlers.onSyncHealth(e.payload)),
-  ])
-    .then((unsubs) => {
-      if (disposed) {
-        unsubs.forEach((u) => u())
+  ]).then((results) => {
+    for (const r of results) {
+      if (r.status === 'fulfilled') {
+        if (disposed) {
+          r.value()
+        } else {
+          cleanups.push(r.value)
+        }
       } else {
-        cleanups.push(...unsubs)
+        handlers.onError?.(r.reason)
       }
-    })
-    .catch(handlers.onError)
+    }
+  })
 
   return () => {
     disposed = true
@@ -57,11 +61,10 @@ export function buildSyncDialogHandlers({ refresh, runIpc, setSyncHealth }) {
       await refresh()
     },
     onValidatePat: () => invokeTauri('validate_pat_cmd'),
-    onClearPat: () =>
-      runIpc(async () => {
-        await invokeTauri('clear_pat')
-        await refresh()
-      }),
+    onClearPat: async () => {
+      await invokeTauri('clear_pat')
+      await refresh()
+    },
     onListEvents: () => invokeTauri('list_cloud_events_cmd'),
     onAttachEvent: async (event) => {
       await invokeTauri('attach_cloud_event_cmd', { event })
