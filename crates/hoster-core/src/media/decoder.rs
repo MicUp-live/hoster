@@ -138,6 +138,7 @@ fn decode_with_symphonia_inner(
 
     let mut stereo_out: Vec<f32> = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut locked_rate: Option<u32> = None;
 
     loop {
         let packet = match format.next_packet() {
@@ -165,7 +166,17 @@ fn decode_with_symphonia_inner(
         };
 
         let spec = *decoded.spec();
-        sample_rate = spec.rate;
+        if let Some(prev_sr) = locked_rate {
+            if spec.rate != prev_sr {
+                return Err(DecodeError::Symphonia(format!(
+                    "mid-stream sample rate change ({prev_sr} -> {}) not supported",
+                    spec.rate
+                )));
+            }
+        } else {
+            locked_rate = Some(spec.rate);
+            sample_rate = spec.rate;
+        }
         let ch_count = spec.channels.count();
         let capacity = decoded.capacity() as u64;
 
@@ -177,6 +188,11 @@ fn decode_with_symphonia_inner(
         let interleaved = buf.samples();
 
         append_as_stereo(interleaved, ch_count, &mut stereo_out);
+        if stereo_out.len() > FFMPEG_MAX_SAMPLES {
+            return Err(DecodeError::Symphonia(
+                "decoded audio exceeds maximum allowed duration".to_string(),
+            ));
+        }
     }
 
     if stereo_out.is_empty() {

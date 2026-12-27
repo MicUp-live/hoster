@@ -58,7 +58,7 @@ impl RealtimeMixer {
         let (stage_tx, stage_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
         let (vibe_tx, vibe_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
         let (preview_tx, preview_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
-        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(64);
+        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(256);
         let clock = Arc::new(AudioClock::new());
         let preview_clock = Arc::new(AudioClock::new());
 
@@ -274,22 +274,13 @@ impl RealtimeMixer {
                 (_, 1) => {
                     let main_mono = 0.5 * ((st_l + st_r) + (vb_l + vb_r));
                     let pv_mono = 0.5 * (pv_l + pv_r);
-                    let mixed = if stage_or_external {
-                        main_mono
-                    } else {
-                        main_mono * inv_pm + pv_mono * pm
-                    };
-                    out[base] = soft_limit_sample(mixed);
+                    // Crossfade via slewed preview_mix (target=0 when Stage starts) to avoid clicks.
+                    out[base] = soft_limit_sample(main_mono * inv_pm + pv_mono * pm);
                 }
                 (_, ch) => {
-                    // On unified stereo, Preview never bleeds over active Stage or External performance.
-                    if stage_or_external {
-                        out[base] = soft_limit_sample(st_l + vb_l);
-                        out[base + 1] = soft_limit_sample(st_r + vb_r);
-                    } else {
-                        out[base] = soft_limit_sample((st_l + vb_l) * inv_pm + pv_l * pm);
-                        out[base + 1] = soft_limit_sample((st_r + vb_r) * inv_pm + pv_r * pm);
-                    }
+                    // Crossfade via slewed preview_mix (target=0 when Stage starts) to avoid clicks.
+                    out[base] = soft_limit_sample((st_l + vb_l) * inv_pm + pv_l * pm);
+                    out[base + 1] = soft_limit_sample((st_r + vb_r) * inv_pm + pv_r * pm);
                     for extra in 2..ch {
                         out[base + extra] = 0.0;
                     }
@@ -409,9 +400,6 @@ impl RealtimeMixer {
                 }
                 MixerCommand::SetPreviewActive(active) => {
                     self.preview_active = active;
-                    if !active {
-                        while self.preview_rx.pop().is_ok() {}
-                    }
                 }
                 MixerCommand::FlushPreviewRing => while self.preview_rx.pop().is_ok() {},
                 MixerCommand::SetTempoRatio(ratio) => {
@@ -432,6 +420,7 @@ impl RealtimeMixer {
                     self.audio_pts_ns_f64 = ns;
                     self.visual_pts_ns_f64 = ns;
                     self.stage_seek_gain = 0.0;
+                    self.clock.store_pts_ns(ns as u64, ns as u64);
                 }
                 MixerCommand::SetPreviewTempoRatio(ratio) => {
                     if !ratio.is_finite() {

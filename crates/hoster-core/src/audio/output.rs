@@ -166,7 +166,8 @@ where
                         let buf = &mut scratch[..chunk.len()];
                         render(buf);
                         for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                            *dst = (src.clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
+                            *dst =
+                                (f64::from(src.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32;
                         }
                     }
                 },
@@ -184,7 +185,7 @@ where
                         let buf = &mut scratch[..chunk.len()];
                         render(buf);
                         for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                            *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                            *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         }
                     }
                 },
@@ -201,7 +202,7 @@ where
                         let buf = &mut scratch[..chunk.len()];
                         render(buf);
                         for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                            *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                            *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0).round() as u16;
                         }
                     }
                 },

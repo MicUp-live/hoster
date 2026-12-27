@@ -75,8 +75,14 @@ impl DcBlocker {
         for frame in stereo.as_chunks_mut::<2>().0 {
             let xl = if frame[0].is_finite() { frame[0] } else { 0.0 };
             let xr = if frame[1].is_finite() { frame[1] } else { 0.0 };
-            let yl = xl - self.prev_in_l + r * self.prev_out_l;
-            let yr = xr - self.prev_in_r + r * self.prev_out_r;
+            let mut yl = xl - self.prev_in_l + r * self.prev_out_l;
+            let mut yr = xr - self.prev_in_r + r * self.prev_out_r;
+            if yl.abs() < 1e-20 {
+                yl = 0.0;
+            }
+            if yr.abs() < 1e-20 {
+                yr = 0.0;
+            }
             self.prev_in_l = xl;
             self.prev_out_l = yl;
             self.prev_in_r = xr;
@@ -301,10 +307,12 @@ impl StageDspChain {
         for frame in stereo_in.as_chunks::<2>().0 {
             self.gain_linear += (target - self.gain_linear) * slew;
             let g = self.gain_linear;
+            let fl = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let fr = if frame[1].is_finite() { frame[1] } else { 0.0 };
             let (l, r) = match self.multiplex {
-                MultiplexMode::Stereo => (frame[0], frame[1]),
-                MultiplexMode::LeftMono => (frame[0], frame[0]),
-                MultiplexMode::RightMono => (frame[1], frame[1]),
+                MultiplexMode::Stereo => (fl, fr),
+                MultiplexMode::LeftMono => (fl, fl),
+                MultiplexMode::RightMono => (fr, fr),
             };
             self.pre_rb_buf.push(l * g);
             self.pre_rb_buf.push(r * g);
@@ -325,26 +333,37 @@ impl StageDspChain {
 /// Vibe Bus DSP processor: EBU R128 auto-gain + track-to-track overlap crossfader + limiter.
 pub struct VibeDspChain {
     gain_linear: f32,
+    gain_target: f32,
+    gain_slew: f32,
     limiter: TruePeakLimiter,
 }
 
 impl VibeDspChain {
     #[must_use]
     pub fn new(sample_rate: u32, target_lufs: f64, track_lufs: f64) -> Self {
+        let initial = lufs_gain_linear(target_lufs, track_lufs);
+        let slew_frames = ((sample_rate.max(8_000) as f32) * 0.020).max(1.0);
         Self {
-            gain_linear: lufs_gain_linear(target_lufs, track_lufs),
+            gain_linear: initial,
+            gain_target: initial,
+            gain_slew: 1.0 - (-1.0 / slew_frames).exp(),
             limiter: TruePeakLimiter::new(sample_rate, LIMITER_INTERNAL_CEILING),
         }
     }
 
     pub fn set_loudness_gain(&mut self, target_lufs: f64, track_lufs: f64) {
-        self.gain_linear = lufs_gain_linear(target_lufs, track_lufs);
+        self.gain_target = lufs_gain_linear(target_lufs, track_lufs);
     }
 
-    /// Applies EBU R128 auto-gain and true-peak limiting in-place.
+    /// Applies slewed EBU R128 auto-gain and true-peak limiting in-place.
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
-        for s in stereo.iter_mut() {
-            *s *= self.gain_linear;
+        let slew = self.gain_slew;
+        let target = self.gain_target;
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            self.gain_linear += (target - self.gain_linear) * slew;
+            let g = self.gain_linear;
+            frame[0] *= g;
+            frame[1] *= g;
         }
         self.limiter.process_in_place(stereo);
     }

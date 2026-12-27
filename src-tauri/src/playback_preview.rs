@@ -291,9 +291,6 @@ pub fn spawn_preview_worker(
                                 state.is_playing = !paused;
                                 if let Some(ref stream) = dedicated_stream {
                                     stream.set_muted(!state.is_playing);
-                                    if !state.is_playing {
-                                        stream.request_flush();
-                                    }
                                 } else {
                                     push_mixer_cmd(
                                         &cmd_tx,

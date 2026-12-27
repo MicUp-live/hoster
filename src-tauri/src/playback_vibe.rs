@@ -293,13 +293,18 @@ pub fn spawn_vibe_worker(
 
                     if cursor < samples.len() {
                         let end = (cursor + 1024).min(samples.len());
+                        let mut pushed = false;
                         for frame in samples[cursor..end].as_chunks::<2>().0 {
-                            if tx.push(*frame).is_err() {
+                            if tx.push(*frame).is_ok() {
+                                cursor += 2;
+                                pushed = true;
+                            } else {
                                 break;
                             }
                         }
-                        cursor = end;
-                        continue;
+                        if pushed {
+                            continue;
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(12));
@@ -310,22 +315,30 @@ pub fn spawn_vibe_worker(
 
 pub fn find_companion_audio(path: &Path) -> Option<PathBuf> {
     let (parent, stem) = (path.parent()?, path.file_stem()?.to_str()?);
-    fs::read_dir(parent)
+    let mut matches: Vec<(u8, PathBuf)> = fs::read_dir(parent)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| {
-            let s = p.file_stem().and_then(|x| x.to_str());
-            let ext = p
-                .extension()
-                .and_then(|x| x.to_str())
-                .map(str::to_ascii_lowercase);
-            s.is_some_and(|x| x.eq_ignore_ascii_case(stem))
-                && matches!(
-                    ext.as_deref(),
-                    Some("mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus")
-                )
+        .filter_map(|p| {
+            let s = p.file_stem().and_then(|x| x.to_str())?;
+            if !s.eq_ignore_ascii_case(stem) {
+                return None;
+            }
+            let ext = p.extension().and_then(|x| x.to_str())?.to_ascii_lowercase();
+            let prio = match ext.as_str() {
+                "flac" => 0,
+                "wav" => 1,
+                "m4a" => 2,
+                "mp3" => 3,
+                "ogg" => 4,
+                "opus" => 5,
+                _ => return None,
+            };
+            Some((prio, p))
         })
+        .collect();
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().next().map(|(_, p)| p)
 }
 
 /// Anti-aliased windowed-sinc (Lanczos-4) stereo resampler with automatic low-pass

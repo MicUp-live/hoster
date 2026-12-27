@@ -352,8 +352,10 @@ pub fn spawn_stage_worker(
                             }
                         }
                         StageWorkerMsg::SetTempo(t) => {
+                            let clamped = t.clamp(0.80, 1.20);
+                            push_mixer_cmds(&cmd_tx, &[MixerCommand::SetTempoRatio(clamped)]);
                             if let Some(a) = active.as_mut() {
-                                a.dsp.set_tempo_ratio(f64::from(t));
+                                a.dsp.set_tempo_ratio(f64::from(clamped));
                             }
                         }
                         StageWorkerMsg::SetMultiplex(m) => {
@@ -517,12 +519,16 @@ pub fn spawn_stage_worker(
                             let idx = lrc.active_line_index(visual_pts_ms);
                             if idx != a.last_lrc_idx {
                                 a.last_lrc_idx = idx;
-                                let lines = lrc.lines.iter().map(|l| l.text.clone()).collect();
-                                *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    StageVisualMode::Lrc {
-                                        lines,
+                                let mut vis =
+                                    active_visual.lock().unwrap_or_else(|e| e.into_inner());
+                                if let StageVisualMode::Lrc { active_index, .. } = &mut *vis {
+                                    *active_index = idx;
+                                } else {
+                                    *vis = StageVisualMode::Lrc {
+                                        lines: lrc.lines.iter().map(|l| l.text.clone()).collect(),
                                         active_index: idx,
                                     };
+                                }
                             }
                         }
                     }

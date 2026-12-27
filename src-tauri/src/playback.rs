@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -49,6 +49,22 @@ fn rebind_workers(
     });
 }
 
+fn restore_mixer_gains(
+    cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>,
+    stage_gain_bits: &AtomicU32,
+    talkover_active: &AtomicBool,
+) {
+    if let Ok(mut g) = cmd_tx.lock()
+        && let Some(tx) = g.as_mut()
+    {
+        let db = f32::from_bits(stage_gain_bits.load(Ordering::Relaxed));
+        let _ = tx.push(MixerCommand::SetStageGainDb(db));
+        let _ = tx.push(MixerCommand::SetTalkover(
+            talkover_active.load(Ordering::Relaxed),
+        ));
+    }
+}
+
 fn start_with_default_fallback(
     device: Option<&str>,
     cfg: MixerConfig,
@@ -80,7 +96,7 @@ fn start_with_default_fallback(
 pub struct PlaybackRuntime {
     clock: Arc<Mutex<Arc<AudioClock>>>,
     cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
-    audio_reconfig_tx: mpsc::Sender<AudioReconfigReq>,
+    audio_reconfig_tx: Mutex<Option<mpsc::Sender<AudioReconfigReq>>>,
     stage_ctrl: mpsc::Sender<StageWorkerMsg>,
     vibe_ctrl: mpsc::Sender<VibeWorkerMsg>,
     preview_ctrl: mpsc::Sender<PreviewWorkerMsg>,
@@ -89,6 +105,8 @@ pub struct PlaybackRuntime {
     cue_overview: Arc<Mutex<StageCueOverview>>,
     duration_ms: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
+    stage_gain_bits: Arc<AtomicU32>,
+    talkover_active: Arc<AtomicBool>,
     vibe_now_playing: Arc<Mutex<Option<String>>>,
     _workers: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -110,9 +128,13 @@ impl PlaybackRuntime {
 
         let (reconfig_tx, reconfig_rx) = mpsc::channel::<AudioReconfigReq>();
         let (init_tx, init_rx) = mpsc::sync_channel(1);
+        let stage_gain_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let talkover_active = Arc::new(AtomicBool::new(false));
         let host_app = app.clone();
         let host_clock = Arc::clone(&clock);
         let host_cmd_tx = Arc::clone(&cmd_tx);
+        let host_gain_bits = Arc::clone(&stage_gain_bits);
+        let host_talkover = Arc::clone(&talkover_active);
         let host_stage_ctrl = stage_ctrl.clone();
         let host_vibe_ctrl = vibe_ctrl.clone();
         let host_preview_ctrl = preview_ctrl.clone();
@@ -159,6 +181,11 @@ impl PlaybackRuntime {
                                         sr,
                                         handles,
                                     );
+                                    restore_mixer_gains(
+                                        &host_cmd_tx,
+                                        &host_gain_bits,
+                                        &host_talkover,
+                                    );
                                     let _ = reply.send(Ok(sr));
                                 }
                                 Err(e) => {
@@ -181,6 +208,11 @@ impl PlaybackRuntime {
                                             &host_preview_ctrl,
                                             fb_sr,
                                             fb_handles,
+                                        );
+                                        restore_mixer_gains(
+                                            &host_cmd_tx,
+                                            &host_gain_bits,
+                                            &host_talkover,
                                         );
                                     }
                                     let _ = reply.send(Err(e.to_string()));
@@ -207,6 +239,11 @@ impl PlaybackRuntime {
                                             &host_preview_ctrl,
                                             sr,
                                             handles,
+                                        );
+                                        restore_mixer_gains(
+                                            &host_cmd_tx,
+                                            &host_gain_bits,
+                                            &host_talkover,
                                         );
                                         let _ = host_app.emit_to(
                                             "booth",
@@ -307,7 +344,7 @@ impl PlaybackRuntime {
         Self {
             clock,
             cmd_tx,
-            audio_reconfig_tx: reconfig_tx,
+            audio_reconfig_tx: Mutex::new(Some(reconfig_tx)),
             stage_ctrl,
             vibe_ctrl,
             preview_ctrl,
@@ -316,6 +353,8 @@ impl PlaybackRuntime {
             cue_overview,
             duration_ms,
             is_playing,
+            stage_gain_bits,
+            talkover_active,
             vibe_now_playing,
             _workers: Mutex::new(workers),
         }
@@ -327,8 +366,13 @@ impl PlaybackRuntime {
         cfg: MixerConfig,
     ) -> Result<u32, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.audio_reconfig_tx
-            .send((device_name, cfg, reply_tx))
+        let tx = self
+            .audio_reconfig_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "audio output host thread stopped".to_string())?;
+        tx.send((device_name, cfg, reply_tx))
             .map_err(|_| "audio output host thread stopped".to_string())?;
         reply_rx
             .recv()
@@ -336,6 +380,15 @@ impl PlaybackRuntime {
     }
 
     pub fn send_mixer_cmd(&self, cmd: MixerCommand) {
+        match cmd {
+            MixerCommand::SetStageGainDb(db) => {
+                self.stage_gain_bits.store(db.to_bits(), Ordering::Relaxed);
+            }
+            MixerCommand::SetTalkover(active) => {
+                self.talkover_active.store(active, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         if let Ok(mut guard) = self.cmd_tx.lock()
             && let Some(tx) = guard.as_mut()
         {
@@ -359,7 +412,6 @@ impl PlaybackRuntime {
 
     pub fn set_tempo(&self, tempo: f32) {
         let clamped = tempo.clamp(0.80, 1.20);
-        self.send_mixer_cmd(MixerCommand::SetTempoRatio(clamped));
         let _ = self.stage_ctrl.send(StageWorkerMsg::SetTempo(clamped));
     }
 
@@ -392,16 +444,39 @@ impl PlaybackRuntime {
     }
 
     pub fn set_preview_semitones(&self, semitones: i8) {
+        let clamped = semitones.clamp(-6, 6);
+        self.preview_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key_change = clamped;
         let _ = self
             .preview_ctrl
-            .send(PreviewWorkerMsg::SetSemitones(semitones));
+            .send(PreviewWorkerMsg::SetSemitones(clamped));
     }
 
     pub fn set_preview_tempo(&self, tempo: f32) {
-        let _ = self.preview_ctrl.send(PreviewWorkerMsg::SetTempo(tempo));
+        let clamped = if tempo.is_finite() {
+            tempo.clamp(0.80, 1.20)
+        } else {
+            1.0
+        };
+        self.preview_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tempo_ratio = clamped;
+        let _ = self.preview_ctrl.send(PreviewWorkerMsg::SetTempo(clamped));
     }
 
     pub fn set_preview_multiplex(&self, mode: MultiplexMode) {
+        let label = match mode {
+            MultiplexMode::Stereo => "stereo",
+            MultiplexMode::LeftMono => "left_mono",
+            MultiplexMode::RightMono => "right_mono",
+        };
+        self.preview_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .multiplex_mode = label.to_string();
         let _ = self.preview_ctrl.send(PreviewWorkerMsg::SetMultiplex(mode));
     }
 
@@ -499,5 +574,18 @@ impl Drop for PlaybackRuntime {
         let _ = self.stage_ctrl.send(StageWorkerMsg::Shutdown);
         let _ = self.vibe_ctrl.send(VibeWorkerMsg::Shutdown);
         let _ = self.preview_ctrl.send(PreviewWorkerMsg::Shutdown);
+        *self
+            .audio_reconfig_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let workers: Vec<JoinHandle<()>> = self
+            ._workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in workers {
+            let _ = handle.join();
+        }
     }
 }
