@@ -214,6 +214,23 @@ impl Store {
         Ok(changed)
     }
 
+    pub fn delete_track(&self, track_id: i64) -> Result<usize, StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
+        Ok(deleted)
+    }
+
+    pub fn refresh_library_root_track_count(&self, root_id: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE library_roots
+             SET track_count = (SELECT COUNT(*) FROM tracks WHERE root_id = ?1 AND is_available = 1)
+             WHERE id = ?1",
+            params![root_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_tracks(&self) -> Result<Vec<TrackRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, root_id, song_id, canonical_key, file_path, format,

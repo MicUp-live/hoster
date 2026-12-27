@@ -214,6 +214,7 @@ pub async fn scan_library_root_cmd(
             })
             .collect();
         let total = unanalyzed.len();
+        let mut removed_failed = 0usize;
         if total > 0 {
             // Reserve one core so booth UI and real-time audio stay responsive during large scans.
             let workers = std::thread::available_parallelism()
@@ -248,6 +249,9 @@ pub async fn scan_library_root_cmd(
                     if let Some((dur, lufs, peak, lead, tail)) = analysis {
                         let _ =
                             bg_store.update_track_analysis(track_id, dur, lufs, peak, lead, tail);
+                    } else if bg_store.delete_track(track_id).unwrap_or(0) > 0 {
+                        // Drop unreadable/corrupt tracks so they stay out of the local and synced songbook.
+                        removed_failed += 1;
                     }
                     if completed % 5 == 0 || completed + 1 == total {
                         let _ = app_clone.emit_to(
@@ -265,8 +269,13 @@ pub async fn scan_library_root_cmd(
                     }
                 }
             });
+            if removed_failed > 0 {
+                let _ = bg_store.refresh_library_root_track_count(report.root_id);
+            }
+            rebuild_search_index(&app_clone, &bg_store);
         }
 
+        let valid_indexed = report.indexed.saturating_sub(removed_failed);
         let _ = app_clone.emit_to(
             "booth",
             "library:scan-progress",
@@ -274,13 +283,13 @@ pub async fn scan_library_root_cmd(
                 root_path: trimmed,
                 phase: "done".to_string(),
                 discovered: report.discovered,
-                indexed: report.indexed,
+                indexed: valid_indexed,
                 analyzed: total,
                 total_to_analyze: total,
             },
         );
         let _ = app_clone.emit_to("booth", "booth:snapshot-updated", ());
-        Ok(report.indexed)
+        Ok(valid_indexed)
     })
     .await
     .map_err(|e| e.to_string())??;
