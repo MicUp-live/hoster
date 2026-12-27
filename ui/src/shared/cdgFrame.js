@@ -36,7 +36,12 @@ export function drawCdgFrame(canvas, payload, width = 300, height = 216) {
   if (!buf) return
 
   if (typeof payload === 'string') {
-    const bin = atob(payload)
+    let bin
+    try {
+      bin = atob(payload)
+    } catch {
+      return
+    }
     const pixelCount = width * height
     if (bin.length !== 68 + pixelCount) return
     const { clutBytes, clut32, out32, imageData, ctx } = buf

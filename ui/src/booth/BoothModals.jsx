@@ -22,6 +22,14 @@ export function SyncDialog({
   const [patInput, setPatInput] = useState('')
   const [errorMsg, setErrorMsg] = useState('')
   const [statusMsg, setStatusMsg] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [confirmClearPat, setConfirmClearPat] = useState(false)
+
+  useEffect(() => {
+    if (!confirmClearPat) return undefined
+    const t = setTimeout(() => setConfirmClearPat(false), 4000)
+    return () => clearTimeout(t)
+  }, [confirmClearPat])
   const [events, setEvents] = useState([])
   const [songbooks, setSongbooks] = useState([])
   const [selectedSongbook, setSelectedSongbook] = useState('')
@@ -187,8 +195,23 @@ export function SyncDialog({
               Save PAT
             </button>
             {patConfigured && (
-              <button type="button" class="btn btn--danger btn--sm" onClick={onClearPat}>
-                Clear
+              <button
+                type="button"
+                class="btn btn--danger btn--sm"
+                disabled={busy}
+                onClick={async () => {
+                  if (!confirmClearPat) {
+                    setConfirmClearPat(true)
+                    return
+                  }
+                  setConfirmClearPat(false)
+                  setEvents([])
+                  setSongbooks([])
+                  setSelectedSongbook('')
+                  await onClearPat?.()
+                }}
+              >
+                {confirmClearPat ? 'Confirm Clear?' : 'Clear'}
               </button>
             )}
           </div>
@@ -257,7 +280,7 @@ export function SyncDialog({
                         await onLinkSongbook(sb.id, sb.name)
                         setStatusMsg(`Linked local library to "${sb.name}".`)
                       } catch (err) {
-                        setStatusMsg(`Link failed: ${String(err)}`)
+                        setErrorMsg(`Link failed: ${String(err)}`)
                       } finally {
                         setBusy(false)
                       }
@@ -277,7 +300,7 @@ export function SyncDialog({
                         await onUnlinkSongbook()
                         setStatusMsg('Detached linked songbook.')
                       } catch (err) {
-                        setStatusMsg(`Detach failed: ${String(err)}`)
+                        setErrorMsg(`Detach failed: ${String(err)}`)
                       } finally {
                         setBusy(false)
                       }

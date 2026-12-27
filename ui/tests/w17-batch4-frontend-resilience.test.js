@@ -80,7 +80,7 @@ test('syncVideoToAudioClock snaps paused video when drift exceeds 60ms', () => {
   assert.equal(pausedSmallDrift.currentTime, 10.0)
 })
 
-test('matchKeyboardEvent suppresses bare shortcuts inside open dialogs', () => {
+test('matchKeyboardEvent suppresses all shortcuts inside open dialogs', () => {
   const map = buildShortcutMap([
     { shortcut: 'Space', action: 'transport.play_pause' },
     { shortcut: 'Ctrl+Space', action: 'transport.stop' },
@@ -97,7 +97,7 @@ test('matchKeyboardEvent suppresses bare shortcuts inside open dialogs', () => {
   )
   assert.equal(
     matchKeyboardEvent({ key: ' ', ctrlKey: true, target: dialogTarget }, map),
-    'transport.stop',
+    null,
   )
 })
 
@@ -122,4 +122,24 @@ test('Batch 4 stage resilience, live signals, and destructive confirmation guard
   assert.match(queuePane, /Confirm End\?/)
   assert.match(libraryPane, /Confirm\?/)
   assert.match(boothModals, /let cancelled = false/)
+})
+
+test('drawCdgFrame safely ignores malformed base64 payloads without throwing', () => {
+  const canvas = { width: 0, height: 0, getContext: () => ({ createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }), putImageData() {} }) }
+  assert.doesNotThrow(() => drawCdgFrame(canvas, '%%%not-valid-base64%%%', 2, 2))
+})
+
+test('R2-Batch 1: SyncDialog declares busy state, StageDisplay guards LRC array, and runIpc supports rethrow', () => {
+  const modals = readFileSync(resolve(UI_SRC, 'booth/BoothModals.jsx'), 'utf8')
+  const stageDisplay = readFileSync(resolve(UI_SRC, 'stage/StageDisplay.jsx'), 'utf8')
+  const boothMain = readFileSync(resolve(UI_SRC, 'booth/main.jsx'), 'utf8')
+  const stageCss = readFileSync(resolve(UI_SRC, 'stage/stage.css'), 'utf8')
+
+  assert.match(modals, /const \[busy, setBusy\] = useState\(false\)/)
+  assert.match(modals, /Confirm Clear\?/)
+  assert.match(stageDisplay, /Array\.isArray\(projection\?\.visual_mode\?\.lines\)/)
+  assert.match(stageDisplay, /useMemo/)
+  assert.match(boothMain, /refreshSeqRef/)
+  assert.match(boothMain, /rethrow:\s*true/)
+  assert.match(stageCss, /overflow-y:\s*auto/)
 })

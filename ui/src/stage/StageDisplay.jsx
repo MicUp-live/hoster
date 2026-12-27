@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { drawCdgFrame } from '../shared/cdgFrame.js'
 import { syncVideoToAudioClock } from './sync.js'
 import './stage.css'
@@ -54,7 +54,13 @@ export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) 
   const scene = projection?.scene ?? 'idle'
   const onStage = projection?.on_stage ?? null
   const onDeck = projection?.on_deck ?? []
-  const qrSrc = projection?.qr_svg ? qrDataUrl(projection.qr_svg) : null
+  const qrSrc = useMemo(
+    () => (projection?.qr_svg ? qrDataUrl(projection.qr_svg) : null),
+    [projection?.qr_svg]
+  )
+  const lrcLines = Array.isArray(projection?.visual_mode?.lines)
+    ? projection.visual_mode.lines
+    : []
 
   return (
     <main class="stage-viewport" aria-label="Stage Display">
@@ -137,13 +143,13 @@ export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) 
                     projection.is_playing ?? true
                   )
                 }
-                onError={() => setVideoFailedToken(mediaToken)}
+                onError={(e) => { console.error('Stage video error', e?.currentTarget?.error); setVideoFailedToken(mediaToken) }}
               />
             ))}
 
           {projection?.visual_mode?.kind === 'lrc' && (
             <div class="stage-lrc-box">
-              {projection.visual_mode.lines.map((line, idx) => (
+              {lrcLines.map((line, idx) => (
                 <p
                   key={idx}
                   ref={idx === projection.visual_mode.active_index ? activeLrcRef : null}

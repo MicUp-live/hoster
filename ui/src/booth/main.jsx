@@ -28,6 +28,7 @@ export function BoothApp() {
   const searchInputRef = useRef(null)
   const handleActionRef = useRef(null)
   const searchSeqRef = useRef(0)
+  const refreshSeqRef = useRef(0)
   const searchTimerRef = useRef(null)
   const [snapshot, setSnapshot] = useState(INITIAL_SNAPSHOT)
   const [stageWindowOpen, setStageWindowOpen] = useState(false)
@@ -48,11 +49,13 @@ export function BoothApp() {
   }
 
   const refresh = async () => {
+    const seq = ++refreshSeqRef.current
     const [snap, devs, mons] = await Promise.all([
       invokeTauri('get_booth_snapshot'),
       invokeTauri('list_audio_devices_cmd'),
       invokeTauri('list_stage_monitors'),
     ])
+    if (seq !== refreshSeqRef.current) return
     if (snap) {
       setSnapshot(snap)
       if (snap.transport) {
@@ -73,12 +76,12 @@ export function BoothApp() {
     if (Array.isArray(mons)) setMonitors(mons)
   }
 
-  const runIpc = async (fn) => {
-    setErrorBanner('')
+  const runIpc = async (fn, { rethrow = false } = {}) => {
     try {
-      await fn()
+      return await fn()
     } catch (err) {
       reportError(err)
+      if (rethrow) throw err
     }
   }
 
@@ -114,6 +117,9 @@ export function BoothApp() {
       onStageProjection: (p) => {
         if (p?.scene !== 'performance' || p?.visual_mode?.kind !== 'cdg_canvas') {
           stageCdgSignal.value = null
+        }
+        if (p?.scene !== 'performance') {
+          stageTickSignal.value = { ...stageTickSignal.value, cue: null }
         }
         setSnapshot((prev) => ({ ...prev, stage_projection: p }))
       },
@@ -479,7 +485,7 @@ export function BoothApp() {
           stagingQueue={snapshot.staging_queue ?? []}
           tonightSingers={tonightSingers}
           walkupDraftTrack={walkupDraftTrack}
-          onSubmitWalkup={(req) => runIpc(() => handleWalkupSubmit(req))}
+          onSubmitWalkup={(req) => runIpc(() => handleWalkupSubmit(req), { rethrow: true })}
           onTriageStaging={(itemId, accept, declineReason) =>
             snapshot.active_show &&
             runIpc(async () => {

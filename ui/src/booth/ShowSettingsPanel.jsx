@@ -50,6 +50,13 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
   const [allowWriteIns, setAllowWriteIns] = useState(show?.allow_write_ins ?? true)
   const [allowKeyChange, setAllowKeyChange] = useState(show?.allow_key_change ?? true)
   const [maxActive, setMaxActive] = useState(show?.max_active_per_singer ?? 3)
+  const [confirmResetClear, setConfirmResetClear] = useState(false)
+
+  useEffect(() => {
+    if (!confirmResetClear) return undefined
+    const t = setTimeout(() => setConfirmResetClear(false), 4000)
+    return () => clearTimeout(t)
+  }, [confirmResetClear])
 
   useEffect(() => {
     if (show?.rotation_mode) setRotationMode(show.rotation_mode)
@@ -151,11 +158,16 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
               type="button"
               class="btn btn--xs btn--danger"
               onClick={() => {
+                if (!confirmResetClear) {
+                  setConfirmResetClear(true)
+                  return
+                }
+                setConfirmResetClear(false)
                 onRestartShow(true)
                 onClose?.()
               }}
             >
-              Restart &amp; Clear
+              {confirmResetClear ? 'Confirm Clear?' : <>Restart &amp; Clear</>}
             </button>
           </>
         )}

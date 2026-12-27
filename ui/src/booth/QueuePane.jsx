@@ -53,12 +53,14 @@ export function QueuePane({
   const [expandedRowId, setExpandedRowId] = useState(null)
   const [dragIdx, setDragIdx] = useState(null)
   const [confirmEnd, setConfirmEnd] = useState(false)
+  const [confirmDetach, setConfirmDetach] = useState(false)
+  const [confirmRemoveId, setConfirmRemoveId] = useState(null)
 
   useEffect(() => {
-    if (!confirmEnd) return
-    const timer = setTimeout(() => setConfirmEnd(false), 4000)
+    if (!confirmEnd && !confirmDetach && !confirmRemoveId) return
+    const timer = setTimeout(() => { setConfirmEnd(false); setConfirmDetach(false); setConfirmRemoveId(null) }, 4000)
     return () => clearTimeout(timer)
-  }, [confirmEnd])
+  }, [confirmEnd, confirmDetach, confirmRemoveId])
 
   const waitTimesMs = computeWaitTimesMs(queue, queueTrackMeta, activePtsMs)
 
@@ -114,9 +116,9 @@ export function QueuePane({
                   type="button"
                   class="btn btn--xs"
                   title="Disconnect locally without ending the show on micup.live"
-                  onClick={onDetachShow}
+                  onClick={() => { if (confirmDetach) { setConfirmDetach(false); onDetachShow() } else { setConfirmDetach(true) } }}
                 >
-                  Detach
+                  {confirmDetach ? 'Confirm Detach?' : 'Detach'}
                 </button>
               )}
               <button
@@ -533,9 +535,9 @@ export function QueuePane({
                             type="button"
                             class="btn btn--xs btn--danger"
                             aria-label={`Remove ${item.singer_name}`}
-                            onClick={() => onRemoveItem(item.id)}
+                            onClick={() => { if (confirmRemoveId === item.id) { setConfirmRemoveId(null); onRemoveItem(item.id) } else { setConfirmRemoveId(item.id) } }}
                           >
-                            ×
+                            {confirmRemoveId === item.id ? '?' : '×'}
                           </button>
                         </>
                       )}
