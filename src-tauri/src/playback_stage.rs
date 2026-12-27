@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
-use hoster_core::audio::mixer::{AudioClock, MixerCommand};
+use hoster_core::audio::mixer::{AudioClock, BusState, MixerCommand};
 use hoster_core::media::analysis::{AnalysisConfig, analyze_pcm, compute_waveform_peaks};
 use hoster_core::media::cdg::{CDG_HEIGHT, CDG_WIDTH, CdgPlayer};
 use hoster_core::media::decoder::{DecodedAudio, decode_audio_bytes, decode_audio_file};
@@ -493,7 +493,8 @@ pub fn spawn_stage_worker(
                     let tail_reached = !seek_settling
                         && a.tail_out_ms > 0
                         && a.tail_out_ms < track_dur
-                        && pts_ms >= a.tail_out_ms;
+                        && (pts_ms >= a.tail_out_ms
+                            || (a.tail_fade_started && clock.state() == BusState::IdleVibe));
                     let ring_drained = !seek_settling
                         && stage_tx.as_ref().is_none_or(|tx| {
                             tx.slots() + 64 >= tx.buffer().capacity() || pts_ms >= track_dur

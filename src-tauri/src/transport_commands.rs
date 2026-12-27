@@ -165,6 +165,13 @@ pub fn list_track_versions_cmd(
     Ok(versions)
 }
 
+fn active_stage_item(queue: &[QueueItem]) -> Option<&QueueItem> {
+    queue
+        .iter()
+        .find(|item| item.status == "up_next")
+        .or_else(|| queue.first())
+}
+
 fn parse_multiplex(mode: &str) -> MultiplexMode {
     match mode {
         "left_mono" => MultiplexMode::LeftMono,
@@ -215,7 +222,7 @@ pub fn set_tempo_cmd(
         if let Ok(rec) = recover_session(&store)
             && let Some(show) = rec.active_show
             && let Ok(queue) = list_active_queue(&store, show.id)
-            && let Some(first) = queue.first()
+            && let Some(first) = active_stage_item(&queue)
         {
             let _ = edit_queue_item(
                 &store,
@@ -398,9 +405,11 @@ pub fn dispatch_booth_action_cmd(
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
         let recovered = recover_session(&store).map_err(|e| e.to_string())?;
         let active_head = recovered.active_show.as_ref().and_then(|show| {
-            list_active_queue(&store, show.id)
-                .ok()
-                .and_then(|q| q.into_iter().next().map(|item| (show.clone(), item)))
+            list_active_queue(&store, show.id).ok().and_then(|q| {
+                active_stage_item(&q)
+                    .cloned()
+                    .map(|item| (show.clone(), item))
+            })
         });
 
         match action {

@@ -448,9 +448,10 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
 
     tx.execute(
         "UPDATE library_roots
-         SET last_scanned_at = ?1, scan_status = 'ready', track_count = ?2
-         WHERE id = ?3",
-        params![unix_epoch_secs_str(), report.discovered as i64, root_id],
+         SET last_scanned_at = ?1, scan_status = 'ready',
+             track_count = (SELECT COUNT(*) FROM tracks WHERE root_id = ?2 AND is_available = 1)
+         WHERE id = ?2",
+        params![unix_epoch_secs_str(), root_id],
     )?;
     tx.commit()?;
 
@@ -487,14 +488,13 @@ pub fn apply_watch_event(
                 .canonicalize()
                 .unwrap_or_else(|_| PathBuf::from(p))
         });
+    let under_root = |p: &Path| root_canon.as_ref().is_none_or(|r| p.starts_with(r));
     let mut mutated = false;
 
     match event {
         WatchEvent::Removed(raw_path) => {
             let path = canonicalize_maybe_missing(raw_path);
-            if let Some(ref root) = root_canon
-                && !path.starts_with(root)
-            {
+            if !under_root(&path) {
                 return Ok(false);
             }
             let path_str = path.to_string_lossy();
@@ -517,9 +517,7 @@ pub fn apply_watch_event(
                     // Re-index surviving companion audio if no other lyric file claims it.
                     if let Some(audio_path) = find_companion_audio(&path) {
                         let audio_canon = canonicalize_maybe_missing(&audio_path);
-                        if root_canon
-                            .as_ref()
-                            .is_none_or(|r| audio_canon.starts_with(r))
+                        if under_root(&audio_canon)
                             && find_companion_lyric_files(&audio_canon).is_empty()
                         {
                             let track =
@@ -534,9 +532,7 @@ pub fn apply_watch_event(
         }
         WatchEvent::Changed(raw_path) => {
             let path = canonicalize_maybe_missing(raw_path);
-            if let Some(ref root) = root_canon
-                && !path.starts_with(root)
-            {
+            if !under_root(&path) {
                 return Ok(false);
             }
             if !path.is_file() {
@@ -556,6 +552,9 @@ pub fn apply_watch_event(
                             store.mark_track_unavailable(&path.to_string_lossy())?;
                             for lyric_path in companions {
                                 let lyric_canon = canonicalize_maybe_missing(&lyric_path);
+                                if !under_root(&lyric_canon) {
+                                    continue;
+                                }
                                 if let Some(lyric_fmt) = classify_media_format(&lyric_canon) {
                                     let track =
                                         build_new_track(root_id, &lyric_canon, &path, lyric_fmt);
@@ -568,9 +567,7 @@ pub fn apply_watch_event(
                     "cdg_pair" | "audio_lrc" => {
                         if let Some(audio_path) = find_companion_audio(&path) {
                             let audio_canon = canonicalize_maybe_missing(&audio_path);
-                            if let Some(ref root) = root_canon
-                                && !audio_canon.starts_with(root)
-                            {
+                            if !under_root(&audio_canon) {
                                 return Ok(false);
                             }
                             store.mark_track_unavailable(&audio_canon.to_string_lossy())?;

@@ -252,12 +252,25 @@ fn append_as_stereo(src: &[f32], ch_count: usize, dst: &mut Vec<f32>) {
     }
 }
 
-/// Ensures a spawned `ffmpeg` child is killed and reaped on early return or timeout.
-struct ChildGuard(Option<Child>);
+/// Ensures a spawned `ffmpeg` child is killed and reaped on early return or timeout,
+/// and wakes the timeout watchdog immediately on completion.
+struct ChildGuard {
+    child: std::sync::Arc<std::sync::Mutex<Option<Child>>>,
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
 
 impl ChildGuard {
+    fn signal_done(&self) {
+        let mut finished = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        self.done.1.notify_all();
+    }
+
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        if let Some(mut child) = self.0.take() {
+        self.signal_done();
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
             child.wait()
         } else {
             Err(std::io::Error::other("child already consumed"))
@@ -267,9 +280,15 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        self.signal_done();
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        drop(slot);
+        if let Some(wd) = self.watchdog.take() {
+            let _ = wd.join();
         }
     }
 }
@@ -291,7 +310,30 @@ fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
         .take()
         .ok_or_else(|| DecodeError::Ffmpeg("missing ffmpeg stdout pipe".to_string()))?;
     let stderr_pipe = child.stderr.take();
-    let mut guard = ChildGuard(Some(child));
+    let child_arc = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let done_pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wd_child = std::sync::Arc::clone(&child_arc);
+    let wd_done = std::sync::Arc::clone(&done_pair);
+    let wd_timed_out = std::sync::Arc::clone(&timed_out);
+    let watchdog = std::thread::spawn(move || {
+        let (lock, cvar) = &*wd_done;
+        let finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (finished, _) = cvar
+            .wait_timeout_while(finished, FFMPEG_TIMEOUT, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        if !*finished {
+            wd_timed_out.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(child) = wd_child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let _ = child.kill();
+            }
+        }
+    });
+    let mut guard = ChildGuard {
+        child: std::sync::Arc::clone(&child_arc),
+        done: std::sync::Arc::clone(&done_pair),
+        watchdog: Some(watchdog),
+    };
 
     // Drain stderr concurrently so ffmpeg never deadlocks on a full pipe buffer.
     let stderr_handle = std::thread::spawn(move || {
@@ -353,6 +395,9 @@ fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
         }
     }
 
+    if timed_out.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(DecodeError::Ffmpeg("ffmpeg decode timed out".to_string()));
+    }
     let status = guard
         .wait()
         .map_err(|e| DecodeError::Ffmpeg(format!("wait ffmpeg: {e}")))?;

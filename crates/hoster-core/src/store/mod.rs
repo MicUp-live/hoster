@@ -232,12 +232,14 @@ impl Store {
                 song_id = excluded.song_id, canonical_key = excluded.canonical_key,
                 format = excluded.format, artist = excluded.artist, title = excluded.title,
                 genre = excluded.genre, disc = excluded.disc, brand = excluded.brand,
-                duration_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.duration_ms END,
-                integrated_lufs = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.integrated_lufs END,
-                true_peak_dbtp = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.true_peak_dbtp END,
-                lead_in_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.lead_in_ms END,
-                tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
-                mtime_ns = excluded.mtime_ns, file_size = excluded.file_size, is_available = 1";
+                duration_ms = CASE WHEN (excluded.mtime_ns > 0 OR excluded.file_size > 0) AND (tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size) THEN NULL ELSE tracks.duration_ms END,
+                integrated_lufs = CASE WHEN (excluded.mtime_ns > 0 OR excluded.file_size > 0) AND (tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size) THEN NULL ELSE tracks.integrated_lufs END,
+                true_peak_dbtp = CASE WHEN (excluded.mtime_ns > 0 OR excluded.file_size > 0) AND (tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size) THEN NULL ELSE tracks.true_peak_dbtp END,
+                lead_in_ms = CASE WHEN (excluded.mtime_ns > 0 OR excluded.file_size > 0) AND (tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size) THEN NULL ELSE tracks.lead_in_ms END,
+                tail_out_ms = CASE WHEN (excluded.mtime_ns > 0 OR excluded.file_size > 0) AND (tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size) THEN NULL ELSE tracks.tail_out_ms END,
+                mtime_ns = CASE WHEN excluded.mtime_ns > 0 OR excluded.file_size > 0 THEN excluded.mtime_ns ELSE tracks.mtime_ns END,
+                file_size = CASE WHEN excluded.mtime_ns > 0 OR excluded.file_size > 0 THEN excluded.file_size ELSE tracks.file_size END,
+                is_available = 1";
         let tx = self.conn.transaction()?;
         for track in tracks {
             Self::execute_track_upsert(&tx, SQL, track)?;

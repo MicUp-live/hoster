@@ -197,6 +197,16 @@ pub fn poll_and_merge_cloud_queue(
     show_id: i64,
     force_full: bool,
 ) -> Result<PollSyncOutcome, SyncError> {
+    poll_and_merge_cloud_queue_with_requests(store, client, show_id, force_full)
+        .map(|(outcome, _)| outcome)
+}
+
+pub(crate) fn poll_and_merge_cloud_queue_with_requests(
+    store: &mut Store,
+    client: &MicupClient,
+    show_id: i64,
+    force_full: bool,
+) -> Result<(PollSyncOutcome, Option<Vec<CloudRequest>>), SyncError> {
     let show = require_connected_show(store.conn(), show_id)?;
     let event_id = show
         .cloud_event_id
@@ -216,9 +226,12 @@ pub fn poll_and_merge_cloud_queue(
                     params![queue_version, now_rfc3339(), show_id],
                 )?;
             }
-            Ok(PollSyncOutcome::Unchanged {
-                queue_version: queue_version.max(show.queue_version),
-            })
+            Ok((
+                PollSyncOutcome::Unchanged {
+                    queue_version: queue_version.max(show.queue_version),
+                },
+                None,
+            ))
         }
         PollOutcome::Updated {
             queue_version,
@@ -234,10 +247,13 @@ pub fn poll_and_merge_cloud_queue(
                 body.current_round,
                 &body.requests,
             )?;
-            Ok(PollSyncOutcome::Merged {
-                queue_version: effective_ver,
-                count,
-            })
+            Ok((
+                PollSyncOutcome::Merged {
+                    queue_version: effective_ver,
+                    count,
+                },
+                Some(body.requests),
+            ))
         }
     }
 }
@@ -263,7 +279,7 @@ fn merge_cloud_requests(
         rows.collect::<Result<HashSet<_>, _>>()?
     };
     let has_pending_reorder = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE show_id = ?1 AND op_kind = 'reorder')",
+        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE show_id = ?1 AND op_kind IN ('reorder', 'defer'))",
         params![show_id],
         |row| row.get::<_, i64>(0),
     )? != 0;

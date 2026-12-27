@@ -157,10 +157,9 @@ pub fn spawn_vibe_worker(
                             }
                             samples.clear();
                             cursor = 0;
-                            if next_preloaded.is_none() {
-                                preload_rx = None;
-                                preload_gen = preload_gen.wrapping_add(1);
-                            }
+                            next_preloaded = None;
+                            preload_rx = None;
+                            preload_gen = preload_gen.wrapping_add(1);
                             failed_streak = 0;
                         }
                         VibeWorkerMsg::RebindTx(new_tx, new_sr) => {

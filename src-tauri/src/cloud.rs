@@ -12,7 +12,8 @@ use hoster_core::queue::connected_ops::{
     connected_call_up_next, connected_complete_item, connected_triage_request,
 };
 use hoster_core::queue::outbox::{
-    ConflictChoice, DrainOutcome, drain_outbox_once, list_outbox, resolve_outbox_conflict,
+    ConflictChoice, DrainOutcome, drain_outbox_once, find_connected_show_with_pending_outbox,
+    list_outbox, resolve_outbox_conflict,
 };
 use hoster_core::queue::sync::{
     PollSyncOutcome, SyncError, attach_connected_show, poll_and_merge_cloud_queue,
@@ -122,7 +123,8 @@ pub fn spawn_sync_loop(
                     .ok()
                     .and_then(|r| r.active_show)
                     .filter(|s| s.mode == ShowMode::Connected)
-                    .map(|s| (s.id, s.status == "ended"));
+                    .map(|s| (s.id, s.status == "ended"))
+                    .or_else(|| find_connected_show_with_pending_outbox(&bg_store));
                 let Some((show_id, is_ended)) = active_connected else {
                     fail_streak = 0;
                     auth_halted = false;

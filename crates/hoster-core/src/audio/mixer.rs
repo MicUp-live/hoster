@@ -291,7 +291,7 @@ impl RealtimeMixer {
             if stage_consumed
                 && matches!(
                     self.state,
-                    BusState::CrossfadeToStage | BusState::StageActive
+                    BusState::CrossfadeToStage | BusState::StageActive | BusState::CrossfadeToVibe
                 )
             {
                 self.audio_pts_ns_f64 += ns_per_frame;

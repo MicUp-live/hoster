@@ -303,6 +303,8 @@ export function SyncDialog({
                       const sb = songbooks.find((s) => s.id === selectedSongbook)
                       if (!sb) return
                       setBusy(true)
+                      setErrorMsg('')
+                      setStatusMsg('')
                       try {
                         await onLinkSongbook(sb.id, sb.name)
                         setStatusMsg(`Linked local library to "${sb.name}".`)
@@ -323,6 +325,8 @@ export function SyncDialog({
                     disabled={busy}
                     onClick={async () => {
                       setBusy(true)
+                      setErrorMsg('')
+                      setStatusMsg('')
                       try {
                         await onUnlinkSongbook()
                         setStatusMsg('Detached linked songbook.')

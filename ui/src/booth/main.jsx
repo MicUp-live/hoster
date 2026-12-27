@@ -43,6 +43,7 @@ export function BoothApp() {
   const [walkupDraftTrack, setWalkupDraftTrack] = useState(null)
   const [syncOpen, setSyncOpen] = useState(false)
   const [errorBanner, setErrorBanner] = useState('')
+  const previewDspSeqRef = useRef(0)
 
   const reportError = (err) => {
     setErrorBanner(typeof err === 'string' ? err : err?.message ?? String(err))
@@ -259,6 +260,7 @@ export function BoothApp() {
           runIpc(() => invokeTauri('preview_set_paused_cmd', { paused }))
         }
         onPreviewSetDsp={(patch) => {
+          const seq = ++previewDspSeqRef.current
           const currentPv = previewTickSignal.value ?? snapshot.preview
           const targetQueueItemId = currentPv?.queue_item_id ?? null
           previewTickSignal.value = {
@@ -268,18 +270,28 @@ export function BoothApp() {
             ...(patch.multiplex_mode != null ? { multiplex_mode: patch.multiplex_mode } : {}),
           }
           runIpc(async () => {
-            const updated = await invokeTauri('preview_set_dsp_cmd', {
-              keyChange: patch.key_change ?? null,
-              tempoRatio: patch.tempo_ratio ?? null,
-              multiplexMode: patch.multiplex_mode ?? null,
-            })
-            if (updated) {
-              previewTickSignal.value = updated
-              setSnapshot((prev) => ({ ...prev, preview: updated }))
-            }
-            if (targetQueueItemId) {
-              await invokeTauri('preview_apply_to_queue_item_cmd', { itemId: targetQueueItemId })
-              await refresh()
+            let dspSaved = false
+            try {
+              const updated = await invokeTauri('preview_set_dsp_cmd', {
+                keyChange: patch.key_change ?? null,
+                tempoRatio: patch.tempo_ratio ?? null,
+                multiplexMode: patch.multiplex_mode ?? null,
+              })
+              dspSaved = true
+              if (seq !== previewDspSeqRef.current) return
+              if (updated) {
+                previewTickSignal.value = updated
+                setSnapshot((prev) => ({ ...prev, preview: updated }))
+              }
+              if (targetQueueItemId) {
+                await invokeTauri('preview_apply_to_queue_item_cmd', { itemId: targetQueueItemId })
+                if (seq === previewDspSeqRef.current) await refresh()
+              }
+            } catch (err) {
+              if (!dspSaved && seq === previewDspSeqRef.current) {
+                previewTickSignal.value = snapshot.preview
+              }
+              throw err
             }
           })
         }}

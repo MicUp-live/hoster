@@ -27,6 +27,7 @@ export function StageBridge({
     previewQueueItemIdSignal.value ?? (previewProp?.active ? previewProp.queue_item_id : null)
   const isPlaying = stageIsPlayingSignal.value ?? transport?.is_playing ?? false
   const scene = transport?.scene ?? 'idle'
+  const talkoverActive = Boolean(transport?.talkover_active)
   const previewIdx = preppedId ? queue.findIndex((q) => q.id === preppedId) : -1
   const previewIsNotNext = scene === 'idle' && previewIdx > 0
   const previewSinger = previewIsNotNext ? queue[previewIdx] : null
@@ -81,12 +82,12 @@ export function StageBridge({
         </button>
         <button
           type="button"
-          class={transport.talkover_active ? 'btn btn--sm btn--accent bridge-btn' : 'btn btn--sm bridge-btn'}
-          aria-pressed={Boolean(transport.talkover_active)}
+          class={talkoverActive ? 'btn btn--sm btn--accent bridge-btn' : 'btn btn--sm bridge-btn'}
+          aria-pressed={talkoverActive}
           title="Duck music by -18 dB for booth announcements"
-          onClick={() => onSetTalkover?.(!transport.talkover_active)}
+          onClick={() => onSetTalkover?.(!talkoverActive)}
         >
-          {transport.talkover_active ? 'Duck Music: ON' : 'Duck Music (-18dB)'}
+          {talkoverActive ? 'Duck Music: ON' : 'Duck Music (-18dB)'}
         </button>
       </div>
 

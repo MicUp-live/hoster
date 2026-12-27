@@ -7,7 +7,8 @@ use crate::client::{
 };
 use crate::queue::sync::{
     AnnouncementOutboxPayload, PatchOutboxPayload, PollSyncOutcome, ReorderOutboxPayload,
-    ShowStatusOutboxPayload, SyncError, poll_and_merge_cloud_queue, require_connected_show,
+    ShowStatusOutboxPayload, SyncError, poll_and_merge_cloud_queue,
+    poll_and_merge_cloud_queue_with_requests, require_connected_show,
 };
 use crate::queue::types::{QueueError, now_rfc3339};
 use crate::store::Store;
@@ -302,8 +303,10 @@ fn handle_version_conflict(
     expected: i64,
     current: i64,
 ) -> Result<DrainOutcome, SyncError> {
-    // 1. Reload authoritative cloud snapshot (no `since`).
-    let authoritative_ver = match poll_and_merge_cloud_queue(store, client, show_id, true)? {
+    // 1. Reload authoritative cloud snapshot (no `since`) and keep the fetched cloud requests.
+    let (outcome, fetched_requests) =
+        poll_and_merge_cloud_queue_with_requests(store, client, show_id, true)?;
+    let authoritative_ver = match outcome {
         PollSyncOutcome::Merged { queue_version, .. }
         | PollSyncOutcome::Unchanged { queue_version } => queue_version.max(current),
     };
@@ -313,15 +316,11 @@ fn handle_version_conflict(
         && let Some(ref cid) = entry.target_cloud_id
     {
         let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)?;
-        let cloud_status: Option<String> = store
-            .conn()
-            .query_row(
-                "SELECT status FROM queue_items WHERE show_id = ?1 AND cloud_request_id = ?2",
-                params![show_id, cid],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if cloud_status.as_deref() == Some(p.status.as_str()) {
+        let cloud_status = fetched_requests
+            .as_deref()
+            .and_then(|reqs| reqs.iter().find(|r| r.id == *cid))
+            .map(|r| r.status.as_str());
+        if cloud_status == Some(p.status.as_str()) {
             store.conn().execute(
                 "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
                 params![entry.seq, show_id],
@@ -504,4 +503,25 @@ fn bump_outbox_attempts(store: &Store, seq: i64) -> Result<i64, SyncError> {
         |row| row.get(0),
     )?;
     Ok(attempts)
+}
+
+/// Returns `(show_id, is_ended)` for the earliest pending outbox entry belonging to a connected show,
+/// ensuring ended connected shows still drain trailing mutations such as `show_status: ended`.
+#[must_use]
+pub fn find_connected_show_with_pending_outbox(store: &Store) -> Option<(i64, bool)> {
+    store
+        .conn()
+        .query_row(
+            "SELECT s.id, s.status = 'ended'
+             FROM sync_outbox o
+             JOIN shows s ON s.id = o.show_id
+             WHERE s.mode = 'connected' AND o.conflict_json IS NULL
+             ORDER BY (s.status = 'ended') ASC, o.seq ASC
+             LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()
+        .ok()
+        .flatten()
 }

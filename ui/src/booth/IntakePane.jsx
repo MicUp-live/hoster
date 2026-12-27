@@ -21,6 +21,8 @@ export function IntakePane({
   const [tempoRatio, setTempoRatio] = useState(1.0)
   const [multiplexMode, setMultiplexMode] = useState('stereo')
   const [notes, setNotes] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
 
   useEffect(() => {
     if (walkupDraftTrack) {
@@ -40,7 +42,9 @@ export function IntakePane({
 
   const handleWalkupSubmit = async (e) => {
     e.preventDefault()
-    if (!singerName.trim() || !songTitle.trim()) return
+    if (submittingRef.current || submitting || !singerName.trim() || !songTitle.trim()) return
+    submittingRef.current = true
+    setSubmitting(true)
     try {
       await onSubmitWalkup?.({
         singer_name: singerName.trim(),
@@ -63,6 +67,9 @@ export function IntakePane({
       onSelectTab?.('songbook')
     } catch {
       // Keep draft fields intact so the KJ can retry without re-typing.
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
     }
   }
 
@@ -298,8 +305,8 @@ export function IntakePane({
               onInput={(e) => setNotes(e.currentTarget.value)}
             />
 
-            <button type="submit" class="btn btn--accent">
-              Add Walk-Up to Queue
+            <button type="submit" class="btn btn--accent" disabled={submitting}>
+              {submitting ? 'Adding...' : 'Add Walk-Up to Queue'}
             </button>
           </form>
         </div>
