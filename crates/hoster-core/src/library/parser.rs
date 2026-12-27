@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use lofty::prelude::{Accessor, TaggedFileExt};
@@ -221,10 +222,11 @@ pub fn parse_file_metadata_with_tag_source(
         return meta;
     }
 
-    let Ok(probe) = Probe::open(tag_source_path) else {
-        return meta;
-    };
-    let Ok(tagged_file) = probe.read() else {
+    // Isolate panics in lofty when probing truncated or partially downloaded files.
+    let Ok(Some(tagged_file)) = catch_unwind(AssertUnwindSafe(|| {
+        let probe = Probe::open(tag_source_path).ok()?;
+        probe.read().ok()
+    })) else {
         return meta;
     };
     let Some(tag) = tagged_file

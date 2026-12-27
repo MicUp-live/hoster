@@ -1,4 +1,5 @@
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -213,7 +214,9 @@ pub async fn scan_library_root_cmd(
             .collect();
         let total = unanalyzed.len();
         for (idx, track) in unanalyzed.iter().enumerate() {
-            if let Some((dur, lufs, peak, lead, tail)) = analyze_single_track(track) {
+            if let Ok(Some((dur, lufs, peak, lead, tail))) =
+                catch_unwind(AssertUnwindSafe(|| analyze_single_track(track)))
+            {
                 let _ = bg_store.update_track_analysis(track.id, dur, lufs, peak, lead, tail);
             }
             if idx % 5 == 0 || idx + 1 == total {

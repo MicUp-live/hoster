@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::Cursor;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::Command;
 
@@ -73,6 +74,26 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio, DecodeError> {
 }
 
 fn decode_with_symphonia(
+    source: Box<dyn MediaSource>,
+    ext_hint: Option<&str>,
+) -> Result<DecodedAudio, DecodeError> {
+    // Isolate panics in third-party decoders (e.g. Symphonia AAC on truncated/corrupt files).
+    match catch_unwind(AssertUnwindSafe(move || {
+        decode_with_symphonia_inner(source, ext_hint)
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            Err(DecodeError::Symphonia(format!("decoder panicked: {msg}")))
+        }
+    }
+}
+
+fn decode_with_symphonia_inner(
     source: Box<dyn MediaSource>,
     ext_hint: Option<&str>,
 ) -> Result<DecodedAudio, DecodeError> {
