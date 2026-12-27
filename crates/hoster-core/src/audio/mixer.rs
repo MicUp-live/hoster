@@ -20,6 +20,7 @@ pub struct RealtimeMixer {
     routing: OutputRouting,
     state: BusState,
     stage_paused: bool,
+    vibe_active: bool,
     stage_pause_gain: f32,
     stage_seek_gain: f32,
     preview_seek_gain: f32,
@@ -84,6 +85,7 @@ impl RealtimeMixer {
             routing: cfg.routing,
             state: BusState::IdleVibe,
             stage_paused: false,
+            vibe_active: true,
             stage_pause_gain: 1.0,
             stage_seek_gain: 1.0,
             preview_seek_gain: 1.0,
@@ -197,7 +199,9 @@ impl RealtimeMixer {
                         if r.is_finite() { r } else { 0.0 },
                     ],
                     Err(_) => {
-                        xruns += 1;
+                        if self.vibe_active {
+                            xruns += 1;
+                        }
                         [0.0, 0.0]
                     }
                 }
@@ -369,6 +373,9 @@ impl RealtimeMixer {
                 }
                 MixerCommand::SetStagePaused(paused) => {
                     self.stage_paused = paused;
+                }
+                MixerCommand::SetVibeActive(active) => {
+                    self.vibe_active = active;
                 }
                 MixerCommand::SetVibeIntermissionDb(db) => {
                     if !db.is_finite() {

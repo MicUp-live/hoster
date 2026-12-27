@@ -50,6 +50,7 @@ pub enum MixerCommand {
     StartExternalStage,
     FinishExternalStage,
     SetStagePaused(bool),
+    SetVibeActive(bool),
     SetVibeIntermissionDb(f32),
     SetStageGainDb(f32),
     SetTalkover(bool),

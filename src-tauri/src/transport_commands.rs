@@ -257,6 +257,7 @@ pub fn list_audio_devices_cmd(window: WebviewWindow) -> Result<Vec<AudioDeviceIn
 
 #[tauri::command]
 pub fn set_audio_output_cmd(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, ShellState>,
     device_name: Option<String>,
@@ -303,12 +304,16 @@ pub fn set_audio_output_cmd(
         let _ = store.set_setting("audio_routing", &routing_json);
     }
 
-    let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-    tr.audio_device = cleaned_dev;
-    tr.audio_routing = routing_str;
-    tr.scene = StageScene::Idle;
-    tr.is_playing = false;
-    Ok(tr.clone())
+    let snapshot = {
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.audio_device = cleaned_dev;
+        tr.audio_routing = routing_str;
+        tr.scene = StageScene::Idle;
+        tr.is_playing = false;
+        tr.clone()
+    };
+    let _ = build_and_emit_projection(&app, &state);
+    Ok(snapshot)
 }
 
 #[tauri::command]

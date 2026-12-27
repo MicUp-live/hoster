@@ -92,3 +92,31 @@ fn hc03_ebur128_loudness_and_cdg_aware_silence_boundaries() {
     assert_eq!(gated.lead_in_ms, 1_200);
     assert_eq!(gated.tail_out_ms, 9_000);
 }
+
+#[test]
+fn hc03_rms_silence_detection_ignores_single_sample_impulse_click() {
+    let sr = 48_000u32;
+    let lead_frames = (sr * 2) as usize;
+    let tone_frames = (sr * 2) as usize;
+    let amp = 10.0_f32.powf(-18.0 / 20.0);
+    let mut pcm = vec![0.0_f32; (lead_frames + tone_frames) * 2];
+    // Inject a single-sample -20 dBFS click at 0.5s inside the 2s silent intro.
+    pcm[(sr as usize / 2) * 2] = 0.1;
+    for i in 0..tone_frames {
+        let t = (i as f32) / (sr as f32);
+        let sample = amp * (TAU * 1_000.0 * t).sin();
+        pcm[(lead_frames + i) * 2] = sample;
+        pcm[(lead_frames + i) * 2 + 1] = sample;
+    }
+    let decoded = hoster_core::media::decoder::DecodedAudio {
+        sample_rate: sr,
+        channels: 2,
+        samples: pcm,
+    };
+    let res = analyze_pcm(&decoded, &AnalysisConfig::default()).expect("analyze");
+    assert!(
+        (1_830..=1_870).contains(&res.lead_in_ms),
+        "single-sample click must not defeat RMS silence trimming (got {}ms)",
+        res.lead_in_ms
+    );
+}

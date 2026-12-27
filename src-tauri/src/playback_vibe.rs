@@ -1,9 +1,13 @@
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime};
 
 use hoster_core::audio::dsp::VibeDspChain;
+use hoster_core::audio::mixer::MixerCommand;
 use hoster_core::audio::vibe::VibePlaylist;
 use hoster_core::media::analysis::{AnalysisConfig, analyze_pcm};
 use hoster_core::media::decoder::decode_audio_file;
@@ -20,21 +24,65 @@ pub enum VibeWorkerMsg {
     SetShuffle(bool),
     Skip,
     RebindTx(Option<Producer<[f32; 2]>>, u32),
+    Shutdown,
 }
 
-fn decode_and_normalize_vibe_track(
-    path: &Path,
-    output_sr: u32,
-    dsp: &mut VibeDspChain,
-) -> Option<Vec<f32>> {
+struct PreloadedVibeTrack {
+    generation: u64,
+    title: Option<String>,
+    track_cursor: usize,
+    samples: Vec<f32>,
+}
+
+fn push_vibe_active(cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>, active: bool) {
+    if let Ok(mut guard) = cmd_tx.lock()
+        && let Some(tx) = guard.as_mut()
+    {
+        let _ = tx.push(MixerCommand::SetVibeActive(active));
+    }
+}
+
+fn os_entropy_seed() -> u64 {
+    let seed = RandomState::new().hash_one(SystemTime::now());
+    seed.max(1)
+}
+
+fn decode_and_normalize_vibe_track(path: &Path, output_sr: u32) -> Option<Vec<f32>> {
     let decoded = decode_audio_file(path).ok()?;
     let track_lufs = analyze_pcm(&decoded, &AnalysisConfig::default())
         .map(|a| a.integrated_lufs)
         .unwrap_or(-14.0);
-    dsp.set_loudness_gain(-14.0, track_lufs);
+    let mut dsp = VibeDspChain::new(output_sr, -14.0, track_lufs);
     let mut rs = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
     dsp.process_in_place(&mut rs);
     Some(rs)
+}
+
+fn spawn_vibe_preload(
+    generation: u64,
+    path: PathBuf,
+    track_cursor: usize,
+    output_sr: u32,
+) -> mpsc::Receiver<Option<PreloadedVibeTrack>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    let _ = std::thread::Builder::new()
+        .name("vibe-preload".to_string())
+        .spawn(move || {
+            let res = decode_and_normalize_vibe_track(&path, output_sr).map(|samples| {
+                PreloadedVibeTrack {
+                    generation,
+                    title,
+                    track_cursor,
+                    samples,
+                }
+            });
+            let _ = tx.send(res);
+        });
+    rx
 }
 
 fn persist_vibe_cursor(db_path: Option<&PathBuf>, folder: Option<&PathBuf>, cursor: usize) {
@@ -49,11 +97,12 @@ fn persist_vibe_cursor(db_path: Option<&PathBuf>, folder: Option<&PathBuf>, curs
 pub fn spawn_vibe_worker(
     initial_sr: u32,
     db_path: Option<PathBuf>,
+    cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
     mut vibe_tx: Option<Producer<[f32; 2]>>,
     rx: mpsc::Receiver<VibeWorkerMsg>,
     vibe_now_playing: Arc<Mutex<Option<String>>>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("vibe-dsp-worker".to_string())
         .spawn(move || {
             let mut output_sr = initial_sr.max(8_000);
@@ -62,11 +111,16 @@ pub fn spawn_vibe_worker(
             let mut playing = true;
             let mut samples: Vec<f32> = Vec::new();
             let mut cursor = 0usize;
-            let mut dsp = VibeDspChain::new(output_sr, -14.0, -14.0);
             let mut next_preloaded: Option<(Option<String>, usize, Vec<f32>)> = None;
+            let mut preload_rx: Option<mpsc::Receiver<Option<PreloadedVibeTrack>>> = None;
+            let mut preload_gen: u64 = 0;
             let mut failed_streak: usize = 0;
+            let mut last_vibe_active = false;
+
+            push_vibe_active(&cmd_tx, false);
 
             loop {
+                let mut shutdown = false;
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
                         VibeWorkerMsg::LoadFolder {
@@ -74,13 +128,16 @@ pub fn spawn_vibe_worker(
                             shuffle,
                             cursor: saved_cursor,
                         } => {
-                            let mut pl = VibePlaylist::from_folder(&folder, shuffle, 42);
+                            let mut pl =
+                                VibePlaylist::from_folder(&folder, shuffle, os_entropy_seed());
                             pl.set_cursor(saved_cursor);
                             folder_path = Some(folder);
                             playlist = Some(pl);
                             samples.clear();
                             cursor = 0;
                             next_preloaded = None;
+                            preload_rx = None;
+                            preload_gen = preload_gen.wrapping_add(1);
                             failed_streak = 0;
                         }
                         VibeWorkerMsg::SetPlaying(p) => playing = p,
@@ -88,6 +145,8 @@ pub fn spawn_vibe_worker(
                             if let Some(pl) = playlist.as_mut() {
                                 pl.set_shuffle(s);
                                 next_preloaded = None;
+                                preload_rx = None;
+                                preload_gen = preload_gen.wrapping_add(1);
                             }
                         }
                         VibeWorkerMsg::Skip => {
@@ -102,19 +161,73 @@ pub fn spawn_vibe_worker(
                             samples.clear();
                             cursor = 0;
                             next_preloaded = None;
+                            preload_rx = None;
+                            preload_gen = preload_gen.wrapping_add(1);
                             failed_streak = 0;
                         }
                         VibeWorkerMsg::RebindTx(new_tx, new_sr) => {
                             vibe_tx = new_tx;
+                            last_vibe_active = !last_vibe_active;
                             if new_sr > 0 && new_sr != output_sr {
                                 output_sr = new_sr;
-                                dsp = VibeDspChain::new(output_sr, -14.0, -14.0);
                                 samples.clear();
                                 cursor = 0;
                                 next_preloaded = None;
+                                preload_rx = None;
+                                preload_gen = preload_gen.wrapping_add(1);
                             }
                         }
+                        VibeWorkerMsg::Shutdown => {
+                            shutdown = true;
+                            break;
+                        }
                     }
+                }
+                if shutdown {
+                    push_vibe_active(&cmd_tx, false);
+                    break;
+                }
+
+                // Poll any in-flight background preload without blocking the audio feeder.
+                if let Some(rx_pre) = preload_rx.as_ref() {
+                    match rx_pre.try_recv() {
+                        Ok(Some(pre)) if pre.generation == preload_gen => {
+                            preload_rx = None;
+                            let xfade_samples = (output_sr as usize) * 2 * 2;
+                            if samples.len().saturating_sub(cursor) > xfade_samples * 2
+                                && pre.samples.len() > xfade_samples
+                            {
+                                let tail_start = samples.len() - xfade_samples;
+                                let mut blended = Vec::with_capacity(xfade_samples);
+                                VibeDspChain::crossfade_overlap(
+                                    &samples[tail_start..],
+                                    &pre.samples[..xfade_samples],
+                                    &mut blended,
+                                );
+                                samples.truncate(tail_start);
+                                samples.extend_from_slice(&blended);
+                                next_preloaded = Some((
+                                    pre.title,
+                                    pre.track_cursor,
+                                    pre.samples[xfade_samples..].to_vec(),
+                                ));
+                            } else {
+                                next_preloaded = Some((pre.title, pre.track_cursor, pre.samples));
+                            }
+                        }
+                        Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                            preload_rx = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+
+                let has_audio =
+                    cursor < samples.len() || playlist.as_ref().is_some_and(|pl| !pl.is_empty());
+                let vibe_active = playing && has_audio && vibe_tx.is_some();
+                if vibe_active != last_vibe_active {
+                    last_vibe_active = vibe_active;
+                    push_vibe_active(&cmd_tx, vibe_active);
                 }
 
                 if playing
@@ -142,9 +255,7 @@ pub fn spawn_vibe_worker(
                                 .file_stem()
                                 .and_then(|s| s.to_str())
                                 .map(str::to_string);
-                            if let Some(buf) =
-                                decode_and_normalize_vibe_track(&path, output_sr, &mut dsp)
-                            {
+                            if let Some(buf) = decode_and_normalize_vibe_track(&path, output_sr) {
                                 *vibe_now_playing.lock().unwrap_or_else(|e| e.into_inner()) = title;
                                 persist_vibe_cursor(
                                     db_path.as_ref(),
@@ -160,42 +271,23 @@ pub fn spawn_vibe_worker(
                             pl.next_track();
                         }
 
-                        // Apply 2-second equal-power overlap crossfade into the next Vibe track
-                        // when current track is long enough (> 6s).
-                        let xfade_samples = (output_sr as usize) * 2 * 2; // 2s stereo
+                        // Kick off next-track decode on a background thread so the feeder
+                        // never stalls during intermission playback.
+                        let xfade_samples = (output_sr as usize) * 2 * 2;
                         if samples.len() > xfade_samples * 3
                             && next_preloaded.is_none()
+                            && preload_rx.is_none()
                             && let Some(pl) = playlist.as_mut()
                             && let Some(next_path) = pl.current_track().map(Path::to_path_buf)
                         {
                             let next_idx = pl.cursor();
-                            let next_title = next_path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .map(str::to_string);
-                            if let Some(next_buf) =
-                                decode_and_normalize_vibe_track(&next_path, output_sr, &mut dsp)
-                            {
-                                pl.next_track();
-                                if next_buf.len() > xfade_samples {
-                                    let tail_start = samples.len() - xfade_samples;
-                                    let mut blended = Vec::with_capacity(xfade_samples);
-                                    VibeDspChain::crossfade_overlap(
-                                        &samples[tail_start..],
-                                        &next_buf[..xfade_samples],
-                                        &mut blended,
-                                    );
-                                    samples.truncate(tail_start);
-                                    samples.extend_from_slice(&blended);
-                                    next_preloaded = Some((
-                                        next_title,
-                                        next_idx,
-                                        next_buf[xfade_samples..].to_vec(),
-                                    ));
-                                } else {
-                                    next_preloaded = Some((next_title, next_idx, next_buf));
-                                }
-                            }
+                            pl.next_track();
+                            preload_rx = Some(spawn_vibe_preload(
+                                preload_gen,
+                                next_path,
+                                next_idx,
+                                output_sr,
+                            ));
                         }
                     }
 
@@ -212,7 +304,8 @@ pub fn spawn_vibe_worker(
                 }
                 std::thread::sleep(Duration::from_millis(12));
             }
-        });
+        })
+        .ok()
 }
 
 pub fn find_companion_audio(path: &Path) -> Option<PathBuf> {
@@ -235,21 +328,59 @@ pub fn find_companion_audio(path: &Path) -> Option<PathBuf> {
         })
 }
 
+/// Anti-aliased windowed-sinc (Lanczos-4) stereo resampler with automatic low-pass
+/// cutoff scaling when downsampling.
 pub fn resample_stereo(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if src_sr == dst_sr || src_sr == 0 || samples.len() < 4 {
+    if src_sr == dst_sr || src_sr == 0 || dst_sr == 0 || samples.len() < 4 {
         return samples.to_vec();
     }
+    const LOBES: isize = 4;
     let src_frames = samples.len() / 2;
     let dst_frames = ((src_frames as u64) * u64::from(dst_sr) / u64::from(src_sr)) as usize;
     let ratio = f64::from(src_sr) / f64::from(dst_sr);
+    let cutoff = (f64::from(dst_sr) / f64::from(src_sr)).min(1.0);
+    let support = ((LOBES as f64) / cutoff).ceil() as isize;
     let mut out = Vec::with_capacity(dst_frames * 2);
+
     for i in 0..dst_frames {
         let pos = (i as f64) * ratio;
-        let idx = (pos as usize).min(src_frames.saturating_sub(2));
-        let frac = (pos - (idx as f64)) as f32;
-        let (i0, i1) = (idx * 2, (idx + 1) * 2);
-        out.push(samples[i0] + (samples[i1] - samples[i0]) * frac);
-        out.push(samples[i0 + 1] + (samples[i1 + 1] - samples[i0 + 1]) * frac);
+        let center = pos.floor() as isize;
+        let mut acc_l = 0.0_f64;
+        let mut acc_r = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+
+        let start = (center - support + 1).max(0);
+        let end = (center + support).min((src_frames - 1) as isize);
+        for k in start..=end {
+            let dx = pos - (k as f64);
+            let x = dx * cutoff;
+            let w = lanczos_kernel(x, LOBES as f64) * cutoff;
+            let idx = (k as usize) * 2;
+            acc_l += f64::from(samples[idx]) * w;
+            acc_r += f64::from(samples[idx + 1]) * w;
+            weight_sum += w;
+        }
+        if weight_sum.abs() > 1e-9 {
+            out.push((acc_l / weight_sum) as f32);
+            out.push((acc_r / weight_sum) as f32);
+        } else {
+            out.push(0.0);
+            out.push(0.0);
+        }
     }
     out
+}
+
+#[inline]
+fn lanczos_kernel(x: f64, a: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-9 {
+        return 1.0;
+    }
+    if ax >= a {
+        return 0.0;
+    }
+    let pi_x = std::f64::consts::PI * ax;
+    let pi_x_a = pi_x / a;
+    (pi_x.sin() / pi_x) * (pi_x_a.sin() / pi_x_a)
 }

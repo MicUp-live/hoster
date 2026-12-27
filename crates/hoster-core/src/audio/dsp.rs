@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::audio::rubberband::{RubberBandError, RubberBandR3};
@@ -39,13 +41,60 @@ pub fn lufs_gain_linear(target_lufs: f64, track_lufs: f64) -> f32 {
     10.0_f64.powf(delta_db / 20.0) as f32
 }
 
+/// First-order ~20 Hz stereo DC-blocking high-pass filter (`y[n] = x[n] - x[n-1] + R*y[n-1]`).
+struct DcBlocker {
+    r: f32,
+    prev_in_l: f32,
+    prev_out_l: f32,
+    prev_in_r: f32,
+    prev_out_r: f32,
+}
+
+impl DcBlocker {
+    fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(1)) as f32;
+        let r = (1.0 - (std::f32::consts::TAU * 20.0 / sr)).clamp(0.90, 0.9995);
+        Self {
+            r,
+            prev_in_l: 0.0,
+            prev_out_l: 0.0,
+            prev_in_r: 0.0,
+            prev_out_r: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_in_l = 0.0;
+        self.prev_out_l = 0.0;
+        self.prev_in_r = 0.0;
+        self.prev_out_r = 0.0;
+    }
+
+    fn process_in_place(&mut self, stereo: &mut [f32]) {
+        let r = self.r;
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            let xl = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let xr = if frame[1].is_finite() { frame[1] } else { 0.0 };
+            let yl = xl - self.prev_in_l + r * self.prev_out_l;
+            let yr = xr - self.prev_in_r + r * self.prev_out_r;
+            self.prev_in_l = xl;
+            self.prev_out_l = yl;
+            self.prev_in_r = xr;
+            self.prev_out_r = yr;
+            frame[0] = yl;
+            frame[1] = yr;
+        }
+    }
+}
+
 /// Lookahead stereo brickwall true-peak limiter (`-1.0 dBTP` ceiling) with 4x
-/// Catmull-Rom cubic inter-sample peak estimation and full lookahead-window peak hold (HC02).
+/// Catmull-Rom cubic inter-sample peak estimation and O(1) monotonic-deque peak hold (HC02).
 pub struct TruePeakLimiter {
     ceiling: f32,
     delay_l: Vec<f32>,
     delay_r: Vec<f32>,
-    peak_ring: Vec<f32>,
+    peak_deque: VecDeque<(u64, f32)>,
+    frame_counter: u64,
     write_pos: usize,
     gain: f32,
     release_coeff: f32,
@@ -63,7 +112,8 @@ impl TruePeakLimiter {
             ceiling: ceiling_linear,
             delay_l: vec![0.0; lookahead_frames],
             delay_r: vec![0.0; lookahead_frames],
-            peak_ring: vec![0.0; lookahead_frames],
+            peak_deque: VecDeque::with_capacity(lookahead_frames + 1),
+            frame_counter: 0,
             write_pos: 0,
             gain: 1.0,
             release_coeff,
@@ -72,10 +122,16 @@ impl TruePeakLimiter {
         }
     }
 
+    #[must_use]
+    pub fn lookahead_frames(&self) -> usize {
+        self.delay_l.len()
+    }
+
     pub fn reset(&mut self) {
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
-        self.peak_ring.fill(0.0);
+        self.peak_deque.clear();
+        self.frame_counter = 0;
         self.write_pos = 0;
         self.gain = 1.0;
         self.hist_l = [0.0; 4];
@@ -85,6 +141,7 @@ impl TruePeakLimiter {
     /// Processes interleaved stereo PCM in-place.
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
         let len = self.delay_l.len();
+        let len_u64 = len as u64;
         for frame in stereo.as_chunks_mut::<2>().0 {
             let in_l = if frame[0].is_finite() { frame[0] } else { 0.0 };
             let in_r = if frame[1].is_finite() { frame[1] } else { 0.0 };
@@ -99,21 +156,31 @@ impl TruePeakLimiter {
             let tp_r = estimate_true_peak_4x(self.hist_r);
             let sample_peak = tp_l.max(tp_r).max(in_l.abs()).max(in_r.abs());
 
-            // Store delayed sample and its estimated true peak, then hold max peak over
-            // the full lookahead window so gain never releases before the peak exits.
+            // Store delayed sample and update O(1) monotonic-deque window maximum.
             let out_l = self.delay_l[self.write_pos];
             let out_r = self.delay_r[self.write_pos];
             self.delay_l[self.write_pos] = in_l;
             self.delay_r[self.write_pos] = in_r;
-            self.peak_ring[self.write_pos] = sample_peak;
             self.write_pos = (self.write_pos + 1) % len;
 
-            let mut window_peak = sample_peak;
-            for &p in &self.peak_ring {
-                if p > window_peak {
-                    window_peak = p;
+            let idx = self.frame_counter;
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            while let Some(&(_, back_peak)) = self.peak_deque.back() {
+                if back_peak <= sample_peak {
+                    self.peak_deque.pop_back();
+                } else {
+                    break;
                 }
             }
+            self.peak_deque.push_back((idx, sample_peak));
+            while let Some(&(front_idx, _)) = self.peak_deque.front() {
+                if idx.wrapping_sub(front_idx) >= len_u64 {
+                    self.peak_deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let window_peak = self.peak_deque.front().map_or(sample_peak, |&(_, p)| p);
 
             let target_gain = if window_peak > self.ceiling {
                 self.ceiling / window_peak
@@ -158,11 +225,14 @@ fn estimate_true_peak_4x(h: [f32; 4]) -> f32 {
 }
 
 /// Complete Stage Bus DSP chain enforcing HC02 exact ordering:
-/// `Decoded PCM -> Multiplex Router -> EBU R128 Gain -> Rubber Band R3 -> True-Peak Limiter`.
+/// `Decoded PCM -> Multiplex Router -> EBU R128 Gain -> Rubber Band R3 -> DC Blocker -> Limiter`.
 pub struct StageDspChain {
     multiplex: MultiplexMode,
     gain_linear: f32,
+    gain_target: f32,
+    gain_slew: f32,
     rubberband: RubberBandR3,
+    dc_blocker: DcBlocker,
     limiter: TruePeakLimiter,
     pre_rb_buf: Vec<f32>,
 }
@@ -173,10 +243,15 @@ impl StageDspChain {
         target_lufs: f64,
         track_lufs: f64,
     ) -> Result<Self, RubberBandError> {
+        let initial_gain = lufs_gain_linear(target_lufs, track_lufs);
+        let gain_slew = 1.0 / ((sample_rate.max(1) as f32) * 0.020).max(1.0);
         Ok(Self {
             multiplex: MultiplexMode::Stereo,
-            gain_linear: lufs_gain_linear(target_lufs, track_lufs),
+            gain_linear: initial_gain,
+            gain_target: initial_gain,
+            gain_slew,
             rubberband: RubberBandR3::new(sample_rate)?,
+            dc_blocker: DcBlocker::new(sample_rate),
             limiter: TruePeakLimiter::new(sample_rate, LIMITER_INTERNAL_CEILING),
             pre_rb_buf: Vec::with_capacity(8192),
         })
@@ -187,7 +262,7 @@ impl StageDspChain {
     }
 
     pub fn set_loudness_gain(&mut self, target_lufs: f64, track_lufs: f64) {
-        self.gain_linear = lufs_gain_linear(target_lufs, track_lufs);
+        self.gain_target = lufs_gain_linear(target_lufs, track_lufs);
     }
 
     pub fn set_semitones(&mut self, semitones: i8) {
@@ -203,8 +278,15 @@ impl StageDspChain {
         &self.rubberband
     }
 
+    #[must_use]
+    pub fn latency_frames(&self) -> usize {
+        self.rubberband.latency_frames() + self.limiter.lookahead_frames()
+    }
+
     pub fn reset(&mut self) {
+        self.gain_linear = self.gain_target;
         self.rubberband.reset();
+        self.dc_blocker.reset();
         self.limiter.reset();
     }
 
@@ -213,9 +295,12 @@ impl StageDspChain {
         self.pre_rb_buf.clear();
         self.pre_rb_buf.reserve(stereo_in.len());
 
-        // 1. Multiplex Router -> 2. EBU R128 Gain Offset (before Rubber Band R3)
-        let g = self.gain_linear;
+        // 1. Multiplex Router -> 2. Slewed EBU R128 Gain Offset (before Rubber Band R3)
+        let slew = self.gain_slew;
+        let target = self.gain_target;
         for frame in stereo_in.as_chunks::<2>().0 {
+            self.gain_linear += (target - self.gain_linear) * slew;
+            let g = self.gain_linear;
             let (l, r) = match self.multiplex {
                 MultiplexMode::Stereo => (frame[0], frame[1]),
                 MultiplexMode::LeftMono => (frame[0], frame[0]),
@@ -230,7 +315,9 @@ impl StageDspChain {
         self.rubberband
             .process_interleaved(&self.pre_rb_buf, is_final, stereo_out);
 
-        // 4. True-Peak Brickwall Limiter (-1.0 dBTP) catches pitch-shift phase peaks
+        // 4. DC Blocker + True-Peak Brickwall Limiter (-1.0 dBTP)
+        self.dc_blocker
+            .process_in_place(&mut stereo_out[out_start..]);
         self.limiter.process_in_place(&mut stereo_out[out_start..]);
     }
 }

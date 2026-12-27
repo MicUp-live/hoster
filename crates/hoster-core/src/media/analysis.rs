@@ -102,18 +102,23 @@ pub fn analyze_pcm(
     let mut first_audible_ms: Option<u64> = None;
     let mut last_audible_end_ms: u64 = 0;
 
+    // Use 10ms window RMS so isolated single-sample clicks/pops do not defeat silence trimming.
     for w in 0..num_windows {
         let start_frame = w * window_frames;
         let end_frame = (start_frame + window_frames).min(total_frames);
         let slice = &audio.samples[start_frame * 2..end_frame * 2];
-        let mut max_abs = 0.0_f32;
+        if slice.is_empty() {
+            continue;
+        }
+        let mut sum_sq = 0.0_f64;
         for &s in slice {
-            let a = s.abs();
-            if a > max_abs {
-                max_abs = a;
+            if s.is_finite() {
+                let sf = f64::from(s);
+                sum_sq += sf * sf;
             }
         }
-        if max_abs >= threshold_linear {
+        let rms = (sum_sq / (slice.len() as f64)).sqrt() as f32;
+        if rms >= threshold_linear {
             let start_ms = ((start_frame as u64) * 1_000) / u64::from(audio.sample_rate);
             let end_ms = ((end_frame as u64) * 1_000) / u64::from(audio.sample_rate);
             if first_audible_ms.is_none() {

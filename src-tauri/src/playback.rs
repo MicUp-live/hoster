@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hoster_core::audio::dsp::MultiplexMode;
@@ -89,6 +90,7 @@ pub struct PlaybackRuntime {
     duration_ms: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
     vibe_now_playing: Arc<Mutex<Option<String>>>,
+    _workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl PlaybackRuntime {
@@ -115,7 +117,7 @@ impl PlaybackRuntime {
         let host_vibe_ctrl = vibe_ctrl.clone();
         let host_preview_ctrl = preview_ctrl.clone();
 
-        let _ = std::thread::Builder::new()
+        let host_handle = std::thread::Builder::new()
             .name("audio-output-host".to_string())
             .spawn(move || {
                 let mut active_dev = initial_device;
@@ -227,7 +229,8 @@ impl PlaybackRuntime {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-            });
+            })
+            .ok();
 
         let (output_sr, initial_clock, initial_preview_clock, stage_tx, vibe_tx, preview_tx) =
             match init_rx.recv().ok().flatten() {
@@ -260,7 +263,7 @@ impl PlaybackRuntime {
         let vibe_now_playing = Arc::new(Mutex::new(None));
         let preview_state = Arc::new(Mutex::new(PreviewStateDto::default()));
 
-        spawn_stage_worker(
+        let stage_handle = spawn_stage_worker(
             app.clone(),
             media_registry,
             db_path.clone(),
@@ -276,15 +279,16 @@ impl PlaybackRuntime {
             Arc::clone(&vibe_now_playing),
         );
 
-        spawn_vibe_worker(
+        let vibe_handle = spawn_vibe_worker(
             output_sr,
             db_path,
+            Arc::clone(&cmd_tx),
             vibe_tx,
             vibe_rx,
             Arc::clone(&vibe_now_playing),
         );
 
-        spawn_preview_worker(
+        let preview_handle = spawn_preview_worker(
             app,
             output_sr,
             initial_preview_device,
@@ -294,6 +298,11 @@ impl PlaybackRuntime {
             preview_rx,
             Arc::clone(&preview_state),
         );
+
+        let workers = [host_handle, stage_handle, vibe_handle, preview_handle]
+            .into_iter()
+            .flatten()
+            .collect();
 
         Self {
             clock,
@@ -308,6 +317,7 @@ impl PlaybackRuntime {
             duration_ms,
             is_playing,
             vibe_now_playing,
+            _workers: Mutex::new(workers),
         }
     }
 
@@ -481,5 +491,13 @@ impl PlaybackRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+impl Drop for PlaybackRuntime {
+    fn drop(&mut self) {
+        let _ = self.stage_ctrl.send(StageWorkerMsg::Shutdown);
+        let _ = self.vibe_ctrl.send(VibeWorkerMsg::Shutdown);
+        let _ = self.preview_ctrl.send(PreviewWorkerMsg::Shutdown);
     }
 }

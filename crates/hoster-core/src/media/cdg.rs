@@ -49,11 +49,19 @@ impl Default for CdgState {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PackEffect {
+    visual_changed: bool,
+    lyric_draw: bool,
+    clut_or_clear: bool,
+}
+
 /// Pure-Rust CD+G stream player with keyframe indexing for arbitrary seeking.
 pub struct CdgPlayer {
     packs: Vec<[u8; CDG_PACK_SIZE]>,
     keyframes: Vec<CdgState>,
     state: CdgState,
+    scroll_scratch: Vec<u8>,
     first_draw_ms: Option<u64>,
     last_draw_ms: Option<u64>,
     dirty: bool,
@@ -68,6 +76,7 @@ impl CdgPlayer {
         let count = packs.len();
 
         let mut scan_state = CdgState::default();
+        let mut scroll_scratch = vec![0u8; CDG_WIDTH * CDG_HEIGHT];
         let mut keyframes = Vec::with_capacity(count / KEYFRAME_INTERVAL_PACKS + 1);
         keyframes.push(scan_state.clone());
 
@@ -75,13 +84,17 @@ impl CdgPlayer {
         let mut last_draw_ms: Option<u64> = None;
 
         for (idx, pack) in packs.iter().enumerate() {
-            let is_draw = apply_pack(&mut scan_state, pack);
+            let effect = apply_pack(&mut scan_state, pack, &mut scroll_scratch);
             scan_state.pack_index = idx + 1;
-            if is_draw {
-                let ms = pack_index_to_ms(idx);
+            let ms = pack_index_to_ms(idx);
+            if effect.lyric_draw {
                 if first_draw_ms.is_none() {
                     first_draw_ms = Some(ms);
                 }
+                last_draw_ms = Some(ms);
+            } else if effect.clut_or_clear && first_draw_ms.is_some() {
+                // CLUT sweeps and final screen clears extend last_draw_ms without
+                // pulling first_draw_ms back to track start during palette setup.
                 last_draw_ms = Some(ms);
             }
             if scan_state.pack_index % KEYFRAME_INTERVAL_PACKS == 0 {
@@ -93,6 +106,7 @@ impl CdgPlayer {
             packs,
             keyframes,
             state: CdgState::default(),
+            scroll_scratch,
             first_draw_ms,
             last_draw_ms,
             dirty: true,
@@ -140,9 +154,11 @@ impl CdgPlayer {
 
         while self.state.pack_index < target_pack {
             let pack = &self.packs[self.state.pack_index];
-            apply_pack(&mut self.state, pack);
+            let effect = apply_pack(&mut self.state, pack, &mut self.scroll_scratch);
             self.state.pack_index += 1;
-            self.dirty = true;
+            if effect.visual_changed {
+                self.dirty = true;
+            }
         }
 
         let changed = self.dirty;
@@ -253,11 +269,14 @@ pub fn ms_to_pack_index(ms: u64) -> usize {
     (ms.saturating_mul(CDG_PACKS_PER_SEC as u64) / 1_000) as usize
 }
 
-/// Applies one 24-byte CD+G pack to `state`. Returns `true` if the packet performs
-/// visible lyric/tile drawing (used for silence-trimming safety).
-fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
+/// Applies one 24-byte CD+G pack to `state`, reusing `scroll_scratch` without allocating.
+fn apply_pack(
+    state: &mut CdgState,
+    pack: &[u8; CDG_PACK_SIZE],
+    scroll_scratch: &mut [u8],
+) -> PackEffect {
     if (pack[0] & CDG_COMMAND_MASK) != CDG_COMMAND_ID {
-        return false;
+        return PackEffect::default();
     }
     let instruction = pack[1] & CDG_COMMAND_MASK;
     let data = &pack[4..20];
@@ -267,13 +286,26 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
             let color = data[0] & 0x0F;
             let repeat = data[1] & 0x0F;
             if repeat == 0 {
+                let changed = state.pixels.iter().any(|&p| p != color);
                 state.pixels.fill(color);
+                PackEffect {
+                    visual_changed: changed,
+                    lyric_draw: false,
+                    clut_or_clear: changed,
+                }
+            } else {
+                PackEffect::default()
             }
-            false
         }
         OP_BORDER_PRESET => {
-            state.border_color = data[0] & 0x0F;
-            false
+            let color = data[0] & 0x0F;
+            let changed = state.border_color != color;
+            state.border_color = color;
+            PackEffect {
+                visual_changed: changed,
+                lyric_draw: false,
+                clut_or_clear: false,
+            }
         }
         OP_TILE_BLOCK | OP_TILE_BLOCK_XOR => {
             let color0 = data[0] & 0x0F;
@@ -281,7 +313,7 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
             let row = usize::from(data[2] & 0x1F);
             let col = usize::from(data[3] & 0x3F);
             if row >= CDG_HEIGHT / TILE_H || col >= CDG_WIDTH / TILE_W {
-                return false;
+                return PackEffect::default();
             }
             let is_xor = instruction == OP_TILE_BLOCK_XOR;
             let base_y = row * TILE_H;
@@ -306,7 +338,11 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
                     }
                 }
             }
-            mutated
+            PackEffect {
+                visual_changed: mutated,
+                lyric_draw: mutated,
+                clut_or_clear: false,
+            }
         }
         OP_SCROLL_PRESET | OP_SCROLL_COPY => {
             let fill_color = data[0] & 0x0F;
@@ -318,6 +354,7 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
             let v_cmd = (v_scroll & 0x30) >> 4;
             let v_off = (v_scroll & 0x0F).min(11);
 
+            let offset_changed = state.h_offset != h_off || state.v_offset != v_off;
             state.h_offset = h_off;
             state.v_offset = v_off;
 
@@ -334,47 +371,80 @@ fn apply_pack(state: &mut CdgState, pack: &[u8; CDG_PACK_SIZE]) -> bool {
                 _ => 0,
             };
 
-            if h_shift != 0 || v_shift != 0 {
+            let shifted = h_shift != 0 || v_shift != 0;
+            if shifted {
                 let copy = instruction == OP_SCROLL_COPY;
-                scroll_pixels(&mut state.pixels, h_shift, v_shift, copy, fill_color);
+                scroll_pixels(
+                    &mut state.pixels,
+                    scroll_scratch,
+                    h_shift,
+                    v_shift,
+                    copy,
+                    fill_color,
+                );
             }
-            false
+            PackEffect {
+                visual_changed: offset_changed || shifted,
+                lyric_draw: shifted,
+                clut_or_clear: offset_changed,
+            }
         }
         OP_DEFINE_TRANSPARENT => {
-            state.transparent_color = Some(data[0] & 0x0F);
-            false
+            let next = Some(data[0] & 0x0F);
+            let changed = state.transparent_color != next;
+            state.transparent_color = next;
+            PackEffect {
+                visual_changed: changed,
+                lyric_draw: false,
+                clut_or_clear: false,
+            }
         }
         OP_LOAD_CLUT_LOW => {
-            load_clut(&mut state.clut, 0, data);
-            false
+            let changed = load_clut(&mut state.clut, 0, data);
+            PackEffect {
+                visual_changed: changed,
+                lyric_draw: false,
+                clut_or_clear: changed,
+            }
         }
         OP_LOAD_CLUT_HIGH => {
-            load_clut(&mut state.clut, 8, data);
-            false
+            let changed = load_clut(&mut state.clut, 8, data);
+            PackEffect {
+                visual_changed: changed,
+                lyric_draw: false,
+                clut_or_clear: changed,
+            }
         }
-        _ => false,
+        _ => PackEffect::default(),
     }
 }
 
-fn load_clut(clut: &mut [[u8; 4]; 16], offset: usize, data: &[u8]) {
+fn load_clut(clut: &mut [[u8; 4]; 16], offset: usize, data: &[u8]) -> bool {
+    let mut changed = false;
     for i in 0..8 {
         let high = data[i * 2] & 0x3F;
         let low = data[i * 2 + 1] & 0x3F;
         let r = (high >> 2) & 0x0F;
         let g = ((high & 0x03) << 2) | ((low >> 4) & 0x03);
         let b = low & 0x0F;
-        clut[offset + i] = [r * 17, g * 17, b * 17, 255];
+        let next = [r * 17, g * 17, b * 17, 255];
+        if clut[offset + i] != next {
+            clut[offset + i] = next;
+            changed = true;
+        }
     }
+    changed
 }
 
 fn scroll_pixels(
     pixels: &mut [u8],
+    scratch: &mut [u8],
     h_shift: isize,
     v_shift: isize,
     copy_wrap: bool,
     fill_color: u8,
 ) {
-    let mut next = vec![fill_color; CDG_WIDTH * CDG_HEIGHT];
+    scratch.fill(fill_color);
     for y in 0..CDG_HEIGHT {
         let src_y = (y as isize) - v_shift;
         let resolved_y = if copy_wrap {
@@ -396,9 +466,9 @@ fn scroll_pixels(
                 None
             };
             if let Some(sx) = resolved_x {
-                next[y * CDG_WIDTH + x] = pixels[sy * CDG_WIDTH + sx];
+                scratch[y * CDG_WIDTH + x] = pixels[sy * CDG_WIDTH + sx];
             }
         }
     }
-    pixels.copy_from_slice(&next);
+    pixels.copy_from_slice(scratch);
 }

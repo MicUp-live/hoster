@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
@@ -33,6 +34,7 @@ pub enum StageWorkerMsg {
         clock: Arc<AudioClock>,
         stage_tx: Option<Producer<[f32; 2]>>,
     },
+    Shutdown,
 }
 
 fn emit_cdg_frame(app: &AppHandle, frame: String) {
@@ -55,6 +57,7 @@ pub struct PlaybackTick {
     pub audio_pts_ms: u64,
     pub duration_ms: u64,
     pub is_playing: bool,
+    pub tempo_ratio: f32,
     pub visual_mode: StageVisualMode,
     pub vibe_now_playing: Option<String>,
     pub cue: StageCueOverview,
@@ -65,33 +68,8 @@ pub struct PlaybackTick {
 struct StagePlaybackTick {
     audio_pts_ms: u64,
     is_playing: bool,
+    tempo_ratio: f32,
     visual_mode: StageVisualMode,
-}
-
-pub fn emit_playback_ticks(
-    app: &AppHandle,
-    audio_pts_ms: u64,
-    duration_ms: u64,
-    is_playing: bool,
-    visual_mode: StageVisualMode,
-    vibe_now_playing: Option<String>,
-    cue: StageCueOverview,
-) {
-    let stage_tick = StagePlaybackTick {
-        audio_pts_ms,
-        is_playing,
-        visual_mode: visual_mode.clone(),
-    };
-    let booth_tick = PlaybackTick {
-        audio_pts_ms,
-        duration_ms,
-        is_playing,
-        visual_mode,
-        vibe_now_playing,
-        cue,
-    };
-    let _ = app.emit_to("booth", "playback:tick", &booth_tick);
-    let _ = app.emit_to("stage", "playback:tick", &stage_tick);
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -125,6 +103,7 @@ pub struct ActiveStageDecode {
     pub dsp_out: Vec<f32>,
     pub lead_in_ms: u64,
     pub tail_out_ms: u64,
+    pub tail_fade_started: bool,
 }
 
 pub fn prepare_stage_track(
@@ -272,6 +251,7 @@ pub fn prepare_stage_track(
         dsp_out: Vec::with_capacity(4096),
         lead_in_ms,
         tail_out_ms,
+        tail_fade_started: false,
     })
 }
 
@@ -290,8 +270,8 @@ pub fn spawn_stage_worker(
     duration_ms: Arc<AtomicU64>,
     is_playing: Arc<AtomicBool>,
     vibe_now_playing: Arc<Mutex<Option<String>>>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("stage-dsp-worker".to_string())
         .spawn(move || {
             let mut output_sr = initial_sr.max(8_000);
@@ -301,18 +281,25 @@ pub fn spawn_stage_worker(
             let mut last_tick = Instant::now();
             let mut last_cdg = Instant::now();
 
-            let reset_shared = || {
-                is_playing.store(false, Ordering::Relaxed);
-                duration_ms.store(0, Ordering::Relaxed);
-                media_registry.clear();
-                *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
-                    StageVisualMode::IdleBackdrop;
-                *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
-                    StageCueOverview::default();
-            };
+            let clear_stage =
+                |active: &mut Option<ActiveStageDecode>,
+                 paused: &mut bool,
+                 seek_guard: &mut Option<(u64, Instant)>| {
+                    *active = None;
+                    *paused = false;
+                    *seek_guard = None;
+                    is_playing.store(false, Ordering::Relaxed);
+                    duration_ms.store(0, Ordering::Relaxed);
+                    media_registry.clear();
+                    *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
+                        StageVisualMode::IdleBackdrop;
+                    *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
+                        StageCueOverview::default();
+                };
 
             loop {
                 let block_samples = ((output_sr as usize) / 100).max(256) * 2;
+                let mut shutdown = false;
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
                         StageWorkerMsg::LoadAndPlay(load) => {
@@ -327,9 +314,8 @@ pub fn spawn_stage_worker(
                             ) {
                                 Ok(mut prepared) => {
                                     let start_ms = prepared.lead_in_ms;
-                                    if let Some(cdg) = prepared.cdg.as_mut()
-                                        && cdg.seek_ms(start_ms)
-                                    {
+                                    if let Some(cdg) = prepared.cdg.as_mut() {
+                                        let _ = cdg.seek_ms(start_ms);
                                         emit_cdg_frame(&app, cdg.render_indexed_packet_base64());
                                     }
                                     active = Some(prepared);
@@ -349,10 +335,7 @@ pub fn spawn_stage_worker(
                                     );
                                 }
                                 Err(err_msg) => {
-                                    active = None;
-                                    paused = false;
-                                    seek_guard = None;
-                                    reset_shared();
+                                    clear_stage(&mut active, &mut paused, &mut seek_guard);
                                     push_mixer_cmds(&cmd_tx, &[MixerCommand::StageDecodeError]);
                                     let _ = app.emit_to("booth", "playback:error", err_msg);
                                 }
@@ -387,6 +370,7 @@ pub fn spawn_stage_worker(
                                 a.pending_cursor = 0;
                                 a.dsp.reset();
                                 a.last_lrc_idx = None;
+                                a.tail_fade_started = false;
                                 if let Some(cdg) = a.cdg.as_mut()
                                     && cdg.seek_ms(clamped)
                                 {
@@ -398,10 +382,7 @@ pub fn spawn_stage_worker(
                             }
                         }
                         StageWorkerMsg::Stop => {
-                            active = None;
-                            paused = false;
-                            seek_guard = None;
-                            reset_shared();
+                            clear_stage(&mut active, &mut paused, &mut seek_guard);
                             push_mixer_cmds(
                                 &cmd_tx,
                                 &[
@@ -412,10 +393,7 @@ pub fn spawn_stage_worker(
                             );
                         }
                         StageWorkerMsg::StartExternalStage => {
-                            active = None;
-                            paused = false;
-                            seek_guard = None;
-                            reset_shared();
+                            clear_stage(&mut active, &mut paused, &mut seek_guard);
                             push_mixer_cmds(
                                 &cmd_tx,
                                 &[
@@ -433,12 +411,16 @@ pub fn spawn_stage_worker(
                             output_sr = new_sr.max(8_000);
                             clock = new_clock;
                             stage_tx = new_tx;
-                            active = None;
-                            paused = false;
-                            seek_guard = None;
-                            reset_shared();
+                            clear_stage(&mut active, &mut paused, &mut seek_guard);
+                        }
+                        StageWorkerMsg::Shutdown => {
+                            shutdown = true;
+                            break;
                         }
                     }
+                }
+                if shutdown {
+                    break;
                 }
 
                 let mut progressed = false;
@@ -471,12 +453,11 @@ pub fn spawn_stage_worker(
                     }
 
                     let pts_ms = clock.visual_pts_ms();
+                    let latency_ms =
+                        ((a.dsp.latency_frames() as u64) * 1_000) / u64::from(output_sr);
+                    let visual_pts_ms = pts_ms.saturating_sub(latency_ms);
                     let seek_settling = match seek_guard {
-                        Some((target, deadline))
-                            if pts_ms.abs_diff(target) > 250 && Instant::now() < deadline =>
-                        {
-                            true
-                        }
+                        Some((t, dl)) if pts_ms.abs_diff(t) > 250 && Instant::now() < dl => true,
                         Some(_) => {
                             seek_guard = None;
                             false
@@ -484,6 +465,17 @@ pub fn spawn_stage_worker(
                         None => false,
                     };
                     let track_dur = duration_ms.load(Ordering::Relaxed);
+                    // Trigger the 2-second Vibe crossfade ahead of tail_out_ms so Stage audio
+                    // fades smoothly instead of cutting off abruptly at the trim point.
+                    if !seek_settling
+                        && !a.tail_fade_started
+                        && a.tail_out_ms > 0
+                        && a.tail_out_ms < track_dur
+                        && pts_ms.saturating_add(2_000) >= a.tail_out_ms
+                    {
+                        a.tail_fade_started = true;
+                        push_mixer_cmds(&cmd_tx, &[MixerCommand::FinishStage]);
+                    }
                     let tail_reached = !seek_settling
                         && a.tail_out_ms > 0
                         && a.tail_out_ms < track_dur
@@ -498,15 +490,15 @@ pub fn spawn_stage_worker(
                             && a.pending_cursor >= a.pending_frames.len()
                             && ring_drained)
                     {
-                        active = None;
-                        paused = false;
-                        seek_guard = None;
-                        reset_shared();
+                        let already_fading = a.tail_fade_started;
+                        clear_stage(&mut active, &mut paused, &mut seek_guard);
+                        if !already_fading {
+                            push_mixer_cmds(&cmd_tx, &[MixerCommand::FinishStage]);
+                        }
                         push_mixer_cmds(
                             &cmd_tx,
                             &[
                                 MixerCommand::SetStagePaused(false),
-                                MixerCommand::FinishStage,
                                 MixerCommand::ResetStageClock,
                             ],
                         );
@@ -516,13 +508,13 @@ pub fn spawn_stage_worker(
                     if let Some(a) = active.as_mut() {
                         if let Some(cdg) = a.cdg.as_mut()
                             && last_cdg.elapsed() >= Duration::from_millis(33)
-                            && cdg.seek_ms(pts_ms)
+                            && cdg.seek_ms(visual_pts_ms)
                         {
                             last_cdg = Instant::now();
                             emit_cdg_frame(&app, cdg.render_indexed_packet_base64());
                         }
                         if let Some(lrc) = a.lrc.as_ref() {
-                            let idx = lrc.active_line_index(pts_ms);
+                            let idx = lrc.active_line_index(visual_pts_ms);
                             if idx != a.last_lrc_idx {
                                 a.last_lrc_idx = idx;
                                 let lines = lrc.lines.iter().map(|l| l.text.clone()).collect();
@@ -538,29 +530,45 @@ pub fn spawn_stage_worker(
 
                 if last_tick.elapsed() >= Duration::from_millis(65) {
                     last_tick = Instant::now();
-                    emit_playback_ticks(
-                        &app,
-                        clock.visual_pts_ms(),
-                        duration_ms.load(Ordering::Relaxed),
-                        is_playing.load(Ordering::Relaxed),
-                        active_visual
+                    let lat_ms = active.as_ref().map_or(0, |a| {
+                        ((a.dsp.latency_frames() as u64) * 1_000) / u64::from(output_sr)
+                    });
+                    let pts = clock.visual_pts_ms().saturating_sub(lat_ms);
+                    let playing = is_playing.load(Ordering::Relaxed);
+                    let tempo = clock.tempo_ratio();
+                    let vis = active_visual
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let stage_tick = StagePlaybackTick {
+                        audio_pts_ms: pts,
+                        is_playing: playing,
+                        tempo_ratio: tempo,
+                        visual_mode: vis.clone(),
+                    };
+                    let booth_tick = PlaybackTick {
+                        audio_pts_ms: pts,
+                        duration_ms: duration_ms.load(Ordering::Relaxed),
+                        is_playing: playing,
+                        tempo_ratio: tempo,
+                        visual_mode: vis,
+                        vibe_now_playing: vibe_now_playing
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone(),
-                        vibe_now_playing
+                        cue: cue_overview
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone(),
-                        cue_overview
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone(),
-                    );
+                    };
+                    let _ = app.emit_to("booth", "playback:tick", &booth_tick);
+                    let _ = app.emit_to("stage", "playback:tick", &stage_tick);
                 }
 
                 if !progressed {
                     std::thread::sleep(Duration::from_millis(8));
                 }
             }
-        });
+        })
+        .ok()
 }

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
@@ -56,6 +57,7 @@ pub enum PreviewWorkerMsg {
     SeekMs(u64),
     Stop,
     SetOutputDevice(Option<String>, mpsc::SyncSender<Result<(), String>>),
+    Shutdown,
     RebindTx {
         preview_tx: Option<Producer<[f32; 2]>>,
         output_sr: u32,
@@ -170,8 +172,8 @@ pub fn spawn_preview_worker(
     mut shared_mixer_tx: Option<Producer<[f32; 2]>>,
     rx: mpsc::Receiver<PreviewWorkerMsg>,
     shared_state: Arc<Mutex<PreviewStateDto>>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("preview-pfl-worker".to_string())
         .spawn(move || {
             let mut mixer_sr = initial_sr.max(8_000);
@@ -209,6 +211,7 @@ pub fn spawn_preview_worker(
             loop {
                 let block_samples = ((output_sr as usize) / 100).max(256) * 2;
                 let mut state_dirty = false;
+                let mut shutdown = false;
 
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
@@ -449,7 +452,14 @@ pub fn spawn_preview_worker(
                                 state_dirty = true;
                             }
                         }
+                        PreviewWorkerMsg::Shutdown => {
+                            shutdown = true;
+                            break;
+                        }
                     }
+                }
+                if shutdown {
+                    break;
                 }
                 let _ = &dedicated_stream;
 
@@ -561,5 +571,6 @@ pub fn spawn_preview_worker(
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-        });
+        })
+        .ok()
 }

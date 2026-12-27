@@ -1,8 +1,9 @@
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
@@ -12,6 +13,12 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use thiserror::Error;
+
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
+const FFMPEG_MAX_STDERR_BYTES: usize = 16 * 1024;
+/// Cap decoded fallback PCM at 30 minutes of 48 kHz stereo (~690 MB) to guard against
+/// corrupted infinite streams or runaway pipes.
+const FFMPEG_MAX_SAMPLES: usize = 48_000 * 2 * 1_800;
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -183,35 +190,44 @@ fn decode_with_symphonia_inner(
     })
 }
 
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 fn append_as_stereo(src: &[f32], ch_count: usize, dst: &mut Vec<f32>) {
     match ch_count {
         0 => {}
         1 => {
             dst.reserve(src.len() * 2);
             for &s in src {
-                dst.push(s);
-                dst.push(s);
+                let v = sanitize_sample(s);
+                dst.push(v);
+                dst.push(v);
             }
         }
         2 => {
-            dst.extend_from_slice(src);
+            dst.reserve(src.len());
+            for &s in src {
+                dst.push(sanitize_sample(s));
+            }
         }
         n => {
             let frames = src.len() / n;
             dst.reserve(frames * 2);
             for frame in src.chunks_exact(n) {
-                let mut l = frame[0];
-                let mut r = frame[1];
+                let mut l = sanitize_sample(frame[0]);
+                let mut r = sanitize_sample(frame[1]);
                 if n >= 3 {
                     // Fold center channel evenly into L/R (-3 dB).
-                    let c = frame[2] * std::f32::consts::FRAC_1_SQRT_2;
+                    let c = sanitize_sample(frame[2]) * std::f32::consts::FRAC_1_SQRT_2;
                     l += c;
                     r += c;
                 }
                 if n >= 6 {
                     // Fold rear/surround L/R at -6 dB (skipping LFE at index 3).
-                    l += frame[4] * 0.5;
-                    r += frame[5] * 0.5;
+                    l += sanitize_sample(frame[4]) * 0.5;
+                    r += sanitize_sample(frame[5]) * 0.5;
                 }
                 dst.push(l.clamp(-1.0, 1.0));
                 dst.push(r.clamp(-1.0, 1.0));
@@ -220,26 +236,113 @@ fn append_as_stereo(src: &[f32], ch_count: usize, dst: &mut Vec<f32>) {
     }
 }
 
+/// Ensures a spawned `ffmpeg` child is killed and reaped on early return or timeout.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Some(mut child) = self.0.take() {
+            child.wait()
+        } else {
+            Err(std::io::Error::other("child already consumed"))
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
     const TARGET_RATE: u32 = 48_000;
-    let output = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
         .args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| DecodeError::Ffmpeg(format!("spawn ffmpeg: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DecodeError::Ffmpeg(stderr.trim().to_string()));
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DecodeError::Ffmpeg("missing ffmpeg stdout pipe".to_string()))?;
+    let stderr_pipe = child.stderr.take();
+    let mut guard = ChildGuard(Some(child));
+
+    // Drain stderr concurrently so ffmpeg never deadlocks on a full pipe buffer.
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe
+                .take(FFMPEG_MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+
+    let started = Instant::now();
+    let mut samples = Vec::new();
+    let mut chunk = [0u8; 65_536];
+    let mut carry = [0u8; 8];
+    let mut carry_len = 0usize;
+
+    loop {
+        if started.elapsed() > FFMPEG_TIMEOUT {
+            return Err(DecodeError::Ffmpeg("ffmpeg decode timed out".to_string()));
+        }
+        let n = stdout
+            .read(&mut chunk)
+            .map_err(|e| DecodeError::Ffmpeg(format!("read ffmpeg stdout: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let mut slice = &chunk[..n];
+        if carry_len > 0 {
+            let need = (8 - carry_len).min(slice.len());
+            carry[carry_len..carry_len + need].copy_from_slice(&slice[..need]);
+            carry_len += need;
+            slice = &slice[need..];
+            if carry_len == 8 {
+                let l = f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]);
+                let r = f32::from_le_bytes([carry[4], carry[5], carry[6], carry[7]]);
+                samples.push(sanitize_sample(l));
+                samples.push(sanitize_sample(r));
+                carry_len = 0;
+            }
+        }
+        let (frames, rem) = slice.as_chunks::<8>();
+        samples.reserve(frames.len() * 2);
+        for frame in frames {
+            let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            samples.push(sanitize_sample(l));
+            samples.push(sanitize_sample(r));
+        }
+        if !rem.is_empty() {
+            carry[..rem.len()].copy_from_slice(rem);
+            carry_len = rem.len();
+        }
+        if samples.len() > FFMPEG_MAX_SAMPLES {
+            return Err(DecodeError::Ffmpeg(
+                "ffmpeg output exceeded maximum supported track length".to_string(),
+            ));
+        }
     }
 
-    // Chunk by 8 bytes (stereo f32 frame pair) so samples.len() is always even.
-    let (frames, _) = output.stdout.as_chunks::<8>();
-    let mut samples = Vec::with_capacity(frames.len() * 2);
-    for frame in frames {
-        samples.push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
-        samples.push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
+    let status = guard
+        .wait()
+        .map_err(|e| DecodeError::Ffmpeg(format!("wait ffmpeg: {e}")))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(DecodeError::Ffmpeg(stderr_text));
     }
     if samples.is_empty() {
         return Err(DecodeError::NoAudioTrack);
