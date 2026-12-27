@@ -38,16 +38,18 @@ function StageApp() {
         })
         .catch(() => {})
 
-      import('@tauri-apps/api/event')
-        .then(async ({ listen }) => {
+      import('@tauri-apps/api/webviewWindow')
+        .then(async ({ getCurrentWebviewWindow }) => {
+          // Backend uses `app.emit_to("stage", ...)`; webview-targeted events require a webview listener.
+          const webview = getCurrentWebviewWindow()
           const [u1, u2, u3] = await Promise.all([
-            listen('stage:projection', (event) => {
+            webview.listen('stage:projection', (event) => {
               stageProjectionSignal.value = event.payload
             }),
-            listen('stage:cdg-frame', (event) => {
+            webview.listen('stage:cdg-frame', (event) => {
               cdgFrameSignal.value = event.payload
             }),
-            listen('playback:tick', (event) => {
+            webview.listen('playback:tick', (event) => {
               const tick = event.payload
               if (!tick) return
               stageProjectionSignal.value = {

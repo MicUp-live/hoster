@@ -1,4 +1,4 @@
-import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 
 export async function invokeTauri(cmd, args = {}) {
   const internals = window.__TAURI_INTERNALS__
@@ -12,24 +12,27 @@ export function subscribeBoothEvents(handlers) {
   if (!window.__TAURI_INTERNALS__) return () => {}
   let disposed = false
   const cleanups = []
+  // Backend uses `app.emit_to("booth", ...)`; Tauri v2 only delivers webview-targeted
+  // events to webview-scoped listeners, not global `@tauri-apps/api/event` `listen`.
+  const webview = getCurrentWebviewWindow()
 
   Promise.all([
-    listen('booth:action', (e) => e?.payload && handlers.onAction(e.payload)),
-    listen('stage:window-visibility', (e) => {
+    webview.listen('booth:action', (e) => e?.payload && handlers.onAction(e.payload)),
+    webview.listen('stage:window-visibility', (e) => {
       if (typeof e?.payload === 'boolean') handlers.onStageWindowVisibility(e.payload)
     }),
-    listen('stage:projection', (e) => e?.payload && handlers.onStageProjection(e.payload)),
-    listen('stage:cdg-frame', (e) => e?.payload && handlers.onCdgFrame(e.payload)),
-    listen('preview:cdg-frame', (e) => e?.payload && handlers.onPreviewCdgFrame(e.payload)),
-    listen('stage:display-status', (e) => e?.payload && handlers.onDisplayStatus(e.payload)),
-    listen('preview:tick', (e) => e?.payload && handlers.onPreviewTick(e.payload)),
-    listen('playback:tick', (e) => e?.payload && handlers.onPlaybackTick(e.payload)),
-    listen('playback:error', (e) => handlers.onPlaybackError(e?.payload)),
-    listen('playback:eof', () => handlers.onPlaybackEof()),
-    listen('booth:snapshot-updated', () => handlers.onSnapshotUpdated()),
-    listen('booth:conflict', (e) => e?.payload && handlers.onConflict(e.payload)),
-    listen('library:scan-progress', (e) => e?.payload && handlers.onScanProgress(e.payload)),
-    listen('booth:sync-health', (e) => e?.payload && handlers.onSyncHealth(e.payload)),
+    webview.listen('stage:projection', (e) => e?.payload && handlers.onStageProjection(e.payload)),
+    webview.listen('stage:cdg-frame', (e) => e?.payload && handlers.onCdgFrame(e.payload)),
+    webview.listen('preview:cdg-frame', (e) => e?.payload && handlers.onPreviewCdgFrame(e.payload)),
+    webview.listen('stage:display-status', (e) => e?.payload && handlers.onDisplayStatus(e.payload)),
+    webview.listen('preview:tick', (e) => e?.payload && handlers.onPreviewTick(e.payload)),
+    webview.listen('playback:tick', (e) => e?.payload && handlers.onPlaybackTick(e.payload)),
+    webview.listen('playback:error', (e) => handlers.onPlaybackError(e?.payload)),
+    webview.listen('playback:eof', () => handlers.onPlaybackEof()),
+    webview.listen('booth:snapshot-updated', () => handlers.onSnapshotUpdated()),
+    webview.listen('booth:conflict', (e) => e?.payload && handlers.onConflict(e.payload)),
+    webview.listen('library:scan-progress', (e) => e?.payload && handlers.onScanProgress(e.payload)),
+    webview.listen('booth:sync-health', (e) => e?.payload && handlers.onSyncHealth(e.payload)),
   ])
     .then((unsubs) => {
       if (disposed) {

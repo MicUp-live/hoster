@@ -388,6 +388,7 @@ pub fn spawn_stage_worker(
                         StageWorkerMsg::Stop => {
                             active = None;
                             paused = false;
+                            seek_guard = None;
                             is_playing.store(false, Ordering::Relaxed);
                             duration_ms.store(0, Ordering::Relaxed);
                             media_registry.clear();
@@ -395,6 +396,11 @@ pub fn spawn_stage_worker(
                                 StageVisualMode::IdleBackdrop;
                             *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
                                 StageCueOverview::default();
+                            if let Ok(mut guard) = cmd_tx.lock()
+                                && let Some(tx) = guard.as_mut()
+                            {
+                                let _ = tx.push(MixerCommand::ResetStageClock);
+                            }
                         }
                         StageWorkerMsg::RebindMixer {
                             output_sr: new_sr,
@@ -450,7 +456,7 @@ pub fn spawn_stage_worker(
                     let pts_ms = clock.visual_pts_ms();
                     let seek_settling = match seek_guard {
                         Some((target, deadline))
-                            if pts_ms > target.saturating_add(250) && Instant::now() < deadline =>
+                            if pts_ms.abs_diff(target) > 250 && Instant::now() < deadline =>
                         {
                             true
                         }
@@ -487,6 +493,7 @@ pub fn spawn_stage_worker(
                             && let Some(tx) = guard.as_mut()
                         {
                             let _ = tx.push(MixerCommand::FinishStage);
+                            let _ = tx.push(MixerCommand::ResetStageClock);
                         }
                         let _ = app.emit_to("booth", "playback:eof", ());
                     }

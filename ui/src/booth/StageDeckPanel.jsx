@@ -34,7 +34,7 @@ export function StageDeckPanel({
 
   const durationMs = transport.duration_ms ?? 0
   const ptsMs = transport.audio_pts_ms ?? 0
-  const pct = durationMs > 0 ? Math.min(100, Math.round((ptsMs / durationMs) * 100)) : 0
+  const pct = durationMs > 0 ? Math.max(0, Math.min(100, (ptsMs / durationMs) * 100)) : 0
   const leadPct =
     durationMs > 0 && transport.cue?.lead_in_ms > 0
       ? Math.min(100, (transport.cue.lead_in_ms / durationMs) * 100)
@@ -123,7 +123,7 @@ export function StageDeckPanel({
               ))}
             </div>
           )}
-          <div class="waveform-playhead" style={{ width: `${pct}%` }} />
+          <div class="waveform-playhead" style={{ width: `${pct.toFixed(2)}%` }} />
           {leadPct > 0 && <span class="waveform-cue waveform-cue--lead" style={{ left: `${leadPct}%` }} />}
           {tailPct > 0 && <span class="waveform-cue waveform-cue--tail" style={{ left: `${tailPct}%` }} />}
         </div>
