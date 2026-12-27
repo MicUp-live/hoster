@@ -38,28 +38,32 @@ export function IntakePane({
     }
   }, [activeTab, walkupDraftTrack])
 
-  const handleWalkupSubmit = (e) => {
+  const handleWalkupSubmit = async (e) => {
     e.preventDefault()
     if (!singerName.trim() || !songTitle.trim()) return
-    onSubmitWalkup?.({
-      singer_name: singerName.trim(),
-      song_title: songTitle.trim(),
-      song_artist: songArtist.trim(),
-      track_id: walkupDraftTrack?.track_id ?? null,
-      song_id: walkupDraftTrack?.song_id ?? '',
-      key_change: Number(keyChange) || 0,
-      tempo_ratio: Number(tempoRatio) || 1.0,
-      multiplex_mode: multiplexMode || 'stereo',
-      notes: notes.trim(),
-    })
-    setSingerName('')
-    setSongTitle('')
-    setSongArtist('')
-    setKeyChange(0)
-    setTempoRatio(1.0)
-    setMultiplexMode('stereo')
-    setNotes('')
-    onSelectTab?.('songbook')
+    try {
+      await onSubmitWalkup?.({
+        singer_name: singerName.trim(),
+        song_title: songTitle.trim(),
+        song_artist: songArtist.trim(),
+        track_id: walkupDraftTrack?.track_id ?? null,
+        song_id: walkupDraftTrack?.song_id ?? '',
+        key_change: Number(keyChange) || 0,
+        tempo_ratio: Number(tempoRatio) || 1.0,
+        multiplex_mode: multiplexMode || 'stereo',
+        notes: notes.trim(),
+      })
+      setSingerName('')
+      setSongTitle('')
+      setSongArtist('')
+      setKeyChange(0)
+      setTempoRatio(1.0)
+      setMultiplexMode('stereo')
+      setNotes('')
+      onSelectTab?.('songbook')
+    } catch {
+      // Keep draft fields intact so the KJ can retry without re-typing.
+    }
   }
 
   const tabs = ['songbook', 'requests', 'walkup']

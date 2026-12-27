@@ -46,14 +46,18 @@ export function DeclineInlineForm({ singerName, onConfirm, onCancel }) {
 
 export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose }) {
   const [rotationMode, setRotationMode] = useState(show?.rotation_mode ?? 'round_robin')
-  const [autoAccept, setAutoAccept] = useState(false)
-  const [allowWriteIns, setAllowWriteIns] = useState(true)
-  const [allowKeyChange, setAllowKeyChange] = useState(true)
-  const [maxActive, setMaxActive] = useState(3)
+  const [autoAccept, setAutoAccept] = useState(Boolean(show?.auto_accept ?? false))
+  const [allowWriteIns, setAllowWriteIns] = useState(show?.allow_write_ins ?? true)
+  const [allowKeyChange, setAllowKeyChange] = useState(show?.allow_key_change ?? true)
+  const [maxActive, setMaxActive] = useState(show?.max_active_per_singer ?? 3)
 
   useEffect(() => {
     if (show?.rotation_mode) setRotationMode(show.rotation_mode)
-  }, [show?.id, show?.rotation_mode])
+    if (typeof show?.auto_accept === 'boolean') setAutoAccept(show.auto_accept)
+    if (typeof show?.allow_write_ins === 'boolean') setAllowWriteIns(show.allow_write_ins)
+    if (typeof show?.allow_key_change === 'boolean') setAllowKeyChange(show.allow_key_change)
+    if (Number.isFinite(show?.max_active_per_singer)) setMaxActive(show.max_active_per_singer)
+  }, [show?.id, show?.rotation_mode, show?.auto_accept, show?.allow_write_ins, show?.allow_key_change, show?.max_active_per_singer])
 
   const handleSubmit = (e) => {
     e.preventDefault()

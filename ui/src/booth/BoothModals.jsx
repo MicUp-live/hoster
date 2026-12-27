@@ -248,12 +248,19 @@ export function SyncDialog({
                   <button
                     type="button"
                     class="btn btn--sm"
-                    disabled={!selectedSongbook}
+                    disabled={busy || !selectedSongbook}
                     onClick={async () => {
                       const sb = songbooks.find((s) => s.id === selectedSongbook)
                       if (!sb) return
-                      await onLinkSongbook(sb.id, sb.name)
-                      setStatusMsg(`Linked local library to "${sb.name}".`)
+                      setBusy(true)
+                      try {
+                        await onLinkSongbook(sb.id, sb.name)
+                        setStatusMsg(`Linked local library to "${sb.name}".`)
+                      } catch (err) {
+                        setStatusMsg(`Link failed: ${String(err)}`)
+                      } finally {
+                        setBusy(false)
+                      }
                     }}
                   >
                     Link to Library
@@ -263,9 +270,17 @@ export function SyncDialog({
                   <button
                     type="button"
                     class="btn btn--sm btn--danger"
+                    disabled={busy}
                     onClick={async () => {
-                      await onUnlinkSongbook()
-                      setStatusMsg('Detached linked songbook.')
+                      setBusy(true)
+                      try {
+                        await onUnlinkSongbook()
+                        setStatusMsg('Detached linked songbook.')
+                      } catch (err) {
+                        setStatusMsg(`Detach failed: ${String(err)}`)
+                      } finally {
+                        setBusy(false)
+                      }
                     }}
                   >
                     Detach

@@ -9,6 +9,7 @@ import { StudioDeck } from './StudioDeck.jsx'
 import { QueuePane } from './QueuePane.jsx'
 import { IntakePane } from './IntakePane.jsx'
 import { SyncDialog } from './BoothModals.jsx'
+import { BoothErrorBoundary } from './BoothErrorBoundary.jsx'
 import {
   INITIAL_SNAPSHOT,
   buildSyncDialogHandlers,
@@ -568,5 +569,5 @@ export function BoothApp() {
 }
 
 if (typeof document !== 'undefined' && document.getElementById('app')) {
-  render(<BoothApp />, document.getElementById('app'))
+  render(<BoothErrorBoundary><BoothApp /></BoothErrorBoundary>, document.getElementById('app'))
 }

@@ -55,3 +55,17 @@ test('stage.css preserves 300:216 CD+G aspect ratio and shortcuts.js preserves S
   assert.equal(eventToShortcut({ key: 'ArrowRight', shiftKey: true }), 'shift+arrowright')
   assert.equal(eventToShortcut({ key: '?', shiftKey: true }), '?')
 })
+
+test('Booth root ErrorBoundary, ShowSettingsPanel hydration, walkup await, and SyncDialog error guards', () => {
+  const boothMain = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/main.jsx'), 'utf8')
+  const settings = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/ShowSettingsPanel.jsx'), 'utf8')
+  const intake = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/IntakePane.jsx'), 'utf8')
+  const modals = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/BoothModals.jsx'), 'utf8')
+
+  assert.match(boothMain, /<BoothErrorBoundary><BoothApp \/><\/BoothErrorBoundary>/)
+  assert.match(settings, /show\?\.auto_accept/)
+  assert.match(settings, /show\?\.max_active_per_singer/)
+  assert.match(intake, /await onSubmitWalkup\?\.\(/)
+  assert.match(modals, /Link failed:/)
+  assert.match(modals, /Detach failed:/)
+})
