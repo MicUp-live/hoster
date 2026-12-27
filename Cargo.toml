@@ -16,7 +16,7 @@ cpal = "0.15"
 ebur128 = "0.1"
 hex = "0.4"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
-lofty = "0.22"
+lofty = "0.26"
 midir = "0.10"
 notify = "8"
 pkg-config = "0.3"
