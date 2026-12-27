@@ -7,7 +7,9 @@ use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audio::mixer::{AudioClock, MixerConfig, MixerHandles, OutputRouting, RealtimeMixer};
+use crate::audio::mixer::{
+    AudioClock, MixerConfig, MixerHandles, OutputRouting, RealtimeMixer, soft_limit_sample,
+};
 
 #[derive(Debug, Error)]
 pub enum AudioOutputError {
@@ -62,11 +64,17 @@ pub struct AudioOutputStream {
     _stream: cpal::Stream,
     pub sample_rate: u32,
     pub channels: u16,
+    stream_failed: Arc<AtomicBool>,
 }
 
 impl AudioOutputStream {
+    #[must_use]
+    pub fn stream_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Acquire)
+    }
+
     /// Opens an audio output stream on the named device (or system default), honoring
-    /// 4-channel split routing when supported and adapting to `F32`/`I16`/`U16` formats
+    /// 4-channel split routing when supported and adapting to `F32`/`I32`/`I16`/`U16` formats
     /// with zero RT heap allocations.
     pub fn start(
         device_name: Option<&str>,
@@ -98,54 +106,19 @@ impl AudioOutputStream {
 
         let stream_config: cpal::StreamConfig = chosen_cfg.into();
         let ch_usize = usize::from(channels);
+        let stream_failed = Arc::new(AtomicBool::new(false));
+        let err_flag = Arc::clone(&stream_failed);
 
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_output_stream(
-                &stream_config,
-                move |data: &mut [f32], _| {
-                    mixer.render(data, ch_usize);
-                },
-                |_| {},
-                None,
-            ),
-            SampleFormat::I16 => {
-                // Pre-allocated scratch buffer avoids any allocation inside the RT callback.
-                let mut scratch = vec![0.0_f32; 8192 * ch_usize];
-                device.build_output_stream(
-                    &stream_config,
-                    move |data: &mut [i16], _| {
-                        for chunk in data.chunks_mut(scratch.len()) {
-                            let buf = &mut scratch[..chunk.len()];
-                            mixer.render(buf, ch_usize);
-                            for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                                *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
-                            }
-                        }
-                    },
-                    |_| {},
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let mut scratch = vec![0.0_f32; 8192 * ch_usize];
-                device.build_output_stream(
-                    &stream_config,
-                    move |data: &mut [u16], _| {
-                        for chunk in data.chunks_mut(scratch.len()) {
-                            let buf = &mut scratch[..chunk.len()];
-                            mixer.render(buf, ch_usize);
-                            for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                                *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
-                            }
-                        }
-                    },
-                    |_| {},
-                    None,
-                )
-            }
-            other => return Err(AudioOutputError::UnsupportedFormat(other)),
-        }
-        .map_err(|e| AudioOutputError::Stream(e.to_string()))?;
+        let stream = build_mixer_stream(
+            &device,
+            sample_format,
+            &stream_config,
+            ch_usize,
+            move |buf: &mut [f32]| mixer.render(buf, ch_usize),
+            move |_err| {
+                err_flag.store(true, Ordering::Release);
+            },
+        )?;
 
         stream
             .play()
@@ -156,10 +129,89 @@ impl AudioOutputStream {
                 _stream: stream,
                 sample_rate,
                 channels,
+                stream_failed,
             },
             handles,
         ))
     }
+}
+
+fn build_mixer_stream<R, E>(
+    device: &cpal::Device,
+    sample_format: SampleFormat,
+    stream_config: &cpal::StreamConfig,
+    ch_usize: usize,
+    mut render: R,
+    on_err: E,
+) -> Result<cpal::Stream, AudioOutputError>
+where
+    R: FnMut(&mut [f32]) + Send + 'static,
+    E: FnMut(cpal::StreamError) + Send + 'static,
+{
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            stream_config,
+            move |data: &mut [f32], _| {
+                render(data);
+            },
+            on_err,
+            None,
+        ),
+        SampleFormat::I32 => {
+            let mut scratch = vec![0.0_f32; 8192 * ch_usize];
+            device.build_output_stream(
+                stream_config,
+                move |data: &mut [i32], _| {
+                    for chunk in data.chunks_mut(scratch.len()) {
+                        let buf = &mut scratch[..chunk.len()];
+                        render(buf);
+                        for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
+                            *dst = (src.clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
+                        }
+                    }
+                },
+                on_err,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            // Pre-allocated scratch buffer avoids any allocation inside the RT callback.
+            let mut scratch = vec![0.0_f32; 8192 * ch_usize];
+            device.build_output_stream(
+                stream_config,
+                move |data: &mut [i16], _| {
+                    for chunk in data.chunks_mut(scratch.len()) {
+                        let buf = &mut scratch[..chunk.len()];
+                        render(buf);
+                        for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
+                            *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        }
+                    }
+                },
+                on_err,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut scratch = vec![0.0_f32; 8192 * ch_usize];
+            device.build_output_stream(
+                stream_config,
+                move |data: &mut [u16], _| {
+                    for chunk in data.chunks_mut(scratch.len()) {
+                        let buf = &mut scratch[..chunk.len()];
+                        render(buf);
+                        for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
+                            *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                        }
+                    }
+                },
+                on_err,
+                None,
+            )
+        }
+        other => return Err(AudioOutputError::UnsupportedFormat(other)),
+    };
+    stream.map_err(|e| AudioOutputError::Stream(e.to_string()))
 }
 
 fn select_output_config(
@@ -169,15 +221,38 @@ fn select_output_config(
     if routing == OutputRouting::SplitFourChannel
         && let Ok(cfgs) = device.supported_output_configs()
     {
+        let mut best: Option<(u8, cpal::SupportedStreamConfig)> = None;
         for range in cfgs {
-            if range.channels() >= 4
-                && matches!(
-                    range.sample_format(),
-                    SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
-                )
-            {
-                return Ok(range.with_max_sample_rate());
+            if range.channels() < 4 {
+                continue;
             }
+            let fmt_rank = match range.sample_format() {
+                SampleFormat::F32 => 4,
+                SampleFormat::I32 => 3,
+                SampleFormat::I16 => 2,
+                SampleFormat::U16 => 1,
+                _ => continue,
+            };
+            let min_sr = range.min_sample_rate().0;
+            let max_sr = range.max_sample_rate().0;
+            // Prefer 48 kHz or 44.1 kHz to avoid opening USB interfaces at 192/384 kHz.
+            let (sr, rate_rank) = if min_sr <= 48_000 && 48_000 <= max_sr {
+                (48_000, 3)
+            } else if min_sr <= 44_100 && 44_100 <= max_sr {
+                (44_100, 2)
+            } else {
+                (48_000_u32.clamp(min_sr, max_sr), 1)
+            };
+            let score = rate_rank * 10 + fmt_rank;
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, range.with_sample_rate(cpal::SampleRate(sr))));
+            }
+        }
+        if let Some((_, chosen)) = best {
+            return Ok(chosen);
         }
     }
     device
@@ -195,12 +270,18 @@ pub struct PreviewOutputStream {
     seek_pts_ns: Arc<AtomicU64>,
     tempo_ratio_bits: Arc<AtomicU32>,
     clock: Arc<AudioClock>,
+    stream_failed: Arc<AtomicBool>,
 }
 
 impl PreviewOutputStream {
     #[must_use]
     pub fn clock(&self) -> Arc<AudioClock> {
         Arc::clone(&self.clock)
+    }
+
+    #[must_use]
+    pub fn stream_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Acquire)
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -252,12 +333,21 @@ impl PreviewOutputStream {
         let seek_pts_ns = Arc::new(AtomicU64::new(u64::MAX));
         let tempo_ratio_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let clock = Arc::new(AudioClock::new());
+        let stream_failed = Arc::new(AtomicBool::new(false));
+
         let cb_muted = Arc::clone(&muted);
         let cb_flush = Arc::clone(&flush);
         let cb_seek = Arc::clone(&seek_pts_ns);
         let cb_tempo = Arc::clone(&tempo_ratio_bits);
         let cb_clock = Arc::clone(&clock);
+        let err_flag = Arc::clone(&stream_failed);
+
+        let sr_f32 = (sample_rate.max(1)) as f32;
         let ns_per_frame = 1_000_000_000.0_f64 / f64::from(sample_rate.max(1));
+        let mute_slew = 1.0 / (sr_f32 * 0.010).max(1.0);
+        let seek_slew = 1.0 / (sr_f32 * 0.008).max(1.0);
+        let mut mute_gain = 0.0_f32;
+        let mut seek_gain = 1.0_f32;
         let mut audio_pts_ns_f64 = 0.0_f64;
         let mut visual_pts_ns_f64 = 0.0_f64;
 
@@ -267,6 +357,7 @@ impl PreviewOutputStream {
             if pending_seek != u64::MAX {
                 audio_pts_ns_f64 = pending_seek as f64;
                 visual_pts_ns_f64 = pending_seek as f64;
+                seek_gain = 0.0;
             }
             if cb_flush.swap(false, Ordering::AcqRel) {
                 while rx.pop().is_ok() {}
@@ -275,15 +366,35 @@ impl PreviewOutputStream {
             let tempo_ratio = f64::from(f32::from_bits(cb_tempo.load(Ordering::Acquire)));
             let frames = out.len() / ch_usize;
             for f in 0..frames {
-                let [l, r] = if is_muted {
+                let target_gain = if is_muted { 0.0 } else { 1.0 };
+                mute_gain += (target_gain - mute_gain) * mute_slew;
+                if is_muted && mute_gain < 1e-4 {
+                    mute_gain = 0.0;
+                } else if !is_muted && (1.0 - mute_gain) < 1e-4 {
+                    mute_gain = 1.0;
+                }
+
+                let [raw_l, raw_r] = if is_muted && mute_gain == 0.0 {
                     [0.0, 0.0]
-                } else if let Ok(frame) = rx.pop() {
-                    audio_pts_ns_f64 += ns_per_frame;
-                    visual_pts_ns_f64 += ns_per_frame * tempo_ratio;
-                    frame
+                } else if let Ok([fl, fr]) = rx.pop() {
+                    if !is_muted {
+                        audio_pts_ns_f64 += ns_per_frame;
+                        visual_pts_ns_f64 += ns_per_frame * tempo_ratio;
+                        if seek_gain < 1.0 {
+                            seek_gain = (seek_gain + seek_slew).min(1.0);
+                        }
+                    }
+                    [
+                        if fl.is_finite() { fl } else { 0.0 },
+                        if fr.is_finite() { fr } else { 0.0 },
+                    ]
                 } else {
                     [0.0, 0.0]
                 };
+
+                let gain = mute_gain * seek_gain;
+                let l = soft_limit_sample(raw_l * gain);
+                let r = soft_limit_sample(raw_r * gain);
                 let base = f * ch_usize;
                 if ch_usize == 1 {
                     out[base] = 0.5 * (l + r);
@@ -298,55 +409,16 @@ impl PreviewOutputStream {
             cb_clock.store_pts_ns(audio_pts_ns_f64 as u64, visual_pts_ns_f64 as u64);
         };
 
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                let mut cb = render_stereo;
-                device.build_output_stream(
-                    &stream_config,
-                    move |d: &mut [f32], _| cb(d),
-                    |_| {},
-                    None,
-                )
-            }
-            SampleFormat::I16 => {
-                let mut cb = render_stereo;
-                let mut scratch = vec![0.0_f32; 8192 * ch_usize];
-                device.build_output_stream(
-                    &stream_config,
-                    move |data: &mut [i16], _| {
-                        for chunk in data.chunks_mut(scratch.len()) {
-                            let buf = &mut scratch[..chunk.len()];
-                            cb(buf);
-                            for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                                *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
-                            }
-                        }
-                    },
-                    |_| {},
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let mut cb = render_stereo;
-                let mut scratch = vec![0.0_f32; 8192 * ch_usize];
-                device.build_output_stream(
-                    &stream_config,
-                    move |data: &mut [u16], _| {
-                        for chunk in data.chunks_mut(scratch.len()) {
-                            let buf = &mut scratch[..chunk.len()];
-                            cb(buf);
-                            for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
-                                *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
-                            }
-                        }
-                    },
-                    |_| {},
-                    None,
-                )
-            }
-            other => return Err(AudioOutputError::UnsupportedFormat(other)),
-        }
-        .map_err(|e| AudioOutputError::Stream(e.to_string()))?;
+        let stream = build_mixer_stream(
+            &device,
+            sample_format,
+            &stream_config,
+            ch_usize,
+            render_stereo,
+            move |_err| {
+                err_flag.store(true, Ordering::Release);
+            },
+        )?;
 
         stream
             .play()
@@ -361,6 +433,7 @@ impl PreviewOutputStream {
                 seek_pts_ns,
                 tempo_ratio_bits,
                 clock,
+                stream_failed,
             },
             tx,
         ))

@@ -1,164 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use rtrb::{Consumer, Producer, RingBuffer};
-use serde::{Deserialize, Serialize};
+use rtrb::{Consumer, RingBuffer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum BusState {
-    IdleVibe = 0,
-    CallToStage = 1,
-    CrossfadeToStage = 2,
-    StageActive = 3,
-    CrossfadeToVibe = 4,
-    ExternalStageActive = 5,
-}
-
-impl BusState {
-    #[must_use]
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::IdleVibe,
-            1 => Self::CallToStage,
-            2 => Self::CrossfadeToStage,
-            3 => Self::StageActive,
-            4 => Self::CrossfadeToVibe,
-            5 => Self::ExternalStageActive,
-            _ => Self::IdleVibe,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputRouting {
-    /// Unified stereo line-out on Ch 1/2 (Stage + Vibe mixed).
-    #[default]
-    UnifiedStereo,
-    /// 4-channel USB hardware mixer split: Ch 1/2 = Stage Bus, Ch 3/4 = Vibe/Preview Bus.
-    SplitFourChannel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MixerCommand {
-    CallToStage,
-    StartStage,
-    FinishStage,
-    StageDecodeError,
-    StartExternalStage,
-    FinishExternalStage,
-    SetVibeIntermissionDb(f32),
-    SetStageGainDb(f32),
-    SetTalkover(bool),
-    SetPreviewActive(bool),
-    FlushPreviewRing,
-    SetTempoRatio(f32),
-    ResetStageClock,
-    SeekStagePtsMs(u64),
-    SetPreviewTempoRatio(f32),
-    SeekPreviewPtsMs(u64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MixerConfig {
-    pub sample_rate: u32,
-    pub fade_to_stage_ms: u32,
-    pub fade_to_vibe_ms: u32,
-    pub vibe_intermission_db: f32,
-    pub routing: OutputRouting,
-}
-
-impl Default for MixerConfig {
-    fn default() -> Self {
-        Self {
-            sample_rate: 48_000,
-            fade_to_stage_ms: 2_000,
-            fade_to_vibe_ms: 2_000,
-            vibe_intermission_db: -6.0,
-            routing: OutputRouting::UnifiedStereo,
-        }
-    }
-}
-
-/// Lock-free atomic master clock updated on the real-time audio callback (HC01, HC02).
-pub struct AudioClock {
-    audio_pts_ns: AtomicU64,
-    visual_pts_ns: AtomicU64,
-    xrun_count: AtomicU64,
-    state: AtomicU8,
-    tempo_ratio_bits: AtomicU32,
-}
-
-impl Default for AudioClock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AudioClock {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            audio_pts_ns: AtomicU64::new(0),
-            visual_pts_ns: AtomicU64::new(0),
-            xrun_count: AtomicU64::new(0),
-            state: AtomicU8::new(BusState::IdleVibe as u8),
-            tempo_ratio_bits: AtomicU32::new(1.0_f32.to_bits()),
-        }
-    }
-
-    #[must_use]
-    pub fn audio_pts_ns(&self) -> u64 {
-        self.audio_pts_ns.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn visual_pts_ns(&self) -> u64 {
-        self.visual_pts_ns.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn visual_pts_ms(&self) -> u64 {
-        self.visual_pts_ns() / 1_000_000
-    }
-
-    #[must_use]
-    pub fn xrun_count(&self) -> u64 {
-        self.xrun_count.load(Ordering::Relaxed)
-    }
-
-    #[must_use]
-    pub fn state(&self) -> BusState {
-        BusState::from_u8(self.state.load(Ordering::Acquire))
-    }
-
-    #[must_use]
-    pub fn tempo_ratio(&self) -> f32 {
-        f32::from_bits(self.tempo_ratio_bits.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn store_pts_ns(&self, audio_ns: u64, visual_ns: u64) {
-        self.audio_pts_ns.store(audio_ns, Ordering::Release);
-        self.visual_pts_ns.store(visual_ns, Ordering::Release);
-    }
-
-    pub(crate) fn store_tempo_ratio(&self, ratio: f32) {
-        self.tempo_ratio_bits
-            .store(ratio.to_bits(), Ordering::Release);
-    }
-}
-
-/// Producer-side handle for pushing stereo `[L, R]` frames and lock-free mixer commands.
-pub struct MixerHandles {
-    pub stage_tx: Producer<[f32; 2]>,
-    pub vibe_tx: Producer<[f32; 2]>,
-    pub preview_tx: Producer<[f32; 2]>,
-    pub cmd_tx: Producer<MixerCommand>,
-    pub clock: Arc<AudioClock>,
-    pub preview_clock: Arc<AudioClock>,
-}
+use crate::audio::mixer_types::db_to_linear;
+pub use crate::audio::mixer_types::{
+    AudioClock, BusState, MixerCommand, MixerConfig, MixerHandles, OutputRouting, soft_limit_sample,
+};
 
 /// Strictly real-time, lock-free, zero-allocation dual-bus + PFL preview audio mixer (HC01, HC02).
 /// Stereo frames (`[f32; 2]`) cross ring buffers atomically so L/R can never desynchronize.
@@ -172,6 +19,10 @@ pub struct RealtimeMixer {
     sample_rate: u32,
     routing: OutputRouting,
     state: BusState,
+    stage_paused: bool,
+    stage_pause_gain: f32,
+    stage_seek_gain: f32,
+    preview_seek_gain: f32,
     vibe_target_gain: f32,
     stage_gain: f32,
     stage_gain_target: f32,
@@ -232,6 +83,10 @@ impl RealtimeMixer {
             sample_rate: sr,
             routing: cfg.routing,
             state: BusState::IdleVibe,
+            stage_paused: false,
+            stage_pause_gain: 1.0,
+            stage_seek_gain: 1.0,
+            preview_seek_gain: 1.0,
             vibe_target_gain,
             stage_gain: 1.0,
             stage_gain_target: 1.0,
@@ -288,33 +143,52 @@ impl RealtimeMixer {
         }
         let frames = out.len() / out_channels;
         let ns_per_frame = 1_000_000_000.0 / f64::from(self.sample_rate);
+        let slew = 1.0 / ((self.sample_rate as f32) * 0.020).max(1.0);
+        let pause_slew = 1.0 / ((self.sample_rate as f32) * 0.010).max(1.0);
+        let seek_slew = 1.0 / ((self.sample_rate as f32) * 0.008).max(1.0);
         let mut xruns: u64 = 0;
 
         for f in 0..frames {
             self.step_envelope();
+
+            let pause_target = if self.stage_paused { 0.0 } else { 1.0 };
+            self.stage_pause_gain += (pause_target - self.stage_pause_gain) * pause_slew;
+            if self.stage_paused && self.stage_pause_gain < 1e-4 {
+                self.stage_pause_gain = 0.0;
+            } else if !self.stage_paused && (1.0 - self.stage_pause_gain) < 1e-4 {
+                self.stage_pause_gain = 1.0;
+            }
 
             let stage_active = self.env_stage > 0.0
                 || matches!(
                     self.state,
                     BusState::CrossfadeToStage | BusState::StageActive
                 );
-            let (stage_frame, stage_consumed) = if stage_active {
+            let should_consume_stage =
+                stage_active && (!self.stage_paused || self.stage_pause_gain > 0.0);
+            let (stage_frame, stage_consumed) = if should_consume_stage {
                 match self.stage_rx.pop() {
                     Ok([l, r]) => (
                         [
                             if l.is_finite() { l } else { 0.0 },
                             if r.is_finite() { r } else { 0.0 },
                         ],
-                        true,
+                        !self.stage_paused,
                     ),
                     Err(_) => {
-                        xruns += 1;
+                        if !self.stage_paused {
+                            xruns += 1;
+                        }
                         ([0.0, 0.0], false)
                     }
                 }
             } else {
                 ([0.0, 0.0], false)
             };
+
+            if stage_consumed && self.stage_seek_gain < 1.0 {
+                self.stage_seek_gain = (self.stage_seek_gain + seek_slew).min(1.0);
+            }
 
             let vibe_frame = if self.env_vibe > 0.0 {
                 match self.vibe_rx.pop() {
@@ -333,11 +207,12 @@ impl RealtimeMixer {
 
             let stage_or_external = stage_active || self.state == BusState::ExternalStageActive;
             let preview_allowed = self.preview_active
-                && (matches!((self.routing, out_channels), (OutputRouting::SplitFourChannel, ch) if ch >= 4)
-                    || !stage_or_external);
+                && (matches!(
+                    (self.routing, out_channels),
+                    (OutputRouting::SplitFourChannel, ch) if ch >= 4
+                ) || !stage_or_external);
 
             // Smooth ~20ms exponential slewing for click-free Stage trim, Talkover, and PFL transitions.
-            let slew = 1.0 / ((self.sample_rate as f32) * 0.020).max(1.0);
             self.stage_gain += (self.stage_gain_target - self.stage_gain) * slew;
             self.talkover_gain += (self.talkover_target - self.talkover_gain) * slew;
             let preview_target = if preview_allowed { 1.0 } else { 0.0 };
@@ -362,42 +237,54 @@ impl RealtimeMixer {
                 [0.0, 0.0]
             };
 
-            let st_l = stage_frame[0] * self.env_stage * self.stage_gain * self.talkover_gain;
-            let st_r = stage_frame[1] * self.env_stage * self.stage_gain * self.talkover_gain;
+            if preview_consumed && self.preview_seek_gain < 1.0 {
+                self.preview_seek_gain = (self.preview_seek_gain + seek_slew).min(1.0);
+            }
+
+            let stage_scalar = self.env_stage
+                * self.stage_gain
+                * self.talkover_gain
+                * self.stage_pause_gain
+                * self.stage_seek_gain;
+            let st_l = stage_frame[0] * stage_scalar;
+            let st_r = stage_frame[1] * stage_scalar;
             let vb_l = vibe_frame[0] * self.env_vibe * self.talkover_gain;
             let vb_r = vibe_frame[1] * self.env_vibe * self.talkover_gain;
+            let pv_l = preview_frame[0] * self.preview_seek_gain;
+            let pv_r = preview_frame[1] * self.preview_seek_gain;
             let pm = self.preview_mix;
             let inv_pm = 1.0 - pm;
 
             let base = f * out_channels;
             match (self.routing, out_channels) {
                 (OutputRouting::SplitFourChannel, ch) if ch >= 4 => {
-                    out[base] = st_l;
-                    out[base + 1] = st_r;
+                    out[base] = soft_limit_sample(st_l);
+                    out[base + 1] = soft_limit_sample(st_r);
                     // On 4-channel split, PFL Preview crossfades smoothly onto Ch 3/4 for headphones.
-                    out[base + 2] = vb_l * inv_pm + preview_frame[0] * pm;
-                    out[base + 3] = vb_r * inv_pm + preview_frame[1] * pm;
+                    out[base + 2] = soft_limit_sample(vb_l * inv_pm + pv_l * pm);
+                    out[base + 3] = soft_limit_sample(vb_r * inv_pm + pv_r * pm);
                     for extra in 4..ch {
                         out[base + extra] = 0.0;
                     }
                 }
                 (_, 1) => {
                     let main_mono = 0.5 * ((st_l + st_r) + (vb_l + vb_r));
-                    let pv_mono = 0.5 * (preview_frame[0] + preview_frame[1]);
-                    out[base] = if stage_or_external {
+                    let pv_mono = 0.5 * (pv_l + pv_r);
+                    let mixed = if stage_or_external {
                         main_mono
                     } else {
                         main_mono * inv_pm + pv_mono * pm
                     };
+                    out[base] = soft_limit_sample(mixed);
                 }
                 (_, ch) => {
                     // On unified stereo, Preview never bleeds over active Stage or External performance.
                     if stage_or_external {
-                        out[base] = st_l + vb_l;
-                        out[base + 1] = st_r + vb_r;
+                        out[base] = soft_limit_sample(st_l + vb_l);
+                        out[base + 1] = soft_limit_sample(st_r + vb_r);
                     } else {
-                        out[base] = (st_l + vb_l) * inv_pm + preview_frame[0] * pm;
-                        out[base + 1] = (st_r + vb_r) * inv_pm + preview_frame[1] * pm;
+                        out[base] = soft_limit_sample((st_l + vb_l) * inv_pm + pv_l * pm);
+                        out[base + 1] = soft_limit_sample((st_r + vb_r) * inv_pm + pv_r * pm);
                     }
                     for extra in 2..ch {
                         out[base + extra] = 0.0;
@@ -422,11 +309,11 @@ impl RealtimeMixer {
         }
 
         if xruns > 0 {
-            self.clock.xrun_count.fetch_add(xruns, Ordering::Relaxed);
+            self.clock.add_xruns(xruns);
         }
         self.clock
             .store_pts_ns(self.audio_pts_ns_f64 as u64, self.visual_pts_ns_f64 as u64);
-        self.clock.state.store(self.state as u8, Ordering::Release);
+        self.clock.store_state(self.state);
         self.preview_clock.store_pts_ns(
             self.preview_audio_pts_ns_f64 as u64,
             self.preview_visual_pts_ns_f64 as u64,
@@ -442,6 +329,9 @@ impl RealtimeMixer {
                     }
                 }
                 MixerCommand::StartStage => {
+                    self.stage_paused = false;
+                    self.stage_pause_gain = 1.0;
+                    self.stage_seek_gain = 1.0;
                     self.begin_fade(
                         BusState::CrossfadeToStage,
                         1.0,
@@ -450,6 +340,8 @@ impl RealtimeMixer {
                     );
                 }
                 MixerCommand::FinishStage | MixerCommand::StageDecodeError => {
+                    self.stage_paused = false;
+                    self.stage_pause_gain = 1.0;
                     self.begin_fade(
                         BusState::CrossfadeToVibe,
                         0.0,
@@ -458,6 +350,8 @@ impl RealtimeMixer {
                     );
                 }
                 MixerCommand::StartExternalStage => {
+                    self.stage_paused = false;
+                    self.stage_pause_gain = 1.0;
                     self.begin_fade(
                         BusState::ExternalStageActive,
                         0.0,
@@ -472,6 +366,9 @@ impl RealtimeMixer {
                         self.vibe_target_gain,
                         self.fade_to_vibe_frames,
                     );
+                }
+                MixerCommand::SetStagePaused(paused) => {
+                    self.stage_paused = paused;
                 }
                 MixerCommand::SetVibeIntermissionDb(db) => {
                     if !db.is_finite() {
@@ -516,9 +413,7 @@ impl RealtimeMixer {
                     }
                     let clamped = ratio.clamp(0.80, 1.20);
                     self.tempo_ratio = f64::from(clamped);
-                    self.clock
-                        .tempo_ratio_bits
-                        .store(clamped.to_bits(), Ordering::Release);
+                    self.clock.store_tempo_ratio(clamped);
                 }
                 MixerCommand::ResetStageClock => {
                     self.audio_pts_ns_f64 = 0.0;
@@ -529,6 +424,7 @@ impl RealtimeMixer {
                     let ns = (target_ms as f64) * 1_000_000.0;
                     self.audio_pts_ns_f64 = ns;
                     self.visual_pts_ns_f64 = ns;
+                    self.stage_seek_gain = 0.0;
                 }
                 MixerCommand::SetPreviewTempoRatio(ratio) => {
                     if !ratio.is_finite() {
@@ -543,6 +439,7 @@ impl RealtimeMixer {
                     let ns = (target_ms as f64) * 1_000_000.0;
                     self.preview_audio_pts_ns_f64 = ns;
                     self.preview_visual_pts_ns_f64 = ns;
+                    self.preview_seek_gain = 0.0;
                     self.preview_clock.store_pts_ns(ns as u64, ns as u64);
                 }
             }
@@ -588,9 +485,4 @@ impl RealtimeMixer {
             };
         }
     }
-}
-
-#[inline]
-fn db_to_linear(db: f32) -> f32 {
-    10.0_f32.powf(db / 20.0)
 }

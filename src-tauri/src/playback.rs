@@ -1,13 +1,16 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use hoster_core::audio::dsp::MultiplexMode;
-use hoster_core::audio::mixer::{AudioClock, MixerCommand, MixerConfig};
+use hoster_core::audio::mixer::{
+    AudioClock, MixerCommand, MixerConfig, MixerHandles, OutputRouting,
+};
 use hoster_core::audio::output::AudioOutputStream;
 use hoster_core::stage::{StageMediaRegistry, StageVisualMode};
 use rtrb::Producer;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 pub use crate::playback_preview::{PreviewStateDto, PreviewTrackLoad};
 use crate::playback_preview::{PreviewWorkerMsg, spawn_preview_worker};
@@ -18,8 +21,58 @@ use crate::playback_vibe::{VibeWorkerMsg, spawn_vibe_worker};
 type AudioReconfigReq = (
     Option<String>,
     MixerConfig,
-    mpsc::SyncSender<Result<(u32, hoster_core::audio::mixer::MixerHandles), String>>,
+    mpsc::SyncSender<Result<u32, String>>,
 );
+
+fn rebind_workers(
+    clock: &Arc<Mutex<Arc<AudioClock>>>,
+    cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>,
+    stage_ctrl: &mpsc::Sender<StageWorkerMsg>,
+    vibe_ctrl: &mpsc::Sender<VibeWorkerMsg>,
+    preview_ctrl: &mpsc::Sender<PreviewWorkerMsg>,
+    sr: u32,
+    handles: MixerHandles,
+) {
+    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&handles.clock);
+    *cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(handles.cmd_tx);
+    let _ = stage_ctrl.send(StageWorkerMsg::RebindMixer {
+        output_sr: sr,
+        clock: handles.clock,
+        stage_tx: Some(handles.stage_tx),
+    });
+    let _ = vibe_ctrl.send(VibeWorkerMsg::RebindTx(Some(handles.vibe_tx), sr));
+    let _ = preview_ctrl.send(PreviewWorkerMsg::RebindTx {
+        preview_tx: Some(handles.preview_tx),
+        output_sr: sr,
+        clock: handles.preview_clock,
+    });
+}
+
+fn start_with_default_fallback(
+    device: Option<&str>,
+    cfg: MixerConfig,
+) -> Result<(AudioOutputStream, MixerHandles, Option<String>, MixerConfig), String> {
+    match AudioOutputStream::start(device, cfg) {
+        Ok((stream, handles)) => Ok((stream, handles, device.map(str::to_string), cfg)),
+        Err(first_err) => {
+            if device.is_some()
+                && let Ok((stream, handles)) = AudioOutputStream::start(None, cfg)
+            {
+                return Ok((stream, handles, None, cfg));
+            }
+            if cfg.routing == OutputRouting::SplitFourChannel {
+                let stereo_cfg = MixerConfig {
+                    routing: OutputRouting::UnifiedStereo,
+                    ..cfg
+                };
+                if let Ok((stream, handles)) = AudioOutputStream::start(None, stereo_cfg) {
+                    return Ok((stream, handles, None, stereo_cfg));
+                }
+            }
+            Err(first_err.to_string())
+        }
+    }
+}
 
 /// Live dual-bus + PFL preview audio runtime owning the `cpal` stream,
 /// Stage DSP/decode worker, BG Music (Vibe) filler worker, and Preview (PFL) worker.
@@ -47,17 +100,32 @@ impl PlaybackRuntime {
         initial_preview_device: Option<String>,
         initial_cfg: MixerConfig,
     ) -> Self {
+        let clock = Arc::new(Mutex::new(Arc::new(AudioClock::new())));
+        let cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>> = Arc::new(Mutex::new(None));
+        let (stage_ctrl, stage_rx) = mpsc::channel();
+        let (vibe_ctrl, vibe_rx) = mpsc::channel();
+        let (preview_ctrl, preview_rx) = mpsc::channel();
+
         let (reconfig_tx, reconfig_rx) = mpsc::channel::<AudioReconfigReq>();
         let (init_tx, init_rx) = mpsc::sync_channel(1);
+        let host_app = app.clone();
+        let host_clock = Arc::clone(&clock);
+        let host_cmd_tx = Arc::clone(&cmd_tx);
+        let host_stage_ctrl = stage_ctrl.clone();
+        let host_vibe_ctrl = vibe_ctrl.clone();
+        let host_preview_ctrl = preview_ctrl.clone();
+
         let _ = std::thread::Builder::new()
             .name("audio-output-host".to_string())
             .spawn(move || {
                 let mut active_dev = initial_device;
                 let mut active_cfg = initial_cfg;
-                let mut _active_stream =
-                    match AudioOutputStream::start(active_dev.as_deref(), active_cfg) {
-                        Ok((stream, handles)) => {
+                let mut active_stream =
+                    match start_with_default_fallback(active_dev.as_deref(), active_cfg) {
+                        Ok((stream, handles, used_dev, used_cfg)) => {
                             let sr = stream.sample_rate;
+                            active_dev = used_dev;
+                            active_cfg = used_cfg;
                             let _ = init_tx.send(Some((sr, handles)));
                             Some(stream)
                         }
@@ -66,68 +134,131 @@ impl PlaybackRuntime {
                             None
                         }
                     };
-                while let Ok((dev, cfg, reply)) = reconfig_rx.recv() {
-                    _active_stream = None;
-                    match AudioOutputStream::start(dev.as_deref(), cfg) {
-                        Ok((stream, handles)) => {
-                            let sr = stream.sample_rate;
-                            active_dev = dev;
-                            active_cfg = cfg;
-                            _active_stream = Some(stream);
-                            let _ = reply.send(Ok((sr, handles)));
-                        }
-                        Err(e) => {
-                            if let Ok((fallback, _)) =
-                                AudioOutputStream::start(active_dev.as_deref(), active_cfg)
-                            {
-                                _active_stream = Some(fallback);
+
+                loop {
+                    match reconfig_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok((dev, cfg, reply)) => {
+                            let same_device = dev == active_dev;
+                            if same_device {
+                                active_stream = None;
                             }
-                            let _ = reply.send(Err(e.to_string()));
+                            match AudioOutputStream::start(dev.as_deref(), cfg) {
+                                Ok((stream, handles)) => {
+                                    let sr = stream.sample_rate;
+                                    active_dev = dev;
+                                    active_cfg = cfg;
+                                    active_stream = Some(stream);
+                                    rebind_workers(
+                                        &host_clock,
+                                        &host_cmd_tx,
+                                        &host_stage_ctrl,
+                                        &host_vibe_ctrl,
+                                        &host_preview_ctrl,
+                                        sr,
+                                        handles,
+                                    );
+                                    let _ = reply.send(Ok(sr));
+                                }
+                                Err(e) => {
+                                    if same_device
+                                        && let Ok((fallback, fb_handles, fb_dev, fb_cfg)) =
+                                            start_with_default_fallback(
+                                                active_dev.as_deref(),
+                                                active_cfg,
+                                            )
+                                    {
+                                        let fb_sr = fallback.sample_rate;
+                                        active_dev = fb_dev;
+                                        active_cfg = fb_cfg;
+                                        active_stream = Some(fallback);
+                                        rebind_workers(
+                                            &host_clock,
+                                            &host_cmd_tx,
+                                            &host_stage_ctrl,
+                                            &host_vibe_ctrl,
+                                            &host_preview_ctrl,
+                                            fb_sr,
+                                            fb_handles,
+                                        );
+                                    }
+                                    let _ = reply.send(Err(e.to_string()));
+                                }
+                            }
                         }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if active_stream
+                                .as_ref()
+                                .is_some_and(AudioOutputStream::stream_failed)
+                            {
+                                active_stream = None;
+                                match start_with_default_fallback(None, active_cfg) {
+                                    Ok((stream, handles, fb_dev, fb_cfg)) => {
+                                        let sr = stream.sample_rate;
+                                        active_dev = fb_dev;
+                                        active_cfg = fb_cfg;
+                                        active_stream = Some(stream);
+                                        rebind_workers(
+                                            &host_clock,
+                                            &host_cmd_tx,
+                                            &host_stage_ctrl,
+                                            &host_vibe_ctrl,
+                                            &host_preview_ctrl,
+                                            sr,
+                                            handles,
+                                        );
+                                        let _ = host_app.emit_to(
+                                            "booth",
+                                            "playback:error",
+                                            "Audio output disconnected — switched to system default device.",
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = host_app.emit_to(
+                                            "booth",
+                                            "playback:error",
+                                            format!(
+                                                "Audio output disconnected and fallback failed: {e}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             });
 
-        let (
-            output_sr,
-            initial_clock,
-            initial_preview_clock,
-            cmd_tx,
-            stage_tx,
-            vibe_tx,
-            preview_tx,
-        ) = match init_rx.recv().ok().flatten() {
-            Some((sr, handles)) => (
-                sr,
-                handles.clock,
-                handles.preview_clock,
-                Arc::new(Mutex::new(Some(handles.cmd_tx))),
-                Some(handles.stage_tx),
-                Some(handles.vibe_tx),
-                Some(handles.preview_tx),
-            ),
-            None => (
-                48_000,
-                Arc::new(AudioClock::new()),
-                Arc::new(AudioClock::new()),
-                Arc::new(Mutex::new(None)),
-                None,
-                None,
-                None,
-            ),
-        };
+        let (output_sr, initial_clock, initial_preview_clock, stage_tx, vibe_tx, preview_tx) =
+            match init_rx.recv().ok().flatten() {
+                Some((sr, handles)) => {
+                    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&handles.clock);
+                    *cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(handles.cmd_tx);
+                    (
+                        sr,
+                        handles.clock,
+                        handles.preview_clock,
+                        Some(handles.stage_tx),
+                        Some(handles.vibe_tx),
+                        Some(handles.preview_tx),
+                    )
+                }
+                None => (
+                    48_000,
+                    Arc::new(AudioClock::new()),
+                    Arc::new(AudioClock::new()),
+                    None,
+                    None,
+                    None,
+                ),
+            };
 
-        let clock = Arc::new(Mutex::new(Arc::clone(&initial_clock)));
         let active_visual = Arc::new(Mutex::new(StageVisualMode::IdleBackdrop));
         let cue_overview = Arc::new(Mutex::new(StageCueOverview::default()));
         let duration_ms = Arc::new(AtomicU64::new(0));
         let is_playing = Arc::new(AtomicBool::new(false));
         let vibe_now_playing = Arc::new(Mutex::new(None));
         let preview_state = Arc::new(Mutex::new(PreviewStateDto::default()));
-
-        let (stage_ctrl, stage_rx) = mpsc::channel();
-        let (vibe_ctrl, vibe_rx) = mpsc::channel();
-        let (preview_ctrl, preview_rx) = mpsc::channel();
 
         spawn_stage_worker(
             app.clone(),
@@ -189,25 +320,9 @@ impl PlaybackRuntime {
         self.audio_reconfig_tx
             .send((device_name, cfg, reply_tx))
             .map_err(|_| "audio output host thread stopped".to_string())?;
-        let (sr, handles) = reply_rx
+        reply_rx
             .recv()
-            .map_err(|_| "audio reconfigure cancelled".to_string())??;
-        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&handles.clock);
-        *self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(handles.cmd_tx);
-        let _ = self.stage_ctrl.send(StageWorkerMsg::RebindMixer {
-            output_sr: sr,
-            clock: handles.clock,
-            stage_tx: Some(handles.stage_tx),
-        });
-        let _ = self
-            .vibe_ctrl
-            .send(VibeWorkerMsg::RebindTx(Some(handles.vibe_tx), sr));
-        let _ = self.preview_ctrl.send(PreviewWorkerMsg::RebindTx {
-            preview_tx: Some(handles.preview_tx),
-            output_sr: sr,
-            clock: handles.preview_clock,
-        });
-        Ok(sr)
+            .map_err(|_| "audio reconfigure cancelled".to_string())?
     }
 
     pub fn send_mixer_cmd(&self, cmd: MixerCommand) {
@@ -248,7 +363,6 @@ impl PlaybackRuntime {
 
     pub fn stop_stage(&self) {
         let _ = self.stage_ctrl.send(StageWorkerMsg::Stop);
-        self.send_mixer_cmd(MixerCommand::FinishStage);
     }
 
     pub fn set_stage_gain_db(&self, db: f32) {
@@ -326,8 +440,7 @@ impl PlaybackRuntime {
     }
 
     pub fn start_external_stage(&self) {
-        let _ = self.stage_ctrl.send(StageWorkerMsg::Stop);
-        self.send_mixer_cmd(MixerCommand::StartExternalStage);
+        let _ = self.stage_ctrl.send(StageWorkerMsg::StartExternalStage);
     }
 
     pub fn finish_external_stage(&self) {

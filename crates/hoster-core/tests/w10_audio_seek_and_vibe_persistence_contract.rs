@@ -1,4 +1,6 @@
-use hoster_core::audio::mixer::{BusState, MixerCommand, MixerConfig, RealtimeMixer};
+use hoster_core::audio::mixer::{
+    BusState, MixerCommand, MixerConfig, RealtimeMixer, soft_limit_sample,
+};
 use hoster_core::media::analysis::compute_waveform_peaks;
 use hoster_core::store::{NewTrack, Store};
 use tempfile::tempdir;
@@ -35,13 +37,58 @@ fn w10_mixer_seek_command_flushes_ring_and_updates_audio_clock_lock_free() {
     // All rendered samples should be silence since stale frames were flushed.
     assert!(out.iter().all(|&s| s.abs() < 1e-6));
 
-    // Subsequent frames advance cleanly from 45_000ms.
+    // Subsequent frames advance cleanly from 45_000ms and ramp up click-free from zero.
     for _ in 0..480 {
         handles.stage_tx.push([0.25, 0.25]).unwrap();
     }
     let mut out2 = vec![0.0_f32; 480 * 2];
     mixer.render(&mut out2, 2);
     assert_eq!(handles.clock.visual_pts_ms(), 45_010);
+    assert!(
+        out2[0].abs() < 0.05 && out2[479 * 2] > 0.20,
+        "seek must ramp in smoothly from zero without a full-scale step click"
+    );
+}
+
+#[test]
+fn w10_stage_pause_halts_ring_consumption_pts_and_xruns_and_soft_limits_master() {
+    let cfg = MixerConfig {
+        sample_rate: 48_000,
+        fade_to_stage_ms: 1,
+        fade_to_vibe_ms: 1,
+        ..MixerConfig::default()
+    };
+    let (mut mixer, mut handles) = RealtimeMixer::create(cfg, 4096);
+    handles.cmd_tx.push(MixerCommand::StartStage).unwrap();
+    for _ in 0..1000 {
+        handles.stage_tx.push([0.5, 0.5]).unwrap();
+    }
+    let mut warmup = vec![0.0_f32; 500 * 2];
+    mixer.render(&mut warmup, 2);
+    let pts_before_pause = handles.clock.visual_pts_ms();
+    assert!(pts_before_pause > 0);
+
+    // Pause stage: after the ~10ms anti-click ramp settles, PTS and xruns must freeze.
+    handles
+        .cmd_tx
+        .push(MixerCommand::SetStagePaused(true))
+        .unwrap();
+    let mut settle = vec![0.0_f32; 4800 * 2];
+    mixer.render(&mut settle, 2);
+    let xruns_after_settle = handles.clock.xrun_count();
+    let pts_after_settle = handles.clock.visual_pts_ms();
+
+    let mut paused_block = vec![0.0_f32; 2048 * 2];
+    mixer.render(&mut paused_block, 2);
+    assert_eq!(handles.clock.visual_pts_ms(), pts_after_settle);
+    assert_eq!(handles.clock.xrun_count(), xruns_after_settle);
+    assert!(paused_block.iter().all(|&s| s.abs() < 1e-6));
+
+    // Master bus soft-limiter: transparent below 0.90, bounded below 0.967 under +6 dB boost.
+    assert!((soft_limit_sample(0.5) - 0.5).abs() < 1e-6);
+    assert!(soft_limit_sample(2.5) <= 0.967);
+    assert!(soft_limit_sample(-2.5) >= -0.967);
+    assert_eq!(soft_limit_sample(f32::NAN), 0.0);
 }
 
 #[test]

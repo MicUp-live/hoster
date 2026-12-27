@@ -27,6 +27,7 @@ pub enum StageWorkerMsg {
     SetMultiplex(MultiplexMode),
     SeekMs(u64),
     Stop,
+    StartExternalStage,
     RebindMixer {
         output_sr: u32,
         clock: Arc<AudioClock>,
@@ -37,6 +38,16 @@ pub enum StageWorkerMsg {
 fn emit_cdg_frame(app: &AppHandle, frame: String) {
     let _ = app.emit_to("stage", "stage:cdg-frame", &frame);
     let _ = app.emit_to("booth", "stage:cdg-frame", frame);
+}
+
+fn push_mixer_cmds(cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>, cmds: &[MixerCommand]) {
+    if let Ok(mut guard) = cmd_tx.lock()
+        && let Some(tx) = guard.as_mut()
+    {
+        for &cmd in cmds {
+            let _ = tx.push(cmd);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,6 +301,16 @@ pub fn spawn_stage_worker(
             let mut last_tick = Instant::now();
             let mut last_cdg = Instant::now();
 
+            let reset_shared = || {
+                is_playing.store(false, Ordering::Relaxed);
+                duration_ms.store(0, Ordering::Relaxed);
+                media_registry.clear();
+                *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
+                    StageVisualMode::IdleBackdrop;
+                *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
+                    StageCueOverview::default();
+            };
+
             loop {
                 let block_samples = ((output_sr as usize) / 100).max(256) * 2;
                 while let Ok(msg) = rx.try_recv() {
@@ -318,27 +339,21 @@ pub fn spawn_stage_worker(
                                         Instant::now() + Duration::from_millis(300),
                                     ));
                                     is_playing.store(true, Ordering::Relaxed);
-                                    if let Ok(mut guard) = cmd_tx.lock()
-                                        && let Some(tx) = guard.as_mut()
-                                    {
-                                        let _ = tx.push(MixerCommand::SeekStagePtsMs(start_ms));
-                                        let _ =
-                                            tx.push(MixerCommand::SetTempoRatio(load.tempo_ratio));
-                                        let _ = tx.push(MixerCommand::StartStage);
-                                    }
+                                    push_mixer_cmds(
+                                        &cmd_tx,
+                                        &[
+                                            MixerCommand::SeekStagePtsMs(start_ms),
+                                            MixerCommand::SetTempoRatio(load.tempo_ratio),
+                                            MixerCommand::StartStage,
+                                        ],
+                                    );
                                 }
                                 Err(err_msg) => {
                                     active = None;
                                     paused = false;
-                                    is_playing.store(false, Ordering::Relaxed);
-                                    duration_ms.store(0, Ordering::Relaxed);
-                                    *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        StageCueOverview::default();
-                                    if let Ok(mut guard) = cmd_tx.lock()
-                                        && let Some(tx) = guard.as_mut()
-                                    {
-                                        let _ = tx.push(MixerCommand::StageDecodeError);
-                                    }
+                                    seek_guard = None;
+                                    reset_shared();
+                                    push_mixer_cmds(&cmd_tx, &[MixerCommand::StageDecodeError]);
                                     let _ = app.emit_to("booth", "playback:error", err_msg);
                                 }
                             }
@@ -346,6 +361,7 @@ pub fn spawn_stage_worker(
                         StageWorkerMsg::SetPaused(p) => {
                             paused = p;
                             is_playing.store(!p && active.is_some(), Ordering::Relaxed);
+                            push_mixer_cmds(&cmd_tx, &[MixerCommand::SetStagePaused(p)]);
                         }
                         StageWorkerMsg::SetSemitones(st) => {
                             if let Some(a) = active.as_mut() {
@@ -376,11 +392,7 @@ pub fn spawn_stage_worker(
                                 {
                                     emit_cdg_frame(&app, cdg.render_indexed_packet_base64());
                                 }
-                                if let Ok(mut guard) = cmd_tx.lock()
-                                    && let Some(tx) = guard.as_mut()
-                                {
-                                    let _ = tx.push(MixerCommand::SeekStagePtsMs(clamped));
-                                }
+                                push_mixer_cmds(&cmd_tx, &[MixerCommand::SeekStagePtsMs(clamped)]);
                                 seek_guard =
                                     Some((clamped, Instant::now() + Duration::from_millis(300)));
                             }
@@ -389,18 +401,29 @@ pub fn spawn_stage_worker(
                             active = None;
                             paused = false;
                             seek_guard = None;
-                            is_playing.store(false, Ordering::Relaxed);
-                            duration_ms.store(0, Ordering::Relaxed);
-                            media_registry.clear();
-                            *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
-                                StageVisualMode::IdleBackdrop;
-                            *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
-                                StageCueOverview::default();
-                            if let Ok(mut guard) = cmd_tx.lock()
-                                && let Some(tx) = guard.as_mut()
-                            {
-                                let _ = tx.push(MixerCommand::ResetStageClock);
-                            }
+                            reset_shared();
+                            push_mixer_cmds(
+                                &cmd_tx,
+                                &[
+                                    MixerCommand::SetStagePaused(false),
+                                    MixerCommand::FinishStage,
+                                    MixerCommand::ResetStageClock,
+                                ],
+                            );
+                        }
+                        StageWorkerMsg::StartExternalStage => {
+                            active = None;
+                            paused = false;
+                            seek_guard = None;
+                            reset_shared();
+                            push_mixer_cmds(
+                                &cmd_tx,
+                                &[
+                                    MixerCommand::SetStagePaused(false),
+                                    MixerCommand::ResetStageClock,
+                                    MixerCommand::StartExternalStage,
+                                ],
+                            );
                         }
                         StageWorkerMsg::RebindMixer {
                             output_sr: new_sr,
@@ -413,13 +436,7 @@ pub fn spawn_stage_worker(
                             active = None;
                             paused = false;
                             seek_guard = None;
-                            is_playing.store(false, Ordering::Relaxed);
-                            duration_ms.store(0, Ordering::Relaxed);
-                            media_registry.clear();
-                            *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
-                                StageVisualMode::IdleBackdrop;
-                            *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
-                                StageCueOverview::default();
+                            reset_shared();
                         }
                     }
                 }
@@ -482,19 +499,17 @@ pub fn spawn_stage_worker(
                             && ring_drained)
                     {
                         active = None;
-                        is_playing.store(false, Ordering::Relaxed);
-                        duration_ms.store(0, Ordering::Relaxed);
-                        media_registry.clear();
-                        *active_visual.lock().unwrap_or_else(|e| e.into_inner()) =
-                            StageVisualMode::IdleBackdrop;
-                        *cue_overview.lock().unwrap_or_else(|e| e.into_inner()) =
-                            StageCueOverview::default();
-                        if let Ok(mut guard) = cmd_tx.lock()
-                            && let Some(tx) = guard.as_mut()
-                        {
-                            let _ = tx.push(MixerCommand::FinishStage);
-                            let _ = tx.push(MixerCommand::ResetStageClock);
-                        }
+                        paused = false;
+                        seek_guard = None;
+                        reset_shared();
+                        push_mixer_cmds(
+                            &cmd_tx,
+                            &[
+                                MixerCommand::SetStagePaused(false),
+                                MixerCommand::FinishStage,
+                                MixerCommand::ResetStageClock,
+                            ],
+                        );
                         let _ = app.emit_to("booth", "playback:eof", ());
                     }
 
