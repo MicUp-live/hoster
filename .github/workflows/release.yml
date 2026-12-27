@@ -74,9 +74,8 @@ jobs:
       - name: Build native installer bundles (Windows)
         if: runner.os == 'Windows'
         shell: bash
-        env:
-          RUBBERBAND_LIB_DIR: ${{ env.VCPKG_INSTALLATION_ROOT }}/installed/x64-windows/lib
         run: |
+          export RUBBERBAND_LIB_DIR="$(cygpath -w "${VCPKG_INSTALLATION_ROOT}/installed/x64-windows/lib")"
           npm --prefix ui ci
           npm --prefix ui run build
           npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }}

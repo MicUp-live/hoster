@@ -77,9 +77,8 @@ jobs:
         run: vcpkg install rubberband:x64-windows
       - name: Build UI & release Tauri binary
         shell: bash
-        env:
-          RUBBERBAND_LIB_DIR: ${{ env.VCPKG_INSTALLATION_ROOT }}/installed/x64-windows/lib
         run: |
+          export RUBBERBAND_LIB_DIR="$(cygpath -w "${VCPKG_INSTALLATION_ROOT}/installed/x64-windows/lib")"
           npm --prefix ui ci
           npm --prefix ui run build
           cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol
