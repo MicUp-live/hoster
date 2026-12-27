@@ -55,15 +55,22 @@ export function SyncDialog({
 
   useEffect(() => {
     if (!open || !patConfigured) return
+    let cancelled = false
     Promise.all([onListEvents?.(), onListSongbooks?.()])
       .then(([evts, sbs]) => {
+        if (cancelled) return
         if (Array.isArray(evts)) setEvents(evts)
         if (Array.isArray(sbs)) {
           setSongbooks(sbs)
           if (sbs[0]?.id) setSelectedSongbook((prev) => prev || sbs[0].id)
         }
       })
-      .catch((err) => setErrorMsg(String(err)))
+      .catch((err) => {
+        if (!cancelled) setErrorMsg(String(err))
+      })
+    return () => {
+      cancelled = true
+    }
   }, [open, patConfigured])
 
   const handleSave = async (e) => {

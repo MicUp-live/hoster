@@ -1,7 +1,9 @@
+import { previewTickSignal, stageTickSignal } from './liveSignals.js'
+
 export function StageBridge({
   transport,
   activeSinger,
-  preview = null,
+  preview: previewProp = null,
   queue = [],
   displayStatus = null,
   monitors = [],
@@ -21,6 +23,8 @@ export function StageBridge({
       ? displayStatus.monitor?.id ?? ''
       : displayStatus?.preferred_monitor_id ?? ''
 
+  const preview = previewTickSignal.value ?? previewProp
+  const isPlaying = stageTickSignal.value?.is_playing ?? transport.is_playing
   const previewIdx =
     preview?.active && preview.queue_item_id
       ? queue.findIndex((q) => q.id === preview.queue_item_id)
@@ -35,7 +39,7 @@ export function StageBridge({
         : 'Call → Stage'
       : transport.scene === 'call_to_stage'
         ? 'Start Singer ▶'
-        : transport.is_playing
+        : isPlaying
           ? 'Pause Stage'
           : 'Resume Stage'
 

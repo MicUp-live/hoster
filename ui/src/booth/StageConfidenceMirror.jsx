@@ -1,17 +1,19 @@
 import { useEffect, useRef } from 'preact/hooks'
 import { drawCdgFrame } from '../shared/cdgFrame.js'
+import { stageCdgSignal } from './liveSignals.js'
 import './decks.css'
 
-export function StageConfidenceMirror({ projection, cdgFrameRgba, fill = false }) {
+export function StageConfidenceMirror({ projection, cdgFrameRgba = null, fill = false }) {
   const canvasRef = useRef(null)
   const scene = projection?.scene ?? 'idle'
   const visual = projection?.visual_mode ?? { kind: 'idle_backdrop' }
   const isCdg = scene === 'performance' && visual.kind === 'cdg_canvas'
+  const frame = cdgFrameRgba ?? stageCdgSignal.value
 
   useEffect(() => {
     if (!isCdg) return
-    drawCdgFrame(canvasRef.current, cdgFrameRgba, visual.width || 300, visual.height || 216)
-  }, [cdgFrameRgba, isCdg, visual.width, visual.height])
+    drawCdgFrame(canvasRef.current, frame, visual.width || 300, visual.height || 216)
+  }, [frame, isCdg, visual.width, visual.height])
 
   const activeLrcLine =
     visual.kind === 'lrc' &&

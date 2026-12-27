@@ -52,6 +52,13 @@ export function QueuePane({
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [expandedRowId, setExpandedRowId] = useState(null)
   const [dragIdx, setDragIdx] = useState(null)
+  const [confirmEnd, setConfirmEnd] = useState(false)
+
+  useEffect(() => {
+    if (!confirmEnd) return
+    const timer = setTimeout(() => setConfirmEnd(false), 4000)
+    return () => clearTimeout(timer)
+  }, [confirmEnd])
 
   const waitTimesMs = computeWaitTimesMs(queue, queueTrackMeta, activePtsMs)
 
@@ -115,9 +122,16 @@ export function QueuePane({
               <button
                 type="button"
                 class="btn btn--xs btn--danger"
-                onClick={() => onSetShowStatus('ended')}
+                onClick={() => {
+                  if (confirmEnd) {
+                    setConfirmEnd(false)
+                    onSetShowStatus('ended')
+                  } else {
+                    setConfirmEnd(true)
+                  }
+                }}
               >
-                End
+                {confirmEnd ? 'Confirm End?' : 'End'}
               </button>
             </>
           )}
@@ -417,29 +431,9 @@ export function QueuePane({
                           </button>
                         </>
                       )}
-                      <button
-                        type="button"
-                        class="btn btn--xs"
-                        aria-label={`Lower key for ${item.singer_name}`}
-                        onClick={() => onStepItemKey(item.id, Math.max(-6, item.key_change - 1))}
-                      >
-                        −st
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn--xs"
-                        aria-label={`Raise key for ${item.singer_name}`}
-                        onClick={() => onStepItemKey(item.id, Math.min(6, item.key_change + 1))}
-                      >
-                        +st
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn--xs"
-                        onClick={() => onDeferThree(item.id)}
-                      >
-                        Defer +3
-                      </button>
+                      <button type="button" class="btn btn--xs" aria-label={`Lower key for ${item.singer_name}`} onClick={() => onStepItemKey(item.id, Math.max(-6, item.key_change - 1))}>−st</button>
+                      <button type="button" class="btn btn--xs" aria-label={`Raise key for ${item.singer_name}`} onClick={() => onStepItemKey(item.id, Math.min(6, item.key_change + 1))}>+st</button>
+                      <button type="button" class="btn btn--xs" onClick={() => onDeferThree(item.id)}>Defer +3</button>
                       <button
                         type="button"
                         class="btn btn--xs"

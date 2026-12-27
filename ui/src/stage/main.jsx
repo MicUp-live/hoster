@@ -1,5 +1,5 @@
 import { signal } from '@preact/signals'
-import { render } from 'preact'
+import { Component, render } from 'preact'
 import { useEffect } from 'preact/hooks'
 import '../styles/tokens.css'
 import '../styles/base.css'
@@ -19,6 +19,43 @@ const stageProjectionSignal = signal({
 })
 
 const cdgFrameSignal = signal(null)
+
+class StageErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { hasError: false }
+  }
+
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+
+  componentDidUpdate(prevProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false })
+    }
+  }
+
+  componentDidCatch(err) {
+    console.error('StageDisplay render error:', err)
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <main class="stage-viewport" aria-label="Stage Display Fallback">
+          <section class="stage-bumper">
+            <article class="stage-bumper-card">
+              <p class="stage-eyebrow">MICUP.LIVE</p>
+              <h1 class="stage-singer-name">STAGE READY</h1>
+            </article>
+          </section>
+        </main>
+      )
+    }
+    return this.props.children
+  }
+}
 
 function StageApp() {
   useEffect(() => {
@@ -44,7 +81,11 @@ function StageApp() {
           const webview = getCurrentWebviewWindow()
           const [u1, u2, u3] = await Promise.all([
             webview.listen('stage:projection', (event) => {
-              stageProjectionSignal.value = event.payload
+              const next = event.payload
+              if (next?.scene !== 'performance' || next?.visual_mode?.kind !== 'cdg_canvas') {
+                cdgFrameSignal.value = null
+              }
+              stageProjectionSignal.value = next
             }),
             webview.listen('stage:cdg-frame', (event) => {
               cdgFrameSignal.value = event.payload
@@ -104,12 +145,17 @@ function StageApp() {
 
   const showCornerQr = profileSignal.value?.stage?.show_corner_qr_during_performance ?? true
 
+  const proj = stageProjectionSignal.value
+  const resetKey = `${proj?.scene ?? 'idle'}:${proj?.on_stage?.singer_name ?? ''}:${proj?.visual_mode?.kind ?? ''}`
+
   return (
-    <StageDisplay
-      projection={stageProjectionSignal.value}
-      cdgFrameRgba={cdgFrameSignal.value}
-      showCornerQr={showCornerQr}
-    />
+    <StageErrorBoundary resetKey={resetKey}>
+      <StageDisplay
+        projection={proj}
+        cdgFrameRgba={cdgFrameSignal.value}
+        showCornerQr={showCornerQr}
+      />
+    </StageErrorBoundary>
   )
 }
 

@@ -31,6 +31,13 @@ export function LibraryPane({
   const [brandsDraft, setBrandsDraft] = useState((brandPreferences ?? []).join(', '))
   const [showRoots, setShowRoots] = useState(false)
   const [syncingQuick, setSyncingQuick] = useState(false)
+  const [confirmRemoveId, setConfirmRemoveId] = useState(null)
+
+  useEffect(() => {
+    if (confirmRemoveId == null) return
+    const timer = setTimeout(() => setConfirmRemoveId(null), 4000)
+    return () => clearTimeout(timer)
+  }, [confirmRemoveId])
 
   const unsyncedDelta = linkedSongbook
     ? availableTrackCount - (linkedSongbook.last_synced_count ?? 0)
@@ -337,9 +344,16 @@ export function LibraryPane({
                     <button
                       type="button"
                       class="btn btn--sm btn--danger"
-                      onClick={() => onRemoveRoot(root.id)}
+                      onClick={() => {
+                        if (confirmRemoveId === root.id) {
+                          setConfirmRemoveId(null)
+                          onRemoveRoot(root.id)
+                        } else {
+                          setConfirmRemoveId(root.id)
+                        }
+                      }}
                     >
-                      Remove
+                      {confirmRemoveId === root.id ? 'Confirm?' : 'Remove'}
                     </button>
                   )}
                 </div>

@@ -6,8 +6,12 @@ export function syncVideoToAudioClock(videoEl, audioPtsMs, tempoRatio, isPlaying
   if (!videoEl || !Number.isFinite(audioPtsMs)) return
   if (videoEl.readyState < 1 || videoEl.seeking) return
 
+  const targetSec = Math.max(0, audioPtsMs) / 1000
   if (!isPlaying) {
     if (!videoEl.paused) videoEl.pause()
+    if (Math.abs((targetSec - videoEl.currentTime) * 1000) > 60) {
+      videoEl.currentTime = targetSec
+    }
     return
   }
   if (videoEl.paused) {
@@ -16,8 +20,6 @@ export function syncVideoToAudioClock(videoEl, audioPtsMs, tempoRatio, isPlaying
       playPromise.catch(() => {})
     }
   }
-
-  const targetSec = Math.max(0, audioPtsMs) / 1000
   const baseRate = Number.isFinite(tempoRatio) ? Math.min(1.2, Math.max(0.8, tempoRatio)) : 1.0
   const driftMs = (targetSec - videoEl.currentTime) * 1000
 

@@ -1,9 +1,10 @@
 import { useState } from 'preact/hooks'
 import { StageConfidenceMirror } from './StageConfidenceMirror.jsx'
+import { stageTickSignal } from './liveSignals.js'
 import { formatDurationMs } from './queueHelpers.js'
 
 export function StageDeckPanel({
-  transport,
+  transport: transportProp,
   activeSinger,
   stageProjection = null,
   cdgFrameRgba = null,
@@ -22,6 +23,16 @@ export function StageDeckPanel({
 }) {
   const [bgFolderOpen, setBgFolderOpen] = useState(false)
   const [bgFolderDraft, setBgFolderDraft] = useState('')
+  const tick = stageTickSignal.value
+  const transport = {
+    ...transportProp,
+    audio_pts_ms: tick.audio_pts_ms ?? transportProp.audio_pts_ms,
+    duration_ms: tick.duration_ms ?? transportProp.duration_ms,
+    is_playing: tick.is_playing ?? transportProp.is_playing,
+    vibe_now_playing:
+      tick.vibe_now_playing !== undefined ? tick.vibe_now_playing : transportProp.vibe_now_playing,
+    cue: tick.cue ?? transportProp.cue,
+  }
 
   const keyChange = activeSinger?.key_change ?? 0
   const keyLabel = keyChange > 0 ? `+${keyChange}` : `${keyChange}`

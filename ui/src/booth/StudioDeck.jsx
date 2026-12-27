@@ -1,13 +1,15 @@
 import { PreviewDeckPanel } from './PreviewDeckPanel.jsx'
 import { StageBridge } from './StageBridge.jsx'
 import { StageDeckPanel } from './StageDeckPanel.jsx'
+import { previewTickSignal } from './liveSignals.js'
 import './decks.css'
 
 export function StudioDeck(props) {
   const queue = props.queue ?? []
+  const livePreview = previewTickSignal.value ?? props.preview
   const preppedIdx =
-    props.preview?.active && props.preview.queue_item_id
-      ? queue.findIndex((q) => q.id === props.preview.queue_item_id)
+    livePreview?.active && livePreview.queue_item_id
+      ? queue.findIndex((q) => q.id === livePreview.queue_item_id)
       : -1
   const preppedItem = preppedIdx >= 0 ? queue[preppedIdx] : null
 

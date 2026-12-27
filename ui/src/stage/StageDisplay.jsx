@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { drawCdgFrame } from '../shared/cdgFrame.js'
 import { syncVideoToAudioClock } from './sync.js'
 import './stage.css'
@@ -12,9 +12,14 @@ function qrDataUrl(svgMarkup) {
 export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) {
   const videoRef = useRef(null)
   const canvasRef = useRef(null)
+  const activeLrcRef = useRef(null)
+  const [videoFailedToken, setVideoFailedToken] = useState(null)
+
+  const mediaToken = projection?.visual_mode?.media_token ?? null
+  const videoFailed = Boolean(mediaToken && videoFailedToken === mediaToken)
 
   useEffect(() => {
-    if (projection?.visual_mode?.kind === 'video') {
+    if (projection?.visual_mode?.kind === 'video' && !videoFailed) {
       syncVideoToAudioClock(
         videoRef.current,
         projection.audio_pts_ms,
@@ -27,8 +32,14 @@ export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) 
     projection?.tempo_ratio,
     projection?.is_playing,
     projection?.visual_mode?.kind,
-    projection?.visual_mode?.media_token,
+    mediaToken,
+    videoFailed,
   ])
+
+  useEffect(() => {
+    if (projection?.visual_mode?.kind !== 'lrc') return
+    activeLrcRef.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  }, [projection?.visual_mode?.kind, projection?.visual_mode?.active_index])
 
   useEffect(() => {
     if (projection?.visual_mode?.kind !== 'cdg_canvas') return
@@ -100,22 +111,42 @@ export function StageDisplay({ projection, cdgFrameRgba, showCornerQr = true }) 
             <canvas ref={canvasRef} class="stage-cdg-canvas" />
           )}
 
-          {projection?.visual_mode?.kind === 'video' && (
-            <video
-              ref={videoRef}
-              class="stage-video-slave"
-              src={`stage-media://localhost/${projection.visual_mode.media_token}`}
-              muted
-              autoPlay
-              playsInline
-            />
-          )}
+          {projection?.visual_mode?.kind === 'video' &&
+            (videoFailed ? (
+              <div class="stage-visualizer-card">
+                <p class="stage-eyebrow">NOW PERFORMING</p>
+                <h1 class="stage-singer-name">{onStage?.singer_name ?? 'Live on Stage'}</h1>
+                <p class="stage-song-meta">
+                  {onStage ? `${onStage.song_title} — ${onStage.song_artist}` : ''}
+                </p>
+              </div>
+            ) : (
+              <video
+                key={mediaToken}
+                ref={videoRef}
+                class="stage-video-slave"
+                src={`stage-media://localhost/${mediaToken}`}
+                muted
+                autoPlay
+                playsInline
+                onLoadedMetadata={() =>
+                  syncVideoToAudioClock(
+                    videoRef.current,
+                    projection.audio_pts_ms,
+                    projection.tempo_ratio,
+                    projection.is_playing ?? true
+                  )
+                }
+                onError={() => setVideoFailedToken(mediaToken)}
+              />
+            ))}
 
           {projection?.visual_mode?.kind === 'lrc' && (
             <div class="stage-lrc-box">
               {projection.visual_mode.lines.map((line, idx) => (
                 <p
                   key={idx}
+                  ref={idx === projection.visual_mode.active_index ? activeLrcRef : null}
                   class={
                     idx === projection.visual_mode.active_index
                       ? 'stage-lrc-line stage-lrc-line--active'

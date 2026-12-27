@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'preact/hooks'
 import { drawCdgFrame } from '../shared/cdgFrame.js'
+import { previewCdgSignal, previewTickSignal } from './liveSignals.js'
 import { formatDurationMs } from './queueHelpers.js'
 
 export function PreviewDeckPanel({
-  preview,
+  preview: previewProp,
   previewCdgRgba = null,
   preppedQueuePos = null,
   preppedSingerName = null,
@@ -17,13 +18,15 @@ export function PreviewDeckPanel({
   onQueueWithSettings,
 }) {
   const canvasRef = useRef(null)
+  const preview = previewTickSignal.value ?? previewProp
+  const liveCdg = previewCdgRgba ?? previewCdgSignal.value
   const isActive = Boolean(preview?.active)
   const isCdg = isActive && preview.visual_kind === 'cdg'
 
   useEffect(() => {
     if (!isCdg) return
-    drawCdgFrame(canvasRef.current, previewCdgRgba, 300, 216)
-  }, [previewCdgRgba, isCdg])
+    drawCdgFrame(canvasRef.current, liveCdg, 300, 216)
+  }, [liveCdg, isCdg])
 
   const keyChange = preview?.key_change ?? 0
   const keyLabel = keyChange > 0 ? `+${keyChange}` : `${keyChange}`

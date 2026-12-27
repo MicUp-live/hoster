@@ -80,7 +80,8 @@ export function matchKeyboardEvent(event, shortcutMap) {
   if (!shortcut) return null
 
   const hasModifier = Boolean(event.ctrlKey || event.altKey || event.metaKey)
-  if (isEditableTarget(event.target) && !hasModifier) {
+  const inOpenDialog = Boolean(event.target?.closest?.('dialog[open]'))
+  if ((isEditableTarget(event.target) || inOpenDialog) && !hasModifier) {
     return null
   }
   return shortcutMap.get(shortcut) ?? null
