@@ -105,7 +105,8 @@ fn w16_store_indexed_point_queries_and_url_validation() {
     assert!(validate_http_url("https://youtube.com/watch?v=abc").is_ok());
     assert!(validate_http_url("https://user:pass@youtube.com/watch").is_err());
     assert!(validate_http_url("javascript:alert(1)").is_err());
-    assert!(validate_http_url("https://example.com/a&b").is_err());
+    assert!(validate_http_url("https://www.youtube.com/watch?v=abc&t=30s").is_ok());
+    assert!(validate_http_url("https://example.com/a|b").is_err());
     assert!(MicupClient::new("http://evil.example/api/v1", None).is_err());
     assert!(MicupClient::new("https://user:pass@micup.live/api/v1", None).is_err());
     assert!(MicupClient::new("http://127.0.0.1:8080/api/v1", None).is_ok());

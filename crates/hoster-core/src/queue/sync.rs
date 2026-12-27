@@ -266,6 +266,15 @@ fn merge_cloud_requests(
         let rows = stmt.query_map(params![show_id], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<HashSet<_>, _>>()?
     };
+    let has_pending_reorder = if overwrite_pending {
+        false
+    } else {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE show_id = ?1 AND op_kind = 'reorder')",
+            params![show_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0
+    };
 
     for req in requests {
         if pending_cloud_ids.contains(&req.id) {
@@ -302,7 +311,8 @@ fn merge_cloud_requests(
                  SET singer_name = ?1, track_id = ?2, song_id = ?3, song_title = ?4,
                      song_artist = ?5, video_url = ?6, key_change = ?7, notes = ?8,
                      decline_reason = ?9, played_disc = ?10, played_brand = ?11,
-                     status = ?12, local_rank = ?13, round = ?14, singer_turn = ?15,
+                     status = ?12, local_rank = CASE WHEN ?19 != 0 THEN local_rank ELSE ?13 END,
+                     round = ?14, singer_turn = ?15,
                      updated_at = ?16, performed_at = COALESCE(?17, performed_at)
                  WHERE id = ?18",
                 params![
@@ -324,6 +334,7 @@ fn merge_cloud_requests(
                     now,
                     req.performed_at,
                     local_id,
+                    i64::from(has_pending_reorder),
                 ],
             )?;
         } else {

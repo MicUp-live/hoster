@@ -275,9 +275,6 @@ pub async fn scan_library_root_cmd(
                         if bg_store.mark_track_unavailable(&file_path).unwrap_or(0) > 0 {
                             removed_failed += 1;
                         }
-                    } else if bg_store.delete_track(track_id).unwrap_or(0) > 0 {
-                        // Drop genuinely corrupt/unreadable files still present on disk.
-                        removed_failed += 1;
                     }
                     if completed % 5 == 0 || completed + 1 == total {
                         let _ = app_clone.emit_to(
@@ -439,9 +436,10 @@ fn pick_folder_native(title: &str) -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let ps = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
+        let ps = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($env:HOSTER_PICKER_TITLE) { $d.Description = $env:HOSTER_PICKER_TITLE }; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
         let out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", ps])
+            .args(["-NoProfile", "-STA", "-Command", ps])
+            .env("HOSTER_PICKER_TITLE", title)
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {

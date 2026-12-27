@@ -38,6 +38,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0002_per_song_dsp",
         sql: include_str!("migrations/0002_per_song_dsp.sql"),
     },
+    Migration {
+        version: 3,
+        name: "0003_indexes",
+        sql: include_str!("migrations/0003_indexes.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +185,11 @@ impl Store {
                 genre = excluded.genre,
                 disc = excluded.disc,
                 brand = excluded.brand,
+                duration_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.duration_ms END,
+                integrated_lufs = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.integrated_lufs END,
+                true_peak_dbtp = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.true_peak_dbtp END,
+                lead_in_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.lead_in_ms END,
+                tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
                 mtime_ns = excluded.mtime_ns,
                 file_size = excluded.file_size,
                 is_available = 1",
@@ -204,6 +214,51 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(id)
+    }
+
+    /// Upserts a batch of tracks in a single SQLite transaction, preserving existing `root_id`.
+    pub fn upsert_tracks_batch(&mut self, tracks: &[NewTrack]) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut count = 0usize;
+        for track in tracks {
+            if tx
+                .execute(
+                    "INSERT INTO tracks (
+                        root_id, song_id, canonical_key, file_path, format,
+                        artist, title, genre, disc, brand, mtime_ns, file_size, is_available
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+                     ON CONFLICT(file_path) DO UPDATE SET
+                        song_id = excluded.song_id,
+                        canonical_key = excluded.canonical_key,
+                        format = excluded.format,
+                        artist = excluded.artist,
+                        title = excluded.title,
+                        genre = excluded.genre,
+                        disc = excluded.disc,
+                        brand = excluded.brand,
+                        is_available = 1",
+                    params![
+                        track.root_id,
+                        track.song_id,
+                        track.canonical_key,
+                        track.file_path,
+                        track.format,
+                        track.artist,
+                        track.title,
+                        track.genre,
+                        track.disc,
+                        track.brand,
+                        track.mtime_ns,
+                        track.file_size,
+                    ],
+                )
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
     }
 
     pub fn mark_track_unavailable(&self, file_path: &str) -> Result<usize, StoreError> {

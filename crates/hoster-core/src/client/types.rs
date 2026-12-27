@@ -330,7 +330,7 @@ pub fn validate_http_url(raw: &str) -> Result<String, String> {
         || trimmed.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
-                || matches!(c, '&' | '|' | ';' | '^' | '$' | '<' | '>' | '"' | '\'')
+                || matches!(c, '|' | ';' | '^' | '$' | '<' | '>' | '"' | '\'')
         })
     {
         return Err("external URL contains forbidden characters".to_string());
@@ -351,4 +351,76 @@ pub fn validate_http_url(raw: &str) -> Result<String, String> {
         return Err("external URL has malformed host".to_string());
     }
     Ok(parsed.to_string())
+}
+
+pub(crate) fn pct_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) fn is_allowed_base_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
+}
+
+/// Computes bounded exponential backoff with deterministic jitter (honoring `Retry-After`).
+#[must_use]
+pub fn compute_backoff_ms(attempt: u32, retry_after_secs: Option<u64>, jitter_seed: u64) -> u64 {
+    if let Some(secs) = retry_after_secs {
+        return secs.saturating_mul(1_000).clamp(500, 120_000);
+    }
+    let exp = 1u64.checked_shl(attempt.min(6)).unwrap_or(64);
+    let base_ms = 1_000u64.saturating_mul(exp).min(60_000);
+    let jitter = jitter_seed % 500;
+    base_ms.saturating_add(jitter)
+}
+
+/// Remaps a cloud songbook `location` path prefix onto a secondary booth machine's local root
+/// without mutating canonical `song_id` hashes (HC08).
+#[must_use]
+pub fn remap_location_prefix(location: &str, remote_prefix: &str, local_prefix: &str) -> String {
+    let norm_loc = location.replace('\\', "/");
+    let norm_remote = remote_prefix.replace('\\', "/");
+    let norm_remote = norm_remote.trim_end_matches('/');
+    if norm_remote.is_empty() {
+        return location.to_string();
+    }
+    let norm_local = local_prefix.replace('\\', "/");
+    let norm_local = norm_local.trim_end_matches('/');
+
+    let matched_rest = if let Some(rest) = norm_loc.strip_prefix(norm_remote) {
+        Some(rest)
+    } else if norm_loc.len() >= norm_remote.len()
+        && norm_loc.is_char_boundary(norm_remote.len())
+        && norm_remote.as_bytes().get(1) == Some(&b':')
+        && norm_loc[..norm_remote.len()].eq_ignore_ascii_case(norm_remote)
+    {
+        Some(&norm_loc[norm_remote.len()..])
+    } else {
+        None
+    };
+
+    if let Some(rest) = matched_rest
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("{norm_local}{rest}");
+    }
+    location.to_string()
 }

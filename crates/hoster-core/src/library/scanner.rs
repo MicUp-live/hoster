@@ -394,6 +394,11 @@ pub fn scan_root(store: &mut Store, root_path: &Path) -> Result<ScanReport, Scan
                 genre = excluded.genre,
                 disc = excluded.disc,
                 brand = excluded.brand,
+                duration_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.duration_ms END,
+                integrated_lufs = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.integrated_lufs END,
+                true_peak_dbtp = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.true_peak_dbtp END,
+                lead_in_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.lead_in_ms END,
+                tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
                 mtime_ns = excluded.mtime_ns,
                 file_size = excluded.file_size,
                 is_available = 1",
@@ -453,29 +458,71 @@ pub fn apply_watch_event(
     root_id: i64,
     event: &WatchEvent,
 ) -> Result<bool, ScanError> {
+    let root_canon: Option<PathBuf> = store
+        .conn()
+        .query_row(
+            "SELECT path FROM library_roots WHERE id = ?1",
+            params![root_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .map(|p| {
+            PathBuf::from(&p)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(p))
+        });
     let mut mutated = false;
 
     match event {
         WatchEvent::Removed(raw_path) => {
             let path = canonicalize_maybe_missing(raw_path);
+            if let Some(ref root) = root_canon
+                && !path.starts_with(root)
+            {
+                return Ok(false);
+            }
             let path_str = path.to_string_lossy();
             if store.mark_track_unavailable(&path_str)? > 0 {
                 mutated = true;
             }
             // If an audio file was removed, any sibling .cdg/.lrc pair without another audio file is now unavailable.
-            if classify_media_format(&path) == Some("audio") {
-                for lyric_path in find_companion_lyric_files(&path) {
-                    if find_companion_audio(&lyric_path).is_none() {
-                        let lyric_canon = canonicalize_maybe_missing(&lyric_path);
-                        if store.mark_track_unavailable(&lyric_canon.to_string_lossy())? > 0 {
+            match classify_media_format(&path) {
+                Some("audio") => {
+                    for lyric_path in find_companion_lyric_files(&path) {
+                        if find_companion_audio(&lyric_path).is_none() {
+                            let lyric_canon = canonicalize_maybe_missing(&lyric_path);
+                            if store.mark_track_unavailable(&lyric_canon.to_string_lossy())? > 0 {
+                                mutated = true;
+                            }
+                        }
+                    }
+                }
+                Some("cdg_pair" | "audio_lrc") => {
+                    // Re-index surviving companion audio if no other lyric file claims it.
+                    if let Some(audio_path) = find_companion_audio(&path) {
+                        let audio_canon = canonicalize_maybe_missing(&audio_path);
+                        if root_canon
+                            .as_ref()
+                            .is_none_or(|r| audio_canon.starts_with(r))
+                            && find_companion_lyric_files(&audio_canon).is_empty()
+                        {
+                            let track =
+                                build_new_track(root_id, &audio_canon, &audio_canon, "audio");
+                            store.upsert_track(&track)?;
                             mutated = true;
                         }
                     }
                 }
+                _ => {}
             }
         }
         WatchEvent::Changed(raw_path) => {
             let path = canonicalize_maybe_missing(raw_path);
+            if let Some(ref root) = root_canon
+                && !path.starts_with(root)
+            {
+                return Ok(false);
+            }
             if !path.is_file() {
                 if store.mark_track_unavailable(&path.to_string_lossy())? > 0 {
                     mutated = true;

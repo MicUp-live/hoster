@@ -20,10 +20,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system dependencies (Rubber Band, ALSA, Chromium)
+      - name: Install system dependencies (Rubber Band, ALSA)
         run: |
           sudo apt-get update
-          sudo apt-get install -y librubberband-dev libasound2-dev pkg-config chromium-browser
+          sudo apt-get install -y librubberband-dev libasound2-dev pkg-config
 
       - name: Ensure stable Rust toolchain
         run: |
@@ -46,8 +46,12 @@ jobs:
 
       - name: Generate published walkthrough site
         run: |
-          CHROME_PATH="$(command -v chromium-browser || command -v chromium || command -v google-chrome)" \
-            node scripts/vignettes/run.mjs --all --publish-dir _site
+          CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [[ -z "${CHROME_BIN}" ]]; then
+            echo "ERROR: No Chrome/Chromium binary found on runner." >&2
+            exit 1
+          fi
+          CHROME_PATH="${CHROME_BIN}" node scripts/vignettes/run.mjs --all --publish-dir _site
 
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
 

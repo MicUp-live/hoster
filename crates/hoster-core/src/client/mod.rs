@@ -11,6 +11,7 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 pub use types::*;
+use types::{is_allowed_base_url, pct_encode};
 
 pub const DEFAULT_API_BASE_URL: &str = "https://micup.live/api/v1";
 pub const MAX_CATALOG_MANIFEST_BYTES: usize = 50 * 1024 * 1024;
@@ -115,8 +116,12 @@ impl MicupClient {
         since: Option<i64>,
     ) -> Result<PollOutcome<HostRequestsResponse>, ClientError> {
         let url = match since {
-            Some(v) => format!("{}/events/{event_id}/requests?since={v}", self.base_url),
-            None => format!("{}/events/{event_id}/requests", self.base_url),
+            Some(v) => format!(
+                "{}/events/{}/requests?since={v}",
+                self.base_url,
+                pct_encode(event_id)
+            ),
+            None => format!("{}/events/{}/requests", self.base_url, pct_encode(event_id)),
         };
         let resp = self.send_authed(self.http.get(&url))?;
         parse_poll_response(resp)
@@ -128,8 +133,12 @@ impl MicupClient {
         since: Option<i64>,
     ) -> Result<PollOutcome<PublicQueueResponse>, ClientError> {
         let url = match since {
-            Some(v) => format!("{}/events/{event_id}/queue?since={v}", self.base_url),
-            None => format!("{}/events/{event_id}/queue", self.base_url),
+            Some(v) => format!(
+                "{}/events/{}/queue?since={v}",
+                self.base_url,
+                pct_encode(event_id)
+            ),
+            None => format!("{}/events/{}/queue", self.base_url, pct_encode(event_id)),
         };
         let resp = self
             .http
@@ -146,7 +155,12 @@ impl MicupClient {
         patch: &RequestStatusPatch,
         idempotency_key: Option<&str>,
     ) -> Result<MutationResult<CloudRequest>, ClientError> {
-        let url = format!("{}/events/{event_id}/requests/{request_id}", self.base_url);
+        let url = format!(
+            "{}/events/{}/requests/{}",
+            self.base_url,
+            pct_encode(event_id),
+            pct_encode(request_id)
+        );
         let mut req = self.http.patch(&url).json(patch);
         if let Some(key) = idempotency_key {
             req = req.header("Idempotency-Key", key);
@@ -166,7 +180,11 @@ impl MicupClient {
         payload: &ReorderPayload,
         idempotency_key: Option<&str>,
     ) -> Result<MutationResult<ReorderResponse>, ClientError> {
-        let url = format!("{}/events/{event_id}/requests/reorder", self.base_url);
+        let url = format!(
+            "{}/events/{}/requests/reorder",
+            self.base_url,
+            pct_encode(event_id)
+        );
         let mut req = self.http.post(&url).json(payload);
         if let Some(key) = idempotency_key {
             req = req.header("Idempotency-Key", key);
@@ -188,8 +206,10 @@ impl MicupClient {
         idempotency_key: Option<&str>,
     ) -> Result<MutationResult<CloudRequest>, ClientError> {
         let url = format!(
-            "{}/events/{event_id}/requests/{request_id}/defer",
-            self.base_url
+            "{}/events/{}/requests/{}/defer",
+            self.base_url,
+            pct_encode(event_id),
+            pct_encode(request_id)
         );
         let payload = DeferPayload {
             expected_queue_version,
@@ -214,13 +234,13 @@ impl MicupClient {
     }
 
     pub fn pause_event(&self, event_id: &str) -> Result<serde_json::Value, ClientError> {
-        let url = format!("{}/events/{event_id}/pause", self.base_url);
+        let url = format!("{}/events/{}/pause", self.base_url, pct_encode(event_id));
         let resp = self.send_authed(self.http.post(&url))?;
         decode_json_response(resp)
     }
 
     pub fn resume_event(&self, event_id: &str) -> Result<serde_json::Value, ClientError> {
-        let url = format!("{}/events/{event_id}/resume", self.base_url);
+        let url = format!("{}/events/{}/resume", self.base_url, pct_encode(event_id));
         let resp = self.send_authed(self.http.post(&url))?;
         decode_json_response(resp)
     }
@@ -231,8 +251,10 @@ impl MicupClient {
         event_id: &str,
     ) -> Result<serde_json::Value, ClientError> {
         let url = format!(
-            "{}/songbooks/{songbook_id}/events/{event_id}/end",
-            self.base_url
+            "{}/songbooks/{}/events/{}/end",
+            self.base_url,
+            pct_encode(songbook_id),
+            pct_encode(event_id)
         );
         let resp = self.send_authed(self.http.post(&url))?;
         decode_json_response(resp)
@@ -243,7 +265,7 @@ impl MicupClient {
         event_id: &str,
         patch: &serde_json::Value,
     ) -> Result<CloudEvent, ClientError> {
-        let url = format!("{}/events/{event_id}", self.base_url);
+        let url = format!("{}/events/{}", self.base_url, pct_encode(event_id));
         let resp = self.send_authed(self.http.patch(&url).json(patch))?;
         decode_json_response(resp)
     }
@@ -253,7 +275,7 @@ impl MicupClient {
         event_id: &str,
         clear_session: bool,
     ) -> Result<serde_json::Value, ClientError> {
-        let url = format!("{}/events/{event_id}/restart", self.base_url);
+        let url = format!("{}/events/{}/restart", self.base_url, pct_encode(event_id));
         let resp = self.send_authed(
             self.http
                 .post(&url)
@@ -276,10 +298,16 @@ impl MicupClient {
         for _ in 0..500 {
             let url = match cursor.as_deref() {
                 Some(c) => format!(
-                    "{}/songbooks/{songbook_id}/songs?limit=1000&cursor={c}",
-                    self.base_url
+                    "{}/songbooks/{}/songs?limit=1000&cursor={}",
+                    self.base_url,
+                    pct_encode(songbook_id),
+                    pct_encode(c)
                 ),
-                None => format!("{}/songbooks/{songbook_id}/songs?limit=1000", self.base_url),
+                None => format!(
+                    "{}/songbooks/{}/songs?limit=1000",
+                    self.base_url,
+                    pct_encode(songbook_id)
+                ),
             };
             let resp = self.send_authed(self.http.get(&url))?;
             let next_cursor = resp
@@ -301,8 +329,9 @@ impl MicupClient {
 
     pub fn get_latest_import_job(&self, songbook_id: &str) -> Result<ImportJobStatus, ClientError> {
         let url = format!(
-            "{}/songbooks/{songbook_id}/import-jobs/latest",
-            self.base_url
+            "{}/songbooks/{}/import-jobs/latest",
+            self.base_url,
+            pct_encode(songbook_id)
         );
         let resp = self.send_authed(self.http.get(&url))?;
         decode_json_response(resp)
@@ -313,7 +342,11 @@ impl MicupClient {
         songbook_id: &str,
         payload: &CreateSongPayload,
     ) -> Result<CloudSong, ClientError> {
-        let url = format!("{}/songbooks/{songbook_id}/songs", self.base_url);
+        let url = format!(
+            "{}/songbooks/{}/songs",
+            self.base_url,
+            pct_encode(songbook_id)
+        );
         let resp = self.send_authed(self.http.post(&url).json(payload))?;
         decode_json_response(resp)
     }
@@ -337,7 +370,8 @@ impl MicupClient {
             });
         }
 
-        let init_url = format!("{}/songbooks/{songbook_id}/import-uploads", self.base_url);
+        let sb = pct_encode(songbook_id);
+        let init_url = format!("{}/songbooks/{sb}/import-uploads", self.base_url);
         let init_resp = self.send_authed(self.http.post(&init_url).json(&serde_json::json!({
             "total_songs": manifest.songs.len(),
             "size": manifest_bytes.len(),
@@ -346,6 +380,9 @@ impl MicupClient {
         let upload: ImportUploadResponse = decode_json_response(init_resp)?;
         let job_id = upload.job.id;
 
+        if !is_allowed_base_url(&upload.upload_url) {
+            return Err(ClientError::InsecureBaseUrl);
+        }
         // Presigned S3 PUT must NOT carry our micup.live Bearer token and uses a 180s upload timeout.
         let put_resp = self
             .http
@@ -359,8 +396,9 @@ impl MicupClient {
             return Err(map_error_response(put_resp));
         }
 
+        let jid = pct_encode(&job_id);
         let complete_url = format!(
-            "{}/songbooks/{songbook_id}/import-jobs/{job_id}/complete",
+            "{}/songbooks/{sb}/import-jobs/{jid}/complete",
             self.base_url
         );
         let complete_resp =
@@ -371,10 +409,7 @@ impl MicupClient {
             return Err(map_error_response(complete_resp));
         }
 
-        let status_url = format!(
-            "{}/songbooks/{songbook_id}/import-jobs/{job_id}",
-            self.base_url
-        );
+        let status_url = format!("{}/songbooks/{sb}/import-jobs/{jid}", self.base_url);
         for attempt in 0..max_poll_attempts.max(1) {
             let status_resp = self.send_authed(self.http.get(&status_url))?;
             let job: ImportJobStatus = decode_json_response(status_resp)?;
@@ -419,65 +454,6 @@ impl MicupClient {
         req.send()
             .map_err(|e| ClientError::Transport(e.to_string()))
     }
-}
-
-fn is_allowed_base_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    match parsed.scheme() {
-        "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
-        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    }
-}
-
-/// Computes bounded exponential backoff with deterministic jitter (honoring `Retry-After`).
-#[must_use]
-pub fn compute_backoff_ms(attempt: u32, retry_after_secs: Option<u64>, jitter_seed: u64) -> u64 {
-    if let Some(secs) = retry_after_secs {
-        return secs.saturating_mul(1_000).clamp(500, 120_000);
-    }
-    let exp = 1u64.checked_shl(attempt.min(6)).unwrap_or(64);
-    let base_ms = 1_000u64.saturating_mul(exp).min(60_000);
-    let jitter = jitter_seed % 500;
-    base_ms.saturating_add(jitter)
-}
-
-/// Remaps a cloud songbook `location` path prefix onto a secondary booth machine's local root
-/// without mutating canonical `song_id` hashes (HC08).
-#[must_use]
-pub fn remap_location_prefix(location: &str, remote_prefix: &str, local_prefix: &str) -> String {
-    let norm_loc = location.replace('\\', "/");
-    let norm_remote = remote_prefix.replace('\\', "/");
-    let norm_remote = norm_remote.trim_end_matches('/');
-    if norm_remote.is_empty() {
-        return location.to_string();
-    }
-    let norm_local = local_prefix.replace('\\', "/");
-    let norm_local = norm_local.trim_end_matches('/');
-
-    let matched_rest = if let Some(rest) = norm_loc.strip_prefix(norm_remote) {
-        Some(rest)
-    } else if norm_loc.len() >= norm_remote.len()
-        && norm_loc.is_char_boundary(norm_remote.len())
-        && norm_remote.as_bytes().get(1) == Some(&b':')
-        && norm_loc[..norm_remote.len()].eq_ignore_ascii_case(norm_remote)
-    {
-        Some(&norm_loc[norm_remote.len()..])
-    } else {
-        None
-    };
-
-    if let Some(rest) = matched_rest
-        && (rest.is_empty() || rest.starts_with('/'))
-    {
-        return format!("{norm_local}{rest}");
-    }
-    location.to_string()
 }
 
 fn parse_queue_version_header(resp: &Response) -> Option<i64> {
@@ -558,8 +534,17 @@ fn map_error_response(resp: Response) -> ClientError {
         }
     }
 
+    let body = if text.len() > 512 {
+        let mut end = 512;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &text[..end])
+    } else {
+        text
+    };
     ClientError::Http {
         status: status.as_u16(),
-        body: text,
+        body,
     }
 }

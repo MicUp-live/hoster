@@ -202,13 +202,16 @@ pub fn detach_show_cmd(
     require_booth(&window)?;
     {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store
+        let changed = store
             .conn()
             .execute(
-                "UPDATE shows SET status = 'detached' WHERE id = ?1",
+                "UPDATE shows SET status = 'detached' WHERE id = ?1 AND status != 'ended'",
                 [show_id],
             )
             .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("show not found or already ended".to_string());
+        }
     }
     state.playback.stop_stage();
     {
@@ -338,10 +341,10 @@ pub async fn pull_songbook_cmd(
     .await
     .map_err(|e| e.to_string())??;
 
-    let mut imported = 0usize;
+    let imported;
     let mut remapped = 0usize;
     {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         if !remote_prefix.trim().is_empty() && !local_prefix.trim().is_empty() {
             let remap_json = serde_json::json!({
                 "songbook_id": songbook_id,
@@ -351,6 +354,7 @@ pub async fn pull_songbook_cmd(
             let _ = store.set_setting("songbook_prefix_remap", &remap_json.to_string());
         }
 
+        let mut batch = Vec::with_capacity(songs.len());
         for song in songs {
             let raw_loc = song.location.trim();
             if raw_loc.is_empty() {
@@ -362,7 +366,7 @@ pub async fn pull_songbook_cmd(
                 remapped += 1;
             }
             let fmt = classify_media_format(Path::new(&resolved_loc)).unwrap_or("audio");
-            let track = NewTrack {
+            batch.push(NewTrack {
                 root_id: None,
                 song_id: song.id,
                 canonical_key: canonical_key(&song.artist, &song.title),
@@ -375,11 +379,11 @@ pub async fn pull_songbook_cmd(
                 brand: song.source,
                 mtime_ns: 0,
                 file_size: 0,
-            };
-            if store.upsert_track(&track).is_ok() {
-                imported += 1;
-            }
+            });
         }
+        imported = store
+            .upsert_tracks_batch(&batch)
+            .map_err(|e| e.to_string())?;
 
         let tracks = store.list_tracks().map_err(|e| e.to_string())?;
         let avail_count = tracks.iter().filter(|t| t.is_available).count();

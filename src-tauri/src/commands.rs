@@ -122,7 +122,6 @@ pub fn get_booth_snapshot(
     state: State<'_, ShellState>,
 ) -> Result<BoothSnapshot, String> {
     require_booth(&window)?;
-    let stage_projection = build_projection(&state)?;
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     let recovered = recover_session(&store).map_err(|e| e.to_string())?;
     let (staging_queue, outbox_pending, active_conflict) = match recovered.active_show.as_ref() {
@@ -153,6 +152,15 @@ pub fn get_booth_snapshot(
     transport.duration_ms = state.playback.duration_ms();
     transport.vibe_now_playing = state.playback.vibe_now_playing();
     transport.cue = state.playback.cue_overview();
+    let stage_projection = StageProjection::build(
+        recovered.active_show.as_ref(),
+        &recovered.active_queue,
+        transport.scene,
+        state.playback.visual_mode(),
+        transport.audio_pts_ms,
+        transport.tempo_ratio,
+        state.playback.is_playing(),
+    );
 
     Ok(BoothSnapshot {
         active_show: recovered.active_show,
@@ -204,7 +212,8 @@ pub fn set_show_status_cmd(
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let show = set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?;
         if show.mode == ShowMode::Connected {
-            let _ = connected_enqueue_show_status(&mut store, show_id, &status);
+            connected_enqueue_show_status(&mut store, show_id, &status)
+                .map_err(|e| e.to_string())?;
         }
         show
     };
@@ -233,7 +242,8 @@ pub fn update_announcement_cmd(
         let show =
             update_show_announcement(&store, show_id, &announcement).map_err(|e| e.to_string())?;
         if show.mode == ShowMode::Connected {
-            let _ = connected_enqueue_announcement(&mut store, show_id, &announcement);
+            connected_enqueue_announcement(&mut store, show_id, &announcement)
+                .map_err(|e| e.to_string())?;
         }
         show
     };
@@ -424,11 +434,8 @@ pub fn reorder_queue_cmd(
             if !cloud_ids.is_empty() {
                 connected_reorder_active(&mut store, show_id, &cloud_ids)
                     .map_err(|e| e.to_string())?;
-                list_active_queue(&store, show_id).map_err(|e| e.to_string())?
-            } else {
-                reorder_active_queue(&mut store, show_id, &ordered_ids)
-                    .map_err(|e| e.to_string())?
             }
+            reorder_active_queue(&mut store, show_id, &ordered_ids).map_err(|e| e.to_string())?
         } else {
             reorder_active_queue(&mut store, show_id, &ordered_ids).map_err(|e| e.to_string())?
         }
