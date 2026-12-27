@@ -51,6 +51,8 @@ pub enum ClientError {
     InsecureBaseUrl,
     #[error("catalog import job {job_id} failed: {reason}")]
     ImportJobFailed { job_id: String, reason: String },
+    #[error("songbook pagination exceeded limit ({pages} pages)")]
+    PaginationLimitExceeded { pages: usize },
 }
 
 #[derive(Deserialize)]
@@ -291,10 +293,10 @@ impl MicupClient {
             all.extend(page);
             match next_cursor {
                 Some(next) => cursor = Some(next),
-                None => break,
+                None => return Ok(all),
             }
         }
-        Ok(all)
+        Err(ClientError::PaginationLimitExceeded { pages: 500 })
     }
 
     pub fn get_latest_import_job(&self, songbook_id: &str) -> Result<ImportJobStatus, ClientError> {
@@ -420,19 +422,17 @@ impl MicupClient {
 }
 
 fn is_allowed_base_url(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split('/').next().unwrap_or("");
-        return host == "localhost"
-            || host.starts_with("localhost:")
-            || host == "127.0.0.1"
-            || host.starts_with("127.0.0.1:")
-            || host == "[::1]"
-            || host.starts_with("[::1]:");
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
     }
-    false
 }
 
 /// Computes bounded exponential backoff with deterministic jitter (honoring `Retry-After`).

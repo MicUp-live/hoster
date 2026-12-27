@@ -2,7 +2,8 @@ use hoster_core::audio::mixer::MixerCommand;
 use hoster_core::profile::CustomizationProfile;
 use hoster_core::queue::connected_ops::{
     connected_add_walkup_after_stage_lock, connected_call_up_next, connected_cancel_item,
-    connected_complete_item, connected_defer_item, connected_reorder_active,
+    connected_complete_item, connected_defer_item, connected_enqueue_announcement,
+    connected_enqueue_show_status, connected_reorder_active,
 };
 use hoster_core::queue::outbox::list_outbox;
 use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode, ShowRecord, WalkupInput};
@@ -52,16 +53,13 @@ pub struct BoothSnapshot {
 }
 
 pub fn find_track_for_item(store: &Store, item: &QueueItem) -> Option<TrackRecord> {
-    let tracks = store.list_tracks().ok()?;
     if let Some(tid) = item.track_id
-        && let Some(t) = tracks.iter().find(|t| t.id == tid)
+        && let Ok(Some(track)) = store.get_track_by_id(tid)
     {
-        return Some(t.clone());
+        return Some(track);
     }
     if !item.song_id.is_empty() {
-        return tracks
-            .into_iter()
-            .find(|t| t.song_id == item.song_id && t.is_available);
+        return store.get_available_track_by_song_id(&item.song_id).ok()?;
     }
     None
 }
@@ -138,9 +136,8 @@ pub fn get_booth_snapshot(
     let library_roots = store.list_library_roots().map_err(|e| e.to_string())?;
     let brand_preferences = store.list_brand_preferences().map_err(|e| e.to_string())?;
     let linked_songbook = crate::cloud_extra::load_linked_songbook(&store);
-    let all_tracks = store.list_tracks().unwrap_or_default();
-    let available_track_count = all_tracks.iter().filter(|t| t.is_available).count();
-    let queue_track_meta = build_queue_track_meta(&recovered.active_queue, &all_tracks);
+    let available_track_count = store.count_available_tracks().unwrap_or(0);
+    let queue_track_meta = build_queue_track_meta(&store, &recovered.active_queue);
     let display_status = state
         .display_manager
         .lock()
@@ -204,17 +201,13 @@ pub fn set_show_status_cmd(
 ) -> Result<ShowRecord, String> {
     require_booth(&window)?;
     let show = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let show = set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            let _ = connected_enqueue_show_status(&mut store, show_id, &status);
+        }
+        show
     };
-    if show.mode == ShowMode::Connected {
-        crate::cloud_extra::sync_connected_status_bg(
-            app.clone(),
-            state.db_path.clone(),
-            show_id,
-            status.clone(),
-        );
-    }
     if status == "ended" {
         state.playback.stop_stage();
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,14 +229,14 @@ pub fn update_announcement_cmd(
 ) -> Result<ShowRecord, String> {
     require_booth(&window)?;
     let show = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        update_show_announcement(&store, show_id, &announcement).map_err(|e| e.to_string())?
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let show =
+            update_show_announcement(&store, show_id, &announcement).map_err(|e| e.to_string())?;
+        if show.mode == ShowMode::Connected {
+            let _ = connected_enqueue_announcement(&mut store, show_id, &announcement);
+        }
+        show
     };
-    if show.mode == ShowMode::Connected
-        && let Some(ref eid) = show.cloud_event_id
-    {
-        crate::cloud_extra::sync_connected_announcement_bg(app.clone(), eid.clone(), announcement);
-    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)
 }
@@ -519,10 +512,8 @@ pub fn swap_queue_item_version_cmd(
     let item = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let track = store
-            .list_tracks()
+            .get_track_by_id(track_id)
             .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|t| t.id == track_id)
             .ok_or_else(|| format!("track {track_id} not found"))?;
         edit_queue_item(
             &store,

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hoster_core::client::{
     ClientError, CloudEvent, CreateEventPayload, DEFAULT_API_BASE_URL, MicupClient,
-    compute_backoff_ms,
+    compute_backoff_ms, validate_http_url,
 };
 use hoster_core::queue::connected_ops::{
     connected_call_up_next, connected_complete_item, connected_triage_request,
@@ -80,7 +80,12 @@ pub fn find_active_conflict(store: &Store, show_id: i64) -> Option<ConflictNotic
 
 /// Spawns the 2.5s conditional `?since=v` poll & outbox drainer with `Retry-After`
 /// jittered backoff and explicit `Offline` / `401` / `403` health reporting (HC06, HC07, US08).
-pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>, auth_reset: Arc<AtomicBool>) {
+pub fn spawn_sync_loop(
+    app: AppHandle,
+    db_path: Option<PathBuf>,
+    auth_reset: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
     let Some(path) = db_path else {
         return;
     };
@@ -94,7 +99,18 @@ pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>, auth_reset: Arc
             let mut auth_halted = false;
             let mut next_sleep_ms: u64 = 2_500;
             loop {
-                std::thread::sleep(Duration::from_millis(next_sleep_ms));
+                let mut slept_ms = 0u64;
+                while slept_ms < next_sleep_ms {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let step = (next_sleep_ms - slept_ms).min(250);
+                    std::thread::sleep(Duration::from_millis(step));
+                    slept_ms += step;
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
                 next_sleep_ms = 2_500;
 
                 if auth_reset.swap(false, Ordering::AcqRel) {
@@ -102,16 +118,25 @@ pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>, auth_reset: Arc
                     fail_streak = 0;
                 }
 
-                let active_connected_id = recover_session(&bg_store)
+                let active_connected = recover_session(&bg_store)
                     .ok()
                     .and_then(|r| r.active_show)
-                    .filter(|s| s.mode == ShowMode::Connected && s.status != "ended")
-                    .map(|s| s.id);
-                let Some(show_id) = active_connected_id else {
+                    .filter(|s| s.mode == ShowMode::Connected)
+                    .map(|s| (s.id, s.status == "ended"));
+                let Some((show_id, is_ended)) = active_connected else {
                     fail_streak = 0;
                     auth_halted = false;
                     continue;
                 };
+                if is_ended
+                    && list_outbox(&bg_store, show_id)
+                        .map(|v| v.is_empty())
+                        .unwrap_or(true)
+                {
+                    fail_streak = 0;
+                    auth_halted = false;
+                    continue;
+                }
                 let Ok(client) = build_client() else {
                     continue;
                 };
@@ -127,6 +152,19 @@ pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>, auth_reset: Arc
                             DrainOutcome::Applied { .. } | DrainOutcome::RetiredIdempotent { .. },
                         ) => {
                             changed = true;
+                        }
+                        Ok(DrainOutcome::Quarantined { seq, reason }) => {
+                            changed = true;
+                            let _ = app.emit_to(
+                                "booth",
+                                "booth:sync-health",
+                                SyncHealthNotice {
+                                    status: "warning".to_string(),
+                                    message: format!(
+                                        "Skipped rejected sync action #{seq}: {reason}"
+                                    ),
+                                },
+                            );
                         }
                         Ok(DrainOutcome::ConflictRequiresChoice {
                             seq,
@@ -154,7 +192,7 @@ pub fn spawn_sync_loop(app: AppHandle, db_path: Option<PathBuf>, auth_reset: Arc
                     }
                 }
 
-                if sync_err.is_none() {
+                if sync_err.is_none() && !is_ended {
                     match poll_and_merge_cloud_queue(&mut bg_store, &client, show_id, false) {
                         Ok(PollSyncOutcome::Merged { .. }) => changed = true,
                         Ok(PollSyncOutcome::Unchanged { .. }) => {}
@@ -383,31 +421,7 @@ pub async fn resolve_queue_conflict_cmd(
 }
 
 fn validate_external_video_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(
-                    c,
-                    '&' | '|' | ';' | '^' | '%' | '$' | '<' | '>' | '"' | '\''
-                )
-        })
-    {
-        return Err("external video URL contains forbidden characters".to_string());
-    }
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err("external video URL must start with http:// or https://".to_string());
-    }
-    let after_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or("");
-    let host = after_scheme.split('/').next().unwrap_or("");
-    if host.is_empty() || host.starts_with('.') {
-        return Err("external video URL missing valid host".to_string());
-    }
-    Ok(trimmed.to_string())
+    validate_http_url(raw)
 }
 
 #[tauri::command]

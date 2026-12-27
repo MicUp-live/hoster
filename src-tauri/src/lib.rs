@@ -46,17 +46,22 @@ pub fn run() {
     let dispatcher = Arc::new(BoothActionDispatcher::from_bindings(&profile.bindings));
     let media_registry = Arc::new(StageMediaRegistry::new());
     let protocol_registry = Arc::clone(&media_registry);
+    let sync_shutdown = Arc::new(AtomicBool::new(false));
+    let sync_shutdown_setup = Arc::clone(&sync_shutdown);
 
     tauri::Builder::default()
         .setup(move |app| {
-            let db_path = app.path().app_data_dir().ok().map(|dir| {
-                let _ = std::fs::create_dir_all(&dir);
-                dir.join("hoster.sqlite")
-            });
-            let store = db_path
-                .as_ref()
-                .and_then(|p| Store::open(p).ok())
-                .unwrap_or_else(|| Store::open_in_memory().expect("in-memory SQLite store"));
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("failed to resolve app data directory: {e}"))?;
+            std::fs::create_dir_all(&data_dir)
+                .map_err(|e| format!("failed to create app data directory: {e}"))?;
+            let db_file = data_dir.join("hoster.sqlite");
+            let store = Store::open(&db_file).map_err(|e| {
+                format!("failed to open SQLite store at {}: {e}", db_file.display())
+            })?;
+            let db_path = Some(db_file);
 
             let tracks = store.list_tracks().unwrap_or_default();
             let brands = store.list_brand_preferences().unwrap_or_default();
@@ -177,12 +182,20 @@ pub fn run() {
                     }
                 });
             }
-            cloud::spawn_sync_loop(handle, db_path, sync_auth_reset);
+            monitors::spawn_hotplug_watcher(handle.clone());
+            cloud::spawn_sync_loop(handle, db_path, sync_auth_reset, sync_shutdown_setup);
             Ok(())
         })
-        .register_uri_scheme_protocol("stage-media", move |_ctx, request| {
-            protocol::handle_stage_media_request(&protocol_registry, &request)
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            "stage-media",
+            move |_ctx, request, responder| {
+                let registry = Arc::clone(&protocol_registry);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let resp = protocol::handle_stage_media_request(&registry, &request);
+                    responder.respond(resp);
+                });
+            },
+        )
         .invoke_handler(tauri::generate_handler![
             commands::get_customization_profile,
             transport_commands::has_pat_configured,
@@ -253,6 +266,11 @@ pub fn run() {
             cloud::launch_external_video_cmd,
             cloud::finish_external_video_cmd
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run MicUp Hoster");
+        .build(tauri::generate_context!())
+        .expect("failed to build MicUp Hoster")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                sync_shutdown.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
 }

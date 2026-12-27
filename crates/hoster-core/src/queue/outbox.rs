@@ -2,10 +2,12 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::mixer::{BusState, MixerCommand, MixerHandles};
-use crate::client::{ClientError, MicupClient, ReorderPayload, RequestStatusPatch};
+use crate::client::{
+    ClientError, MicupClient, ReorderPayload, RequestStatusPatch, validate_http_url,
+};
 use crate::queue::sync::{
-    PatchOutboxPayload, PollSyncOutcome, ReorderOutboxPayload, SyncError,
-    poll_and_merge_cloud_queue, require_connected_show,
+    AnnouncementOutboxPayload, PatchOutboxPayload, PollSyncOutcome, ReorderOutboxPayload,
+    ShowStatusOutboxPayload, SyncError, poll_and_merge_cloud_queue, require_connected_show,
 };
 use crate::queue::types::{QueueError, now_rfc3339};
 use crate::store::Store;
@@ -46,6 +48,10 @@ pub enum DrainOutcome {
         seq: i64,
         expected_version: i64,
         current_version: i64,
+    },
+    Quarantined {
+        seq: i64,
+        reason: String,
     },
 }
 
@@ -140,6 +146,9 @@ pub fn drain_outbox_once(
         Err(ClientError::QueueVersionConflict {
             expected, current, ..
         }) => handle_version_conflict(store, client, show_id, &event_id, &entry, expected, current),
+        Err(err) if is_terminal_client_error(&err) => {
+            quarantine_outbox_entry(store, show_id, entry.seq, &err.to_string())
+        }
         Err(err) => Err(SyncError::Client(err)),
     }
 }
@@ -165,12 +174,16 @@ fn commit_outbox_applied(
         "UPDATE shows SET queue_version = MAX(queue_version, ?1), updated_at = ?2 WHERE id = ?3",
         params![new_ver, now, show_id],
     )?;
-    tx.execute(
-        "UPDATE sync_outbox
-         SET expected_queue_version = ?1
-         WHERE show_id = ?2 AND conflict_json IS NULL AND expected_queue_version = ?3",
-        params![new_ver, show_id, entry.expected_queue_version],
-    )?;
+    // Only advance subsequent rows when the server incremented by exactly 1
+    // (pure self-advance); larger jumps indicate concurrent edits that must 409-check.
+    if new_ver == entry.expected_queue_version + 1 {
+        tx.execute(
+            "UPDATE sync_outbox
+             SET expected_queue_version = ?1
+             WHERE show_id = ?2 AND conflict_json IS NULL AND expected_queue_version = ?3",
+            params![new_ver, show_id, entry.expected_queue_version],
+        )?;
+    }
 
     if entry.op_kind == "reorder"
         && let Ok(p) = serde_json::from_str::<ReorderOutboxPayload>(&entry.payload_json)
@@ -240,6 +253,39 @@ fn execute_outbox_entry(
                 Some(&entry.idempotency_key),
             )?;
             Ok(res.queue_version)
+        }
+        "show_status" => {
+            let p: ShowStatusOutboxPayload = serde_json::from_str(&entry.payload_json)
+                .map_err(|e| ClientError::Decode(e.to_string()))?;
+            match p.status.as_str() {
+                "paused" => {
+                    client.pause_event(event_id)?;
+                }
+                "active" => {
+                    client.resume_event(event_id)?;
+                }
+                "ended" => {
+                    let sb_id = p.songbook_id.as_deref().ok_or_else(|| {
+                        ClientError::Decode("show_status ended missing songbook_id".to_string())
+                    })?;
+                    client.end_event(sb_id, event_id)?;
+                }
+                other => {
+                    return Err(ClientError::Decode(format!(
+                        "unknown show_status value: {other}"
+                    )));
+                }
+            }
+            Ok(None)
+        }
+        "update_announcement" => {
+            let p: AnnouncementOutboxPayload = serde_json::from_str(&entry.payload_json)
+                .map_err(|e| ClientError::Decode(e.to_string()))?;
+            client.update_event(
+                event_id,
+                &serde_json::json!({ "announcement": p.announcement }),
+            )?;
+            Ok(None)
         }
         other => Err(ClientError::Decode(format!(
             "unknown outbox op_kind: {other}"
@@ -326,6 +372,9 @@ fn handle_version_conflict(
             Err(ClientError::QueueVersionConflict { .. }) => {
                 // Exhausted bounded 1-retry budget; fall through to explicit host choice.
             }
+            Err(err) if is_terminal_client_error(&err) => {
+                return quarantine_outbox_entry(store, show_id, entry.seq, &err.to_string());
+            }
             Err(err) => return Err(SyncError::Client(err)),
         }
     }
@@ -396,10 +445,9 @@ pub fn start_external_video_handoff(
     handles: &mut MixerHandles,
     video_url: &str,
 ) -> Result<(), QueueError> {
-    let trimmed = video_url.trim();
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+    if validate_http_url(video_url).is_err() {
         return Err(QueueError::InvalidState(
-            "external video_url must use http:// or https://",
+            "external video_url must be a valid http:// or https:// URL",
         ));
     }
     handles
@@ -415,6 +463,34 @@ pub fn finish_external_video_handoff(handles: &mut MixerHandles) -> Result<BusSt
         .push(MixerCommand::FinishExternalStage)
         .map_err(|_| QueueError::InvalidState("audio mixer command queue is full"))?;
     Ok(handles.clock.state())
+}
+
+fn is_terminal_client_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::Http { status, .. } => {
+            (400..500).contains(status) && *status != 408 && *status != 429
+        }
+        ClientError::IdempotencyKeyConflict | ClientError::Decode(_) => true,
+        _ => false,
+    }
+}
+
+/// Removes a permanently rejected (4xx) outbox entry so it cannot head-of-line block
+/// subsequent valid mutations for the rest of the show.
+fn quarantine_outbox_entry(
+    store: &Store,
+    show_id: i64,
+    seq: i64,
+    reason: &str,
+) -> Result<DrainOutcome, SyncError> {
+    store.conn().execute(
+        "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
+        params![seq, show_id],
+    )?;
+    Ok(DrainOutcome::Quarantined {
+        seq,
+        reason: reason.to_string(),
+    })
 }
 
 fn bump_outbox_attempts(store: &Store, seq: i64) -> Result<i64, SyncError> {

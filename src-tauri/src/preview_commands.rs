@@ -8,7 +8,7 @@ use hoster_core::queue::{
     stop_stage_item,
 };
 use hoster_core::stage::{DisplayStatus, MonitorDescriptor, StageScene};
-use hoster_core::store::TrackRecord;
+use hoster_core::store::Store;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
@@ -78,24 +78,10 @@ pub struct QueueTrackMeta {
     pub is_available: bool,
 }
 
-pub fn build_queue_track_meta(
-    queue: &[QueueItem],
-    tracks: &[TrackRecord],
-) -> HashMap<i64, QueueTrackMeta> {
+pub fn build_queue_track_meta(store: &Store, queue: &[QueueItem]) -> HashMap<i64, QueueTrackMeta> {
     let mut map = HashMap::with_capacity(queue.len());
     for item in queue {
-        let matched = item
-            .track_id
-            .and_then(|tid| tracks.iter().find(|t| t.id == tid))
-            .or_else(|| {
-                if item.song_id.is_empty() {
-                    None
-                } else {
-                    tracks
-                        .iter()
-                        .find(|t| t.song_id == item.song_id && t.is_available)
-                }
-            });
+        let matched = find_track_for_item(store, item);
         let meta = match matched {
             Some(t) => QueueTrackMeta {
                 duration_ms: t.duration_ms.filter(|&d| d > 0).map(|d| d as u64),
@@ -134,10 +120,8 @@ pub fn preview_load_track_cmd(
     let track = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store
-            .list_tracks()
+            .get_track_by_id(track_id)
             .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|t| t.id == track_id)
             .ok_or_else(|| format!("track {track_id} not found"))?
     };
     if !track.is_available {

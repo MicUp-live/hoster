@@ -29,11 +29,12 @@ pub fn save_pat(token: &SecretToken) -> Result<(), CredentialError> {
         return Err(CredentialError::InvalidPrefix);
     }
     let clean = SecretToken::new(trimmed);
-    *session_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(clean.clone());
-
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-        let _ = entry.set_password(clean.expose());
-    }
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .map_err(|e| CredentialError::Keyring(e.to_string()))?;
+    entry
+        .set_password(clean.expose())
+        .map_err(|e| CredentialError::Keyring(e.to_string()))?;
+    *session_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(clean);
     Ok(())
 }
 
@@ -68,14 +69,16 @@ pub fn load_pat() -> Result<Option<SecretToken>, CredentialError> {
             Ok(Some(tok))
         }
         Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Ok(None),
+        Err(e) => Err(CredentialError::Keyring(e.to_string())),
     }
 }
 
 pub fn delete_pat() -> Result<(), CredentialError> {
     *session_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-        let _ = entry.delete_credential();
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .map_err(|e| CredentialError::Keyring(e.to_string()))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(CredentialError::Keyring(e.to_string())),
     }
-    Ok(())
 }

@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hoster_core::library::scanner::{LibraryWatcher, apply_watch_event, scan_root};
 use hoster_core::library::search::{SearchIndex, SongGroup};
@@ -123,6 +124,10 @@ pub fn spawn_library_watcher(app: AppHandle, db_path: Option<PathBuf>) -> mpsc::
             };
 
             reload(&bg_store, &mut roots_meta, &mut watcher);
+            let mut pending: HashMap<PathBuf, hoster_core::library::scanner::WatchEvent> =
+                HashMap::new();
+            let mut first_pending_at: Option<Instant> = None;
+            let mut last_event_at: Option<Instant> = None;
 
             loop {
                 let mut need_reload = false;
@@ -133,13 +138,28 @@ pub fn spawn_library_watcher(app: AppHandle, db_path: Option<PathBuf>) -> mpsc::
                     reload(&bg_store, &mut roots_meta, &mut watcher);
                 }
 
-                let mut any_mutated = false;
+                let now = Instant::now();
                 if let Some(ref w) = watcher {
                     while let Ok(ev) = w.receiver().try_recv() {
                         let ev_path = match &ev {
                             hoster_core::library::scanner::WatchEvent::Changed(p)
-                            | hoster_core::library::scanner::WatchEvent::Removed(p) => p,
+                            | hoster_core::library::scanner::WatchEvent::Removed(p) => p.clone(),
                         };
+                        pending.insert(ev_path, ev);
+                        first_pending_at.get_or_insert(now);
+                        last_event_at = Some(now);
+                    }
+                }
+
+                // Debounce bursts (e.g. bulk folder copy): flush after 300ms quiet or 2s max wait.
+                let should_flush = !pending.is_empty()
+                    && (last_event_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(300))
+                        || first_pending_at
+                            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2)));
+                if should_flush {
+                    let mut any_mutated = false;
+                    for (ev_path, ev) in pending.drain() {
                         let owner = roots_meta
                             .iter()
                             .filter(|(_, root_p)| ev_path.starts_with(root_p))
@@ -151,14 +171,15 @@ pub fn spawn_library_watcher(app: AppHandle, db_path: Option<PathBuf>) -> mpsc::
                             any_mutated = true;
                         }
                     }
+                    first_pending_at = None;
+                    last_event_at = None;
+                    if any_mutated {
+                        rebuild_search_index(&app, &bg_store);
+                        let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+                    }
                 }
 
-                if any_mutated {
-                    rebuild_search_index(&app, &bg_store);
-                    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
-                }
-
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(150));
             }
         });
 
@@ -240,17 +261,22 @@ pub async fn scan_library_root_cmd(
                                 catch_unwind(AssertUnwindSafe(|| analyze_single_track(&tracks[i])))
                                     .ok()
                                     .flatten();
-                            let _ = tx.send((tracks[i].id, res));
+                            let _ = tx.send((tracks[i].id, tracks[i].file_path.clone(), res));
                         }
                     });
                 }
                 drop(tx);
-                for (completed, (track_id, analysis)) in rx.into_iter().enumerate() {
+                for (completed, (track_id, file_path, analysis)) in rx.into_iter().enumerate() {
                     if let Some((dur, lufs, peak, lead, tail)) = analysis {
                         let _ =
                             bg_store.update_track_analysis(track_id, dur, lufs, peak, lead, tail);
+                    } else if !Path::new(&trimmed).is_dir() || !Path::new(&file_path).exists() {
+                        // Preserve history if an external drive or file vanished mid-scan.
+                        if bg_store.mark_track_unavailable(&file_path).unwrap_or(0) > 0 {
+                            removed_failed += 1;
+                        }
                     } else if bg_store.delete_track(track_id).unwrap_or(0) > 0 {
-                        // Drop unreadable/corrupt tracks so they stay out of the local and synced songbook.
+                        // Drop genuinely corrupt/unreadable files still present on disk.
                         removed_failed += 1;
                     }
                     if completed % 5 == 0 || completed + 1 == total {
@@ -392,12 +418,17 @@ fn pick_folder_native(title: &str) -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "POSIX path of (choose folder with prompt \"{}\")",
-            title.replace('"', "\\\"")
-        );
         let out = Command::new("osascript")
-            .args(["-e", &script])
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "POSIX path of (choose folder with prompt (item 1 of argv))",
+                "-e",
+                "end run",
+                "--",
+                title,
+            ])
             .output()
             .map_err(|e| e.to_string())?;
         if out.status.success() {

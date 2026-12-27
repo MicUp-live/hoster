@@ -61,6 +61,15 @@ impl LibraryWatcher {
                         let _ = tx.send(WatchEvent::Removed(path));
                     }
                 }
+                EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                    for path in event.paths {
+                        if path.exists() {
+                            let _ = tx.send(WatchEvent::Changed(path));
+                        } else {
+                            let _ = tx.send(WatchEvent::Removed(path));
+                        }
+                    }
+                }
                 EventKind::Create(_) | EventKind::Modify(_) => {
                     for path in event.paths {
                         let _ = tx.send(WatchEvent::Changed(path));

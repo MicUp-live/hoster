@@ -8,7 +8,6 @@ use hoster_core::client::{
 use hoster_core::library::identity::canonical_key;
 use hoster_core::library::scanner::classify_media_format;
 use hoster_core::library::search::SearchIndex;
-use hoster_core::queue::sync::{connected_end_show, connected_pause_show, connected_resume_show};
 use hoster_core::store::{NewTrack, Store};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
@@ -413,58 +412,6 @@ pub async fn pull_songbook_cmd(
 
     let _ = app.emit_to("booth", "booth:snapshot-updated", ());
     Ok(PullSongbookReport { imported, remapped })
-}
-
-pub fn sync_connected_status_bg(
-    app: AppHandle,
-    db_path: Option<std::path::PathBuf>,
-    show_id: i64,
-    status: String,
-) {
-    let Some(path) = db_path else {
-        return;
-    };
-    std::thread::spawn(move || {
-        let (Ok(store), Ok(client)) = (Store::open(&path), build_client()) else {
-            return;
-        };
-        let res = match status.as_str() {
-            "paused" => connected_pause_show(&store, &client, show_id),
-            "active" => connected_resume_show(&store, &client, show_id),
-            "ended" => connected_end_show(&store, &client, show_id),
-            _ => return,
-        };
-        if let Err(err) = res {
-            let _ = app.emit_to(
-                "booth",
-                "booth:sync-health",
-                crate::cloud::SyncHealthNotice {
-                    status: "offline".to_string(),
-                    message: format!("Cloud show status sync failed: {err}"),
-                },
-            );
-        }
-    });
-}
-
-pub fn sync_connected_announcement_bg(app: AppHandle, event_id: String, announcement: String) {
-    std::thread::spawn(move || {
-        if let Ok(client) = build_client()
-            && let Err(err) = client.update_event(
-                &event_id,
-                &serde_json::json!({ "announcement": announcement }),
-            )
-        {
-            let _ = app.emit_to(
-                "booth",
-                "booth:sync-health",
-                crate::cloud::SyncHealthNotice {
-                    status: "offline".to_string(),
-                    message: format!("Cloud announcement sync failed: {err}"),
-                },
-            );
-        }
-    });
 }
 
 #[derive(Debug, Deserialize)]

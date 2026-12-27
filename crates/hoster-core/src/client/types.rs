@@ -321,3 +321,34 @@ pub struct MutationResult<T> {
     pub queue_version: Option<i64>,
     pub body: T,
 }
+
+/// Validates an external `http://` or `https://` URL using RFC-3986 parsing,
+/// rejecting embedded credentials, control characters, and shell metacharacters.
+pub fn validate_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '&' | '|' | ';' | '^' | '$' | '<' | '>' | '"' | '\'')
+        })
+    {
+        return Err("external URL contains forbidden characters".to_string());
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| "external URL is not a valid URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("external URL must use http:// or https://".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("external URL must not contain embedded credentials".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty() && !h.starts_with('.'))
+        .ok_or_else(|| "external URL missing valid host".to_string())?;
+    if host.contains("..") {
+        return Err("external URL has malformed host".to_string());
+    }
+    Ok(parsed.to_string())
+}

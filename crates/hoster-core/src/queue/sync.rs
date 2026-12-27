@@ -56,6 +56,18 @@ pub(crate) struct ReorderOutboxPayload {
     pub order: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ShowStatusOutboxPayload {
+    pub status: String,
+    #[serde(default)]
+    pub songbook_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AnnouncementOutboxPayload {
+    pub announcement: String,
+}
+
 /// Attaches or updates a Connected `micup.live` show in SQLite (`mode = 'connected'`).
 pub fn attach_connected_show(store: &Store, event: &CloudEvent) -> Result<ShowRecord, SyncError> {
     let now = now_rfc3339();

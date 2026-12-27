@@ -150,10 +150,11 @@ pub fn list_track_versions_cmd(
     require_booth(&window)?;
     let key = hoster_core::library::identity::canonical_key(&song_artist, &song_title);
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
-    let mut versions: Vec<TrackVersionOption> = tracks
+    let tracks = store
+        .list_available_tracks_by_canonical_key(&key)
+        .map_err(|e| e.to_string())?;
+    let versions: Vec<TrackVersionOption> = tracks
         .into_iter()
-        .filter(|t| t.is_available && t.canonical_key == key)
         .map(|t| TrackVersionOption {
             id: t.id,
             brand: t.brand,
@@ -161,7 +162,6 @@ pub fn list_track_versions_cmd(
             format: t.format,
         })
         .collect();
-    versions.sort_by(|a, b| a.brand.cmp(&b.brand).then(a.disc.cmp(&b.disc)));
     Ok(versions)
 }
 

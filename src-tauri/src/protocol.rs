@@ -20,6 +20,7 @@ pub fn handle_stage_media_request(
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .header(header::ALLOW, "GET, HEAD")
             .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(Vec::new())
             .expect("static 405 response");
     }
@@ -35,6 +36,9 @@ pub fn handle_stage_media_request(
     let Ok(meta) = file.metadata() else {
         return not_found();
     };
+    if !meta.is_file() {
+        return not_found();
+    }
     let total_len = meta.len();
     let mime = guess_video_mime(&path);
     let is_head = *method == Method::HEAD;
@@ -63,6 +67,7 @@ pub fn handle_stage_media_request(
             .header(header::CONTENT_TYPE, mime)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{actual_end}/{total_len}"),
@@ -78,6 +83,7 @@ pub fn handle_stage_media_request(
             .header(header::CONTENT_TYPE, mime)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(header::CONTENT_LENGTH, total_len.to_string())
             .body(Vec::new())
             .unwrap_or_else(|_| not_found());
@@ -95,6 +101,7 @@ pub fn handle_stage_media_request(
             .header(header::CONTENT_TYPE, mime)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(
                 header::CONTENT_RANGE,
                 format!("bytes 0-{actual_end}/{total_len}"),
@@ -113,6 +120,7 @@ pub fn handle_stage_media_request(
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_LENGTH, buf.len().to_string())
         .body(buf)
         .unwrap_or_else(|_| not_found())
@@ -190,6 +198,7 @@ fn not_found() -> Response<Vec<u8>> {
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Vec::new())
         .expect("static 404 response")
 }
@@ -199,6 +208,7 @@ fn range_not_satisfiable(total_len: u64) -> Response<Vec<u8>> {
         .status(StatusCode::RANGE_NOT_SATISFIABLE)
         .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Vec::new())
         .expect("static 416 response")
 }
@@ -234,6 +244,10 @@ mod tests {
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
         );
 
         // 2. Suffix range bytes=-4
@@ -288,6 +302,18 @@ mod tests {
         let _new_token = registry.rotate_token(&file_path);
         let stale_resp = handle_stage_media_request(&registry, &req);
         assert_eq!(stale_resp.status(), StatusCode::NOT_FOUND);
+
+        // 7. Directory path rejected with 404
+        let dir_token = registry.rotate_token(&dir);
+        let dir_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("stage-media://localhost/{dir_token}"))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_stage_media_request(&registry, &dir_req).status(),
+            StatusCode::NOT_FOUND
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

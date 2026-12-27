@@ -239,30 +239,69 @@ impl Store {
                     mtime_ns, file_size, is_available
              FROM tracks ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(TrackRecord {
-                id: row.get(0)?,
-                root_id: row.get(1)?,
-                song_id: row.get(2)?,
-                canonical_key: row.get(3)?,
-                file_path: row.get(4)?,
-                format: row.get(5)?,
-                artist: row.get(6)?,
-                title: row.get(7)?,
-                genre: row.get(8)?,
-                disc: row.get(9)?,
-                brand: row.get(10)?,
-                duration_ms: row.get(11)?,
-                integrated_lufs: row.get(12)?,
-                true_peak_dbtp: row.get(13)?,
-                lead_in_ms: row.get(14)?,
-                tail_out_ms: row.get(15)?,
-                mtime_ns: row.get(16)?,
-                file_size: row.get(17)?,
-                is_available: row.get::<_, i64>(18)? != 0,
-            })
-        })?;
+        let rows = stmt.query_map([], map_track_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_track_by_id(&self, track_id: i64) -> Result<Option<TrackRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, root_id, song_id, canonical_key, file_path, format,
+                        artist, title, genre, disc, brand, duration_ms,
+                        integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
+                        mtime_ns, file_size, is_available
+                 FROM tracks WHERE id = ?1",
+                params![track_id],
+                map_track_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_available_track_by_song_id(
+        &self,
+        song_id: &str,
+    ) -> Result<Option<TrackRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, root_id, song_id, canonical_key, file_path, format,
+                        artist, title, genre, disc, brand, duration_ms,
+                        integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
+                        mtime_ns, file_size, is_available
+                 FROM tracks
+                 WHERE song_id = ?1 AND is_available = 1
+                 ORDER BY id ASC LIMIT 1",
+                params![song_id],
+                map_track_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_available_tracks_by_canonical_key(
+        &self,
+        canonical_key: &str,
+    ) -> Result<Vec<TrackRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, root_id, song_id, canonical_key, file_path, format,
+                    artist, title, genre, disc, brand, duration_ms,
+                    integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
+                    mtime_ns, file_size, is_available
+             FROM tracks
+             WHERE canonical_key = ?1 AND is_available = 1
+             ORDER BY brand ASC, disc ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![canonical_key], map_track_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn count_available_tracks(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tracks WHERE is_available = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn set_brand_preferences(&mut self, brands: &[String]) -> Result<(), StoreError> {
@@ -407,6 +446,30 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
+    Ok(TrackRecord {
+        id: row.get(0)?,
+        root_id: row.get(1)?,
+        song_id: row.get(2)?,
+        canonical_key: row.get(3)?,
+        file_path: row.get(4)?,
+        format: row.get(5)?,
+        artist: row.get(6)?,
+        title: row.get(7)?,
+        genre: row.get(8)?,
+        disc: row.get(9)?,
+        brand: row.get(10)?,
+        duration_ms: row.get(11)?,
+        integrated_lufs: row.get(12)?,
+        true_peak_dbtp: row.get(13)?,
+        lead_in_ms: row.get(14)?,
+        tail_out_ms: row.get(15)?,
+        mtime_ns: row.get(16)?,
+        file_size: row.get(17)?,
+        is_available: row.get::<_, i64>(18)? != 0,
+    })
 }
 
 fn sha256_hex(input: &str) -> String {

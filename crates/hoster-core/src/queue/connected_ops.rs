@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::queue::get_queue_item;
 use crate::queue::sync::{
-    PatchOutboxPayload, ReorderOutboxPayload, STAGE_LOCK_BUFFER_SIZE, SyncError,
-    require_mutable_connected_show,
+    AnnouncementOutboxPayload, PatchOutboxPayload, ReorderOutboxPayload, STAGE_LOCK_BUFFER_SIZE,
+    ShowStatusOutboxPayload, SyncError, require_connected_show, require_mutable_connected_show,
 };
 use crate::queue::types::{QueueError, QueueItem, WalkupInput, now_rfc3339};
 use crate::store::Store;
@@ -449,6 +449,62 @@ pub fn connected_cancel_item(
     } else {
         None
     };
+    tx.commit()?;
+    Ok(seq)
+}
+
+/// Enqueues a durable cloud show status transition (`paused`, `active`, `ended`)
+/// in `sync_outbox` so offline transitions sync automatically upon reconnection.
+pub fn connected_enqueue_show_status(
+    store: &mut Store,
+    show_id: i64,
+    status: &str,
+) -> Result<i64, SyncError> {
+    let now = now_rfc3339();
+    let idempotency_key = Uuid::new_v4().to_string();
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let show = require_connected_show(&tx, show_id)?;
+    let payload = serde_json::to_string(&ShowStatusOutboxPayload {
+        status: status.to_string(),
+        songbook_id: show.cloud_songbook_id.clone(),
+    })?;
+    tx.execute(
+        "INSERT INTO sync_outbox (
+            show_id, idempotency_key, op_kind, target_cloud_id,
+            expected_queue_version, payload_json, created_at
+         ) VALUES (?1, ?2, 'show_status', NULL, ?3, ?4, ?5)",
+        params![show_id, idempotency_key, show.queue_version, payload, now],
+    )?;
+    let seq = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(seq)
+}
+
+/// Enqueues a durable cloud show announcement update in `sync_outbox`.
+pub fn connected_enqueue_announcement(
+    store: &mut Store,
+    show_id: i64,
+    announcement: &str,
+) -> Result<i64, SyncError> {
+    let now = now_rfc3339();
+    let idempotency_key = Uuid::new_v4().to_string();
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let show = require_connected_show(&tx, show_id)?;
+    let payload = serde_json::to_string(&AnnouncementOutboxPayload {
+        announcement: announcement.to_string(),
+    })?;
+    tx.execute(
+        "INSERT INTO sync_outbox (
+            show_id, idempotency_key, op_kind, target_cloud_id,
+            expected_queue_version, payload_json, created_at
+         ) VALUES (?1, ?2, 'update_announcement', NULL, ?3, ?4, ?5)",
+        params![show_id, idempotency_key, show.queue_version, payload, now],
+    )?;
+    let seq = tx.last_insert_rowid();
     tx.commit()?;
     Ok(seq)
 }
