@@ -147,7 +147,8 @@ fn us07_us08_hc07_connected_sync_wifi_blackout_idempotent_replay_and_409_reconci
     let srv = thread::spawn(move || {
         let mut server_ver = 6i64;
         let mut reorder_attempts = 0usize;
-        for step in 0..8 {
+        let mut walkup_cloud_id = String::new();
+        for step in 0..9 {
             let (mut stream, _) = listener.accept().expect("accept");
             let (headers, body) = read_request(&mut stream);
             let line = headers.lines().next().unwrap_or("");
@@ -192,31 +193,39 @@ fn us07_us08_hc07_connected_sync_wifi_blackout_idempotent_replay_and_409_reconci
                         r#"{{"id":"req_1","song_title":"Bohemian Rhapsody","song_artist":"Queen","singer_name":"Alice","status":"{st}"}}"#
                     ),
                 );
+            } else if line.starts_with("POST /api/v1/events/evt_1/requests/walkups") {
+                let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(payload["expected_queue_version"], server_ver);
+                walkup_cloud_id = payload["request_id"].as_str().unwrap().to_string();
+                server_ver += 1;
+                let created = serde_json::json!({"id": walkup_cloud_id, "status": "accepted",
+                    "rank": 3, "singer_name": "Dave", "song_title": "Wonderwall"});
+                send_resp(&mut stream, 201, Some(server_ver), &created.to_string());
             } else if line.starts_with("POST /api/v1/events/evt_1/requests/reorder") {
                 reorder_attempts += 1;
                 if reorder_attempts == 1 {
-                    // Concurrent web KJ edit bumped server_ver to 10 -> 409 conflict
-                    server_ver = 10;
+                    // Concurrent web KJ edit bumped server_ver to 11 -> 409 conflict
+                    server_ver = 11;
                     send_resp(
                         &mut stream,
                         409,
-                        Some(10),
-                        r#"{"error":"queue_version_conflict","expected_queue_version":9,"current_queue_version":10,"queue_version":10}"#,
+                        Some(11),
+                        r#"{"error":"queue_version_conflict","expected_queue_version":10,"current_queue_version":11,"queue_version":11}"#,
                     );
                 } else {
-                    server_ver = 11;
-                    send_resp(&mut stream, 200, Some(11), r#"{"status":"ok"}"#);
+                    server_ver = 12;
+                    send_resp(&mut stream, 200, Some(server_ver), r#"{"status":"ok"}"#);
                 }
             } else if line.starts_with("GET /api/v1/events/evt_1/requests") {
-                send_resp(
-                    &mut stream,
-                    200,
-                    Some(10),
-                    r#"{"requests":[
-                        {"id":"req_2","song_title":"Africa","song_artist":"Toto","singer_name":"Bob","key_change":0,"status":"accepted","rank":1,"round":1,"singer_turn":1,"created_at":"2026-10-16T20:02:00Z","updated_at":"2026-10-16T20:02:00Z"},
-                        {"id":"req_3","song_title":"Dreams","song_artist":"Fleetwood Mac","singer_name":"Carol","key_change":1,"status":"accepted","rank":2,"round":1,"singer_turn":1,"created_at":"2026-10-16T20:03:00Z","updated_at":"2026-10-16T20:03:00Z"}
-                    ],"current_round":1,"queue_version":10}"#,
-                );
+                let snapshot = serde_json::json!({
+                    "queue_version": 11, "current_round": 1,
+                    "requests": [
+                        {"id":"req_2","song_title":"Africa","song_artist":"Toto","singer_name":"Bob","key_change":0,"status":"accepted","rank":1,"round":1,"singer_turn":1},
+                        {"id":"req_3","song_title":"Dreams","song_artist":"Fleetwood Mac","singer_name":"Carol","key_change":1,"status":"accepted","rank":2,"round":1,"singer_turn":1},
+                        {"id":walkup_cloud_id,"song_title":"Wonderwall","song_artist":"Oasis","singer_name":"Dave","status":"accepted","rank":3,"round":1,"singer_turn":1}
+                    ]
+                });
+                send_resp(&mut stream, 200, Some(11), &snapshot.to_string());
             }
         }
     });
@@ -325,10 +334,18 @@ fn us07_us08_hc07_connected_sync_wifi_blackout_idempotent_replay_and_409_reconci
         }
     ));
 
-    // Reorder hits concurrent 409 (current=10) -> host chooses ApplyLocalOrderAtCurrentVersion
     assert!(matches!(
         drain_outbox_once(&mut store, &client, show.id).unwrap(),
-        DrainOutcome::ConflictRequiresChoice { seq, current_version: 10, .. } if seq == reorder_seq
+        DrainOutcome::Applied {
+            new_queue_version: 10,
+            ..
+        }
+    ));
+
+    // Reorder hits concurrent 409 (current=11) -> host chooses ApplyLocalOrderAtCurrentVersion
+    assert!(matches!(
+        drain_outbox_once(&mut store, &client, show.id).unwrap(),
+        DrainOutcome::ConflictRequiresChoice { seq, current_version: 11, .. } if seq == reorder_seq
     ));
     assert!(matches!(
         resolve_outbox_conflict(
@@ -340,7 +357,7 @@ fn us07_us08_hc07_connected_sync_wifi_blackout_idempotent_replay_and_409_reconci
         )
         .unwrap(),
         DrainOutcome::Applied {
-            new_queue_version: 11,
+            new_queue_version: 12,
             ..
         }
     ));
@@ -350,6 +367,7 @@ fn us07_us08_hc07_connected_sync_wifi_blackout_idempotent_replay_and_409_reconci
     let after = list_active_queue(&store, show.id).unwrap();
     assert_eq!(after[0].singer_name, "Carol");
     assert_eq!(after[1].singer_name, "Bob");
+    assert_eq!(after[2].id, walkup.id);
 
     srv.join().unwrap();
     let patches = recorded_patches.lock().unwrap();

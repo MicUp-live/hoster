@@ -10,7 +10,7 @@ use hoster_core::library::scanner::classify_media_format;
 use hoster_core::library::search::SearchIndex;
 use hoster_core::store::{NewTrack, Store};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::ShellState;
 use crate::cloud::build_client;
@@ -304,34 +304,39 @@ pub async fn restart_cloud_event_cmd(
             show.status,
         )
     };
-    let event = tauri::async_runtime::spawn_blocking(move || {
-        build_client()?
+    let handle = app.clone();
+    let applied = tauri::async_runtime::spawn_blocking(move || {
+        let _sync = crate::cloud::QUEUE_SYNC
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let event = build_client()?
             .restart_event(&event_id, clear_session)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((|| {
+            let event = serde_json::from_value(event).map_err(|e| e.to_string())?;
+            let state = handle.state::<ShellState>();
+            let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            let was_current = hoster_core::queue::recover_session(&store)
+                .map_err(|e| e.to_string())?
+                .active_show
+                .is_some_and(|show| show.id == show_id);
+            hoster_core::queue::sync::apply_connected_restart(
+                &mut store,
+                show_id,
+                &event,
+                &status_at_start,
+                clear_session,
+            )
+            .map_err(|e| e.to_string())?;
+            if clear_session && was_current {
+                let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+                crate::stage_turn::stop(&state, &mut tr, None);
+            }
+            Ok::<(), String>(())
+        })())
     })
     .await
     .map_err(|e| e.to_string())??;
-    let applied = (|| {
-        let event = serde_json::from_value(event).map_err(|e| e.to_string())?;
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let was_current = hoster_core::queue::recover_session(&store)
-            .map_err(|e| e.to_string())?
-            .active_show
-            .is_some_and(|show| show.id == show_id);
-        hoster_core::queue::sync::apply_connected_restart(
-            &mut store,
-            show_id,
-            &event,
-            &status_at_start,
-            clear_session,
-        )
-        .map_err(|e| e.to_string())?;
-        if clear_session && was_current {
-            let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-            crate::stage_turn::stop(&state, &mut tr, None);
-        }
-        Ok::<(), String>(())
-    })();
     if let Err(err) = applied {
         let _ = app.emit_to(
             "booth",

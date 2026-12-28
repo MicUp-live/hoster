@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::client::CreateWalkupPayload;
 use crate::queue::get_queue_item;
 use crate::queue::sync::{
     AnnouncementOutboxPayload, PatchOutboxPayload, ReorderOutboxPayload, STAGE_LOCK_BUFFER_SIZE,
@@ -360,7 +361,8 @@ pub fn connected_add_walkup_after_stage_lock(
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_mutable_connected_show(&tx, show_id)?;
+    let show = require_mutable_connected_show(&tx, show_id)?;
+    let cloud_id = Uuid::new_v4().to_string();
 
     let max_rank: i64 = tx.query_row(
         "SELECT COALESCE(MAX(local_rank), 0) FROM queue_items
@@ -373,8 +375,9 @@ pub fn connected_add_walkup_after_stage_lock(
     tx.execute(
         "INSERT INTO queue_items (
             show_id, singer_name, track_id, song_id, song_title, song_artist,
-            key_change, notes, status, local_rank, round, singer_turn, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'accepted', ?9, 1, 1, ?10, ?10)",
+            key_change, notes, status, local_rank, round, singer_turn, created_at, updated_at,
+            cloud_request_id, is_host_walkup
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'accepted', ?9, 1, 1, ?10, ?10, ?11, 1)",
         params![
             show_id,
             input.singer_name.trim(),
@@ -386,9 +389,32 @@ pub fn connected_add_walkup_after_stage_lock(
             input.notes.trim(),
             target_rank,
             now,
+            cloud_id,
         ],
     )?;
     let id = tx.last_insert_rowid();
+    let payload = serde_json::to_string(&CreateWalkupPayload {
+        request_id: cloud_id.clone(),
+        singer_name: input.singer_name.trim().into(),
+        song_id: input.song_id.trim().into(),
+        song_title: input.song_title.trim().into(),
+        song_artist: input.song_artist.trim().into(),
+        key_change: input.key_change.clamp(-6, 6),
+        expected_queue_version: None,
+    })?;
+    tx.execute(
+        "INSERT INTO sync_outbox (show_id, idempotency_key, op_kind, target_cloud_id,
+                                 expected_queue_version, payload_json, created_at)
+         VALUES (?1, ?2, 'create_walkup', ?3, ?4, ?5, ?6)",
+        params![
+            show_id,
+            Uuid::new_v4().to_string(),
+            cloud_id,
+            show.queue_version,
+            payload,
+            now
+        ],
+    )?;
     tx.commit()?;
     Ok(get_queue_item(store, id)?)
 }

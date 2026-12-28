@@ -98,7 +98,12 @@ pub fn apply_connected_restart(
     if clear_queue {
         tx.execute(
             "UPDATE queue_items SET status = 'archived'
-             WHERE show_id = ?1 AND cloud_request_id IS NULL",
+             WHERE show_id = ?1",
+            params![show_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE show_id = ?1
+             AND op_kind IN ('create_walkup', 'patch_status', 'defer', 'reorder')",
             params![show_id],
         )?;
     }
@@ -350,23 +355,50 @@ fn merge_cloud_requests(
         if pending_cloud_ids.contains(&req.id) {
             continue;
         }
-        let existing: Option<(i64, Option<i64>, String)> = tx
+        struct ExistingRequest {
+            id: i64,
+            track_id: Option<i64>,
+            song_id: String,
+            host_walkup: bool,
+            title: String,
+            artist: String,
+        }
+
+        let existing = tx
             .query_row(
-                "SELECT id, track_id, song_id FROM queue_items WHERE show_id = ?1 AND cloud_request_id = ?2",
+                "SELECT id, track_id, song_id, is_host_walkup, song_title, song_artist
+             FROM queue_items WHERE show_id = ?1 AND cloud_request_id = ?2",
                 params![show_id, req.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok(ExistingRequest {
+                        id: row.get(0)?,
+                        track_id: row.get(1)?,
+                        song_id: row.get(2)?,
+                        host_walkup: row.get(3)?,
+                        title: row.get(4)?,
+                        artist: row.get(5)?,
+                    })
+                },
             )
             .optional()?;
 
         let incoming_song_id = req.song_id.as_deref().unwrap_or("");
-        let resolved_track_id = if let Some((_, Some(local_override), ref prev_sid)) = existing
-            && prev_sid == incoming_song_id
-        {
-            Some(local_override)
-        } else if !incoming_song_id.is_empty() {
-            resolve_preferred_track_id(&tx, incoming_song_id)?
-        } else {
-            None
+        let local_track = existing.as_ref().and_then(|item| {
+            let same_song = if incoming_song_id.is_empty() {
+                (item.host_walkup || item.song_id.is_empty())
+                    && item.title == req.song_title
+                    && item.artist == req.song_artist
+            } else {
+                item.song_id == incoming_song_id
+            };
+            item.track_id.filter(|_| same_song)
+        });
+        let resolved_track_id = match local_track {
+            Some(id) => Some(id),
+            None if !incoming_song_id.is_empty() => {
+                resolve_preferred_track_id(&tx, incoming_song_id)?
+            }
+            None => None,
         };
 
         let notes = req.notes.as_deref().unwrap_or("");
@@ -375,11 +407,13 @@ fn merge_cloud_requests(
         let played_disc = req.played_disc.as_deref().unwrap_or("");
         let played_brand = req.played_brand.as_deref().unwrap_or("");
 
-        if let Some((local_id, _, _)) = existing {
+        if let Some(item) = existing {
             tx.execute(
                 "UPDATE queue_items
                  SET singer_name = ?1, track_id = ?2, song_id = ?3, song_title = ?4,
-                     song_artist = ?5, video_url = ?6, key_change = ?7, notes = ?8,
+                     song_artist = ?5, video_url = ?6,
+                     key_change = CASE WHEN is_host_walkup = 1 THEN key_change ELSE ?7 END,
+                     notes = CASE WHEN is_host_walkup = 1 THEN notes ELSE ?8 END,
                      decline_reason = ?9, played_disc = ?10, played_brand = ?11,
                      status = ?12, local_rank = CASE WHEN ?19 != 0 THEN local_rank ELSE ?13 END,
                      round = ?14, singer_turn = ?15,
@@ -403,7 +437,7 @@ fn merge_cloud_requests(
                     req.singer_turn,
                     now,
                     req.performed_at,
-                    local_id,
+                    item.id,
                     i64::from(has_pending_reorder),
                 ],
             )?;

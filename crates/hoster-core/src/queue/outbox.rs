@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::mixer::{BusState, MixerCommand, MixerHandles};
 use crate::client::{
-    ClientError, MicupClient, ReorderPayload, RequestStatusPatch, validate_http_url,
+    ClientError, CreateWalkupPayload, MicupClient, ReorderPayload, RequestStatusPatch,
+    validate_http_url,
 };
 use crate::queue::sync::{
     AnnouncementOutboxPayload, PatchOutboxPayload, PollSyncOutcome, ReorderOutboxPayload,
@@ -147,7 +148,7 @@ pub fn drain_outbox_once(
         Err(ClientError::QueueVersionConflict {
             expected, current, ..
         }) => handle_version_conflict(store, client, show_id, &event_id, &entry, expected, current),
-        Err(err) if is_terminal_client_error(&err) => {
+        Err(err) if is_terminal_client_error(&entry, &err) => {
             quarantine_outbox_entry(store, show_id, entry.seq, &err.to_string())
         }
         Err(err) => Err(SyncError::Client(err)),
@@ -211,6 +212,14 @@ fn execute_outbox_entry(
     entry: &OutboxEntry,
 ) -> Result<Option<i64>, ClientError> {
     match entry.op_kind.as_str() {
+        "create_walkup" => {
+            let mut payload: CreateWalkupPayload = serde_json::from_str(&entry.payload_json)
+                .map_err(|err| ClientError::Decode(err.to_string()))?;
+            payload.expected_queue_version = Some(entry.expected_queue_version);
+            Ok(client
+                .create_host_walkup(event_id, &payload, &entry.idempotency_key)?
+                .queue_version)
+        }
         "patch_status" => {
             let target = entry.target_cloud_id.as_deref().ok_or_else(|| {
                 ClientError::Decode("patch_status outbox row missing target_cloud_id".to_string())
@@ -317,32 +326,43 @@ fn handle_version_conflict(
         | PollSyncOutcome::Unchanged { queue_version } => queue_version.max(current),
     };
 
-    // 2. Retire already-satisfied single-item status ops idempotently, or perform <= 1 bounded auto-rebase.
-    if entry.op_kind == "patch_status"
-        && let Some(ref cid) = entry.target_cloud_id
-        && let Some(requests) = fetched_requests.as_deref()
-    {
-        let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)?;
-        let cloud_status = requests
-            .iter()
-            .find(|r| r.id == *cid)
-            .map(|r| r.status.as_str());
-        if cloud_status.is_none() {
-            return quarantine_outbox_entry(
-                store,
-                show_id,
-                entry.seq,
-                "Request is absent from the current cloud session",
-            );
+    let can_rebase = match (
+        entry.op_kind.as_str(),
+        entry.target_cloud_id.as_deref(),
+        fetched_requests,
+    ) {
+        ("create_walkup", Some(id), Some(requests)) => {
+            if requests.iter().any(|request| request.id == id) {
+                retire_outbox_entry(store, show_id, entry.seq, false)?;
+                return Ok(DrainOutcome::RetiredIdempotent {
+                    seq: entry.seq,
+                    current_queue_version: authoritative_ver,
+                });
+            }
+            false
         }
-        if cloud_status == Some(p.status.as_str()) {
-            retire_outbox_entry(store, show_id, entry.seq)?;
-            return Ok(DrainOutcome::RetiredIdempotent {
-                seq: entry.seq,
-                current_queue_version: authoritative_ver,
-            });
+        ("patch_status", Some(id), Some(requests)) => {
+            let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)?;
+            let Some(request) = requests.iter().find(|request| request.id == id) else {
+                return quarantine_outbox_entry(
+                    store,
+                    show_id,
+                    entry.seq,
+                    "Request is absent from the current cloud session",
+                );
+            };
+            if request.status == p.status {
+                retire_outbox_entry(store, show_id, entry.seq, false)?;
+                return Ok(DrainOutcome::RetiredIdempotent {
+                    seq: entry.seq,
+                    current_queue_version: authoritative_ver,
+                });
+            }
+            true
         }
-
+        _ => false,
+    };
+    if can_rebase {
         // Bounded auto-rebase (<= 1 retry at authoritative_ver) independent of offline transport attempts.
         let mut rebased = entry.clone();
         rebased.expected_queue_version = authoritative_ver;
@@ -383,7 +403,7 @@ fn handle_version_conflict(
             Err(ClientError::QueueVersionConflict { .. }) => {
                 // Exhausted bounded 1-retry budget; fall through to explicit host choice.
             }
-            Err(err) if is_terminal_client_error(&err) => {
+            Err(err) if is_terminal_client_error(entry, &err) => {
                 return quarantine_outbox_entry(store, show_id, entry.seq, &err.to_string());
             }
             Err(err) => return Err(SyncError::Client(err)),
@@ -419,7 +439,7 @@ pub fn resolve_outbox_conflict(
 ) -> Result<DrainOutcome, SyncError> {
     match choice {
         ConflictChoice::AdoptCloudOrder => {
-            retire_outbox_entry(store, show_id, seq)?;
+            retire_outbox_entry(store, show_id, seq, true)?;
             let ver = match poll_and_merge_cloud_queue(store, client, show_id, true)? {
                 PollSyncOutcome::Merged { queue_version, .. }
                 | PollSyncOutcome::Unchanged { queue_version } => queue_version,
@@ -470,7 +490,15 @@ pub fn finish_external_video_handoff(handles: &mut MixerHandles) -> Result<BusSt
     Ok(handles.clock.state())
 }
 
-fn is_terminal_client_error(err: &ClientError) -> bool {
+fn is_terminal_client_error(entry: &OutboxEntry, err: &ClientError) -> bool {
+    if entry.op_kind == "create_walkup"
+        && matches!(
+            err,
+            ClientError::Http { status: 404, .. } | ClientError::Decode(_)
+        )
+    {
+        return false;
+    }
     match err {
         ClientError::Http { status, .. } => {
             (400..500).contains(status) && *status != 408 && *status != 429
@@ -488,23 +516,45 @@ fn quarantine_outbox_entry(
     seq: i64,
     reason: &str,
 ) -> Result<DrainOutcome, SyncError> {
-    retire_outbox_entry(store, show_id, seq)?;
+    retire_outbox_entry(store, show_id, seq, true)?;
     Ok(DrainOutcome::Quarantined {
         seq,
         reason: reason.to_string(),
     })
 }
 
-fn retire_outbox_entry(store: &mut Store, show_id: i64, seq: i64) -> Result<(), SyncError> {
+fn retire_outbox_entry(
+    store: &mut Store,
+    show_id: i64,
+    seq: i64,
+    discard: bool,
+) -> Result<(), SyncError> {
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let deleted = tx.execute(
-        "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
+    let (operation, target) = tx.query_row(
+        "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2 RETURNING op_kind, target_cloud_id",
         params![seq, show_id],
-    )?;
-    if deleted == 0 {
-        return Err(SyncError::OutboxNotFound(seq));
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    ).optional()?.ok_or(SyncError::OutboxNotFound(seq))?;
+    if discard
+        && operation == "create_walkup"
+        && let Some(target) = target
+    {
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE show_id = ?1 AND target_cloud_id = ?2",
+            params![show_id, target],
+        )?;
+        tx.execute(
+            "UPDATE queue_items SET cloud_request_id = NULL WHERE show_id = ?1 AND cloud_request_id = ?2",
+            params![show_id, target],
+        )?;
+        tx.execute(
+            "UPDATE sync_outbox SET payload_json = json_set(payload_json, '$.order',
+                 json((SELECT json_group_array(value ORDER BY key) FROM json_each(payload_json, '$.order') WHERE value != ?2)))
+             WHERE op_kind = 'reorder' AND show_id = ?1 AND seq > ?3",
+            params![show_id, target, seq],
+        )?;
     }
     tx.execute(
         "UPDATE shows SET queue_snapshot_version = NULL WHERE id = ?1",

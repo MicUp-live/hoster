@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hoster_core::client::{
@@ -25,6 +25,8 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::commands::{build_and_emit_projection, require_booth};
 use crate::{ShellState, keyring};
+
+pub(crate) static QUEUE_SYNC: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncHealthNotice {
@@ -117,6 +119,7 @@ pub fn spawn_sync_loop(
                     fail_streak = 0;
                 }
 
+                let _sync = QUEUE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
                 let active_connected = match recover_session(&bg_store) {
                     Ok(session) => match session.active_show {
                         Some(show) if show.mode == ShowMode::Offline => None,
@@ -403,6 +406,7 @@ pub async fn resolve_queue_conflict_cmd(
         .clone()
         .ok_or_else(|| "persistent SQLite store unavailable for conflict resolution".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _sync = QUEUE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
         let client = build_client()?;
         let mut bg_store = Store::open(&db_path).map_err(|e| e.to_string())?;
         resolve_outbox_conflict(&mut bg_store, &client, show_id, seq, parsed)

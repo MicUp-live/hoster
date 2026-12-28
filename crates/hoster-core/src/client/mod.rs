@@ -175,6 +175,36 @@ impl MicupClient {
         })
     }
 
+    pub fn create_host_walkup(
+        &self,
+        event_id: &str,
+        payload: &CreateWalkupPayload,
+        idempotency_key: &str,
+    ) -> Result<MutationResult<CloudRequest>, ClientError> {
+        let url = format!(
+            "{}/events/{}/requests/walkups",
+            self.base_url,
+            pct_encode(event_id)
+        );
+        let resp = self.send_authed(
+            self.http
+                .post(url)
+                .header("Idempotency-Key", idempotency_key)
+                .json(payload),
+        )?;
+        let queue_version = parse_queue_version_header(&resp);
+        let body: CloudRequest = decode_json_response(resp)?;
+        if body.id != payload.request_id || queue_version.is_none() {
+            return Err(ClientError::Decode(
+                "walk-up response missing request identity or version".into(),
+            ));
+        }
+        Ok(MutationResult {
+            queue_version,
+            body,
+        })
+    }
+
     pub fn reorder_requests(
         &self,
         event_id: &str,

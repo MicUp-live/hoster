@@ -99,6 +99,18 @@ pub struct HostRequestsResponse {
     pub queue_version: i64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateWalkupPayload {
+    pub request_id: String,
+    pub singer_name: String,
+    pub song_title: String,
+    pub song_artist: String,
+    pub song_id: String,
+    pub key_change: i8,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expected_queue_version: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CloudRequest {
     pub id: String,
