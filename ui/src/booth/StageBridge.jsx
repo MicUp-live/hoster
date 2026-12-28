@@ -75,7 +75,7 @@ export function StageBridge({
         <button
           type="button"
           class="btn btn--go bridge-btn"
-          disabled={!activeSinger}
+          disabled={scene !== 'performance'}
           onClick={() => onAction('complete_and_next')}
         >
           Finish Turn ✓

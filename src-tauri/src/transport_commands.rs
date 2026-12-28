@@ -5,24 +5,16 @@ use hoster_core::audio::mixer::{MixerCommand, MixerConfig, OutputRouting};
 use hoster_core::audio::output::{AudioDeviceInfo, list_output_devices};
 use hoster_core::client::SecretToken;
 use hoster_core::profile::BoothAction;
-use hoster_core::queue::connected_ops::{
-    connected_call_up_next, connected_complete_item, connected_defer_item,
-};
+use hoster_core::queue::connected_ops::connected_defer_item;
 use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode};
 use hoster_core::queue::{
-    call_to_stage, complete_item, defer_three, edit_queue_item, list_active_queue, recover_session,
-    stop_stage_item,
+    defer_three, edit_queue_item, list_active_queue, recover_session, stop_stage_item,
 };
 use hoster_core::stage::{StageProjection, StageScene};
-use hoster_core::store::Store;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State, WebviewWindow};
 
-use crate::commands::{
-    TransportState, build_and_emit_projection, build_projection, find_track_for_item,
-    require_booth, resolve_played_disc_brand,
-};
-use crate::playback::StageTrackLoad;
+use crate::commands::{TransportState, build_and_emit_projection, build_projection, require_booth};
 use crate::preview_commands::sync_transport_to_item;
 use crate::{ShellState, keyring, monitors};
 
@@ -60,7 +52,7 @@ pub fn toggle_stage_capture_window_cmd(
     open: bool,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    monitors::set_stage_capture_window(&app, open);
+    monitors::set_stage_capture_window(&app, open).map_err(|e| e.to_string())?;
     if open {
         let _ = build_and_emit_projection(&app, &state);
     }
@@ -178,30 +170,6 @@ fn parse_multiplex(mode: &str) -> MultiplexMode {
         "right_mono" => MultiplexMode::RightMono,
         _ => MultiplexMode::Stereo,
     }
-}
-
-fn start_stage_audio_for_item(
-    state: &ShellState,
-    store: &Store,
-    item: &QueueItem,
-    tr: &mut TransportState,
-) -> bool {
-    sync_transport_to_item(tr, Some(item));
-    let Some(track) = find_track_for_item(store, item) else {
-        return false;
-    };
-    state.playback.load_and_play_stage(StageTrackLoad {
-        track_id: Some(track.id),
-        path: PathBuf::from(&track.file_path),
-        format: track.format,
-        semitones: item.key_change,
-        tempo_ratio: item.tempo_ratio,
-        multiplex: parse_multiplex(&item.multiplex_mode),
-        cached_lufs: track.integrated_lufs,
-        cached_lead_in_ms: track.lead_in_ms.map(|v| v.max(0) as u64),
-        cached_tail_out_ms: track.tail_out_ms.map(|v| v.max(0) as u64),
-    });
-    true
 }
 
 #[tauri::command]
@@ -413,72 +381,29 @@ pub fn dispatch_booth_action_cmd(
         });
 
         match action {
-            BoothAction::TogglePlayPause => {
-                if let Some((_, first)) = active_head {
-                    if tr.scene != StageScene::Performance {
-                        if start_stage_audio_for_item(&state, &store, &first, &mut tr) {
-                            tr.scene = StageScene::Performance;
-                            tr.is_playing = true;
-                        }
+            BoothAction::TogglePlayPause | BoothAction::CallOrStartSinger => {
+                if tr.scene == StageScene::Performance {
+                    tr.is_playing = !tr.is_playing;
+                    state.playback.set_stage_paused(!tr.is_playing);
+                } else if let Some((show, first)) = active_head {
+                    if action == BoothAction::CallOrStartSinger && tr.scene == StageScene::Idle {
+                        let called = crate::stage_turn::call_singer(&mut store, &show, &first)?;
+                        tr.scene = StageScene::CallToStage;
+                        tr.is_playing = false;
+                        sync_transport_to_item(&mut tr, Some(&called));
+                        state.playback.send_mixer_cmd(MixerCommand::CallToStage);
                     } else {
-                        tr.is_playing = !tr.is_playing;
-                        state.playback.set_stage_paused(!tr.is_playing);
-                    }
-                }
-            }
-            BoothAction::CallOrStartSinger => {
-                if let Some((show, first)) = active_head {
-                    match tr.scene {
-                        StageScene::Idle => {
-                            if show.mode == ShowMode::Connected {
-                                let _ = connected_call_up_next(&mut store, show.id, first.id);
-                            } else {
-                                let _ = call_to_stage(&mut store, show.id, first.id);
-                            }
-                            tr.scene = StageScene::CallToStage;
-                            tr.is_playing = false;
-                            sync_transport_to_item(&mut tr, Some(&first));
-                            state.playback.send_mixer_cmd(MixerCommand::CallToStage);
-                        }
-                        StageScene::CallToStage => {
-                            if first.status != "up_next" {
-                                if show.mode == ShowMode::Connected {
-                                    let _ = connected_call_up_next(&mut store, show.id, first.id);
-                                } else {
-                                    let _ = call_to_stage(&mut store, show.id, first.id);
-                                }
-                            }
-                            if start_stage_audio_for_item(&state, &store, &first, &mut tr) {
-                                tr.scene = StageScene::Performance;
-                                tr.is_playing = true;
-                            }
-                        }
-                        StageScene::Performance => {
-                            tr.is_playing = !tr.is_playing;
-                            state.playback.set_stage_paused(!tr.is_playing);
-                        }
+                        let multiplex = parse_multiplex(&first.multiplex_mode);
+                        crate::stage_turn::start_local(
+                            &state, &mut store, &show, &first, &mut tr, multiplex,
+                        )?;
                     }
                 }
             }
             BoothAction::CompleteAndNext => {
-                if let Some((show, first)) = active_head {
-                    let (disc, brand) = resolve_played_disc_brand(&store, &first, "", "");
-                    if show.mode == ShowMode::Connected {
-                        let _ =
-                            connected_complete_item(&mut store, show.id, first.id, &disc, &brand);
-                    } else {
-                        let _ = complete_item(&store, show.id, first.id, &disc, &brand);
-                    }
-                    let next_head = list_active_queue(&store, show.id)
-                        .ok()
-                        .and_then(|q| q.into_iter().next());
-                    sync_transport_to_item(&mut tr, next_head.as_ref());
-                } else {
-                    sync_transport_to_item(&mut tr, None);
+                if crate::stage_turn::finish(&state, &mut store, &mut tr, None, None)? {
+                    state.playback.stop_stage();
                 }
-                state.playback.stop_stage();
-                tr.scene = StageScene::Idle;
-                tr.is_playing = false;
             }
             BoothAction::DeferSingerThree => {
                 if let Some((show, first)) = active_head {

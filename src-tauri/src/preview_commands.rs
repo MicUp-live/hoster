@@ -318,32 +318,22 @@ pub fn stop_stage_cmd(
     state: State<'_, ShellState>,
 ) -> Result<TransportState, String> {
     require_booth(&window)?;
-    let next_head = {
+    let tr = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(recovered) = recover_session(&store)
-            && let Some(show) = recovered.active_show
-            && let Ok(queue) = list_active_queue(&store, show.id)
-        {
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let recovered = recover_session(&store).map_err(|e| e.to_string())?;
+        let next = if let Some(show) = recovered.active_show {
             if show.mode == ShowMode::Offline
-                && let Some(head) = queue.first()
+                && let Some(head) = recovered.active_queue.first()
                 && head.status == "up_next"
             {
-                let _ = stop_stage_item(&store, show.id, head.id);
+                stop_stage_item(&store, show.id, head.id).map_err(|e| e.to_string())?;
             }
-            list_active_queue(&store, show.id)
-                .ok()
-                .and_then(|q| q.into_iter().next())
+            list_active_queue(&store, show.id).map_err(|e| e.to_string())?
         } else {
-            None
-        }
-    };
-    state.playback.stop_stage();
-    let tr = {
-        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
-        sync_transport_to_item(&mut tr, next_head.as_ref());
+            Vec::new()
+        };
+        crate::stage_turn::stop(&state, &mut tr, next.first());
         tr.clone()
     };
     let _ = build_and_emit_projection(&app, &state);
@@ -374,12 +364,13 @@ pub fn assign_stage_monitor(
             let _ = store.set_setting("preferred_stage_monitor", &json);
         }
     }
-    let mut mgr = state
+    let status = state
         .display_manager
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let status = mgr.assign_monitor(monitor_id, &available).clone();
-    monitors::apply_stage_window_binding(&app, &mgr);
+        .unwrap_or_else(|e| e.into_inner())
+        .assign_monitor(monitor_id, &available)
+        .clone();
+    monitors::set_stage_capture_window(&app, false).map_err(|e| e.to_string())?;
     let _ = app.emit_to("booth", "stage:display-status", &status);
     Ok(status)
 }
@@ -396,13 +387,13 @@ pub fn clear_stage_monitor_cmd(
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let _ = store.delete_setting("preferred_stage_monitor");
     }
-    let mut mgr = state
+    let status = state
         .display_manager
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    mgr.assign_monitor(String::new(), &available);
-    monitors::apply_stage_window_binding(&app, &mgr);
-    let status = mgr.status().clone();
+        .unwrap_or_else(|e| e.into_inner())
+        .assign_monitor(String::new(), &available)
+        .clone();
+    monitors::set_stage_capture_window(&app, false).map_err(|e| e.to_string())?;
     let _ = app.emit_to("booth", "stage:display-status", &status);
     Ok(status)
 }

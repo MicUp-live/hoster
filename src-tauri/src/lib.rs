@@ -10,6 +10,7 @@ pub mod playback_stage;
 pub mod playback_vibe;
 pub mod preview_commands;
 pub mod protocol;
+mod stage_turn;
 pub mod transport_commands;
 
 use std::path::PathBuf;
@@ -33,6 +34,7 @@ pub struct ShellState {
     pub search_index: Mutex<SearchIndex>,
     pub media_registry: Arc<StageMediaRegistry>,
     pub display_manager: Mutex<StageDisplayManager>,
+    pub stage_capture_open: AtomicBool,
     pub transport: Mutex<TransportState>,
     pub playback: PlaybackRuntime,
     pub dispatcher: Arc<BoothActionDispatcher>,
@@ -160,6 +162,7 @@ pub fn run() {
                 search_index: Mutex::new(search_index),
                 media_registry,
                 display_manager: Mutex::new(display_mgr),
+                stage_capture_open: AtomicBool::new(false),
                 transport: Mutex::new(initial_transport),
                 playback,
                 dispatcher,
@@ -170,18 +173,21 @@ pub fn run() {
 
             let handle = app.handle().clone();
             if let Some(stage_win) = app.get_webview_window("stage") {
-                let stage_ref = stage_win.clone();
                 let booth_emit = app.handle().clone();
                 stage_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = stage_ref.set_fullscreen(false);
-                        let _ = stage_ref.set_cursor_visible(true);
-                        let _ = stage_ref.hide();
-                        let _ = booth_emit.emit_to("booth", "stage:window-visibility", false);
+                        if booth_emit
+                            .state::<ShellState>()
+                            .stage_capture_open
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            let _ = monitors::set_stage_capture_window(&booth_emit, false);
+                        }
                     }
                 });
             }
+            monitors::reconcile_and_sync(&handle, true);
             monitors::spawn_hotplug_watcher(handle.clone());
             cloud::spawn_sync_loop(handle, db_path, sync_auth_reset, sync_shutdown_setup);
             Ok(())
@@ -216,7 +222,6 @@ pub fn run() {
             commands::update_announcement_cmd,
             commands::add_walkup_cmd,
             commands::call_to_stage_cmd,
-            commands::complete_item_cmd,
             commands::defer_three_cmd,
             commands::reorder_queue_cmd,
             commands::remove_queue_item_cmd,

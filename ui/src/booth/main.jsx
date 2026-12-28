@@ -154,7 +154,6 @@ export function BoothApp() {
         if (msg) reportError(msg)
         refresh().catch(reportError)
       },
-      onPlaybackEof: () => runIpc(() => handleActionRef.current?.('complete_and_next')),
       onSnapshotUpdated: () => refresh().catch(reportError),
       onConflict: (c) => setSnapshot((prev) => ({ ...prev, active_conflict: c })),
       onScanProgress: (p) => setScanProgress(p.phase === 'done' ? null : p),
@@ -342,10 +341,6 @@ export function BoothApp() {
         }}
         onSelectMonitor={(monitorId) =>
           runIpc(async () => {
-            if (stageWindowOpen) {
-              setStageWindowOpen(false)
-              await invokeTauri('toggle_stage_capture_window_cmd', { open: false })
-            }
             if (!monitorId) {
               await invokeTauri('clear_stage_monitor_cmd')
             } else {

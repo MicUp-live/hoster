@@ -28,7 +28,6 @@ export function subscribeBoothEvents(handlers) {
     webview.listen('preview:tick', (e) => e?.payload && handlers.onPreviewTick(e.payload)),
     webview.listen('playback:tick', (e) => e?.payload && handlers.onPlaybackTick(e.payload)),
     webview.listen('playback:error', (e) => handlers.onPlaybackError(e?.payload)),
-    webview.listen('playback:eof', () => handlers.onPlaybackEof()),
     webview.listen('booth:snapshot-updated', () => handlers.onSnapshotUpdated()),
     webview.listen('booth:conflict', (e) => e?.payload && handlers.onConflict(e.payload)),
     webview.listen('library:scan-progress', (e) => e?.payload && handlers.onScanProgress(e.payload)),

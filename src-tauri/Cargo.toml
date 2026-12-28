@@ -18,6 +18,9 @@ serde_json.workspace = true
 tauri = { version = "2", features = [] }
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
 [features]
 # Embeds `ui/dist` into the standalone binary instead of connecting to Vite `devUrl`.
 custom-protocol = ["tauri/custom-protocol"]

@@ -1,22 +1,18 @@
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use hoster_core::stage::{DisplayStatus, MonitorDescriptor, StageDisplayManager};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+use hoster_core::stage::{DisplayStatus, MonitorDescriptor};
+use tauri::{AppHandle, Emitter, Manager, PhysicalSize};
 
 use crate::ShellState;
 
 /// Enumerates connected OS displays into portable `MonitorDescriptor`s.
 pub fn enumerate_monitors(app: &AppHandle) -> Vec<MonitorDescriptor> {
-    let primary_name = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .and_then(|m| m.name().cloned());
-
+    let primary = app.primary_monitor().ok().flatten();
     let Ok(monitors) = app.available_monitors() else {
         return Vec::new();
     };
-    monitors
+    let mut result: Vec<_> = monitors
         .into_iter()
         .enumerate()
         .map(|(idx, m)| {
@@ -26,9 +22,6 @@ pub fn enumerate_monitors(app: &AppHandle) -> Vec<MonitorDescriptor> {
                 .unwrap_or_else(|| format!("Display {}", idx + 1));
             let pos = m.position();
             let size = m.size();
-            let is_primary = primary_name
-                .as_deref()
-                .map_or(idx == 0, |primary| primary == name.as_str());
             MonitorDescriptor {
                 id: format!("{name}:{}x{}", size.width, size.height),
                 name,
@@ -36,84 +29,216 @@ pub fn enumerate_monitors(app: &AppHandle) -> Vec<MonitorDescriptor> {
                 height: size.height,
                 x: pos.x,
                 y: pos.y,
-                is_primary,
+                is_primary: primary
+                    .as_ref()
+                    .map_or(idx == 0, |p| p.position() == pos && p.size() == size),
             }
         })
-        .collect()
+        .collect();
+    let mut counts = std::collections::HashMap::new();
+    for monitor in &result {
+        *counts.entry(monitor.id.clone()).or_insert(0) += 1;
+    }
+    for monitor in &mut result {
+        if counts[&monitor.id] > 1 {
+            monitor.id = format!("{}@{},{}", monitor.id, monitor.x, monitor.y);
+        }
+    }
+    result
 }
 
-/// Applies `StageDisplayManager`'s status to the `stage` WebView as a normal,
-/// movable, decorated OS window (never auto-forcing fullscreen). Users drag it
-/// to any display and press `F11` or double-click to enter/exit fullscreen.
-pub fn apply_stage_window_binding(app: &AppHandle, manager: &StageDisplayManager) {
+pub fn apply_stage_window_binding(app: &AppHandle, status: &DisplayStatus) -> tauri::Result<()> {
     let Some(win) = app.get_webview_window("stage") else {
-        return;
+        return Ok(());
     };
-    match manager.status() {
-        DisplayStatus::Attached { monitor } => {
-            if !win.is_fullscreen().unwrap_or(false) {
-                let _ = win.set_decorations(true);
-                let _ = win.set_cursor_visible(true);
-                let _ = win.show();
-                let _ = win.set_position(PhysicalPosition::new(monitor.x + 40, monitor.y + 40));
-            }
+    win.hide()?;
+    if let DisplayStatus::Attached { monitor } = status {
+        win.set_decorations(false)?;
+        let available = enumerate_monitors(app);
+        let matching = available
+            .iter()
+            .filter(|candidate| candidate.id == monitor.id)
+            .count();
+        if matching != 1 {
+            return Err(tauri::Error::AssetNotFound(
+                "stage display is unavailable or ambiguous".into(),
+            ));
         }
-        DisplayStatus::Detached { .. } => {
-            let _ = win.set_fullscreen(false);
-            let _ = win.set_decorations(true);
-            let _ = win.set_cursor_visible(true);
-            let _ = win.hide();
+        set_output_fullscreen(&win, monitor, &available)?;
+        win.show()?;
+        win.set_cursor_visible(false)?;
+    } else {
+        set_capture_fullscreen(&win, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_output_fullscreen(
+    win: &tauri::WebviewWindow,
+    monitor: &MonitorDescriptor,
+    available: &[MonitorDescriptor],
+) -> tauri::Result<()> {
+    use gtk::prelude::*;
+    let window = win.gtk_window()?;
+    let screen = WidgetExt::screen(&window)
+        .ok_or_else(|| tauri::Error::AssetNotFound("stage display screen".into()))?;
+    let index = available
+        .iter()
+        .position(|m| m.id == monitor.id)
+        .ok_or_else(|| tauri::Error::AssetNotFound("stage display monitor".into()))?;
+    window.fullscreen_on_monitor(&screen, index as i32);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_output_fullscreen(
+    win: &tauri::WebviewWindow,
+    monitor: &MonitorDescriptor,
+    available: &[MonitorDescriptor],
+) -> tauri::Result<()> {
+    let x = f64::from(monitor.x);
+    let y = f64::from(monitor.y);
+    let w = f64::from(monitor.width);
+    let h = f64::from(monitor.height);
+    for (px, py) in [
+        (x + w / 2.0, y + h / 2.0),
+        (x + 0.5, y + 0.5),
+        (x + w - 0.5, y + 0.5),
+        (x + 0.5, y + h - 0.5),
+        (x + w - 0.5, y + h - 0.5),
+    ] {
+        if !available.iter().any(|other| {
+            other.id != monitor.id
+                && px >= f64::from(other.x)
+                && px < f64::from(other.x) + f64::from(other.width)
+                && py >= f64::from(other.y)
+                && py < f64::from(other.y) + f64::from(other.height)
+        }) {
+            return win.set_fullscreen_on_monitor(tauri::PhysicalPosition::new(px, py));
+        }
+    }
+    Err(tauri::Error::AssetNotFound(
+        "stage display position is ambiguous".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn native_fullscreen(win: &tauri::WebviewWindow) -> bool {
+    use gtk::prelude::*;
+    win.gtk_window()
+        .ok()
+        .and_then(|window| window.window())
+        .is_some_and(|window| window.state().contains(gtk::gdk::WindowState::FULLSCREEN))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn native_fullscreen(win: &tauri::WebviewWindow) -> bool {
+    win.is_fullscreen().unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn set_capture_fullscreen(win: &tauri::WebviewWindow, fullscreen: bool) -> tauri::Result<()> {
+    use gtk::prelude::*;
+    let window = win.gtk_window()?;
+    if fullscreen {
+        window.fullscreen();
+    } else {
+        window.unfullscreen();
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_capture_fullscreen(win: &tauri::WebviewWindow, fullscreen: bool) -> tauri::Result<()> {
+    win.set_fullscreen(fullscreen)
+}
+
+fn native_binding_matches(app: &AppHandle, status: &DisplayStatus) -> bool {
+    let Some(win) = app.get_webview_window("stage") else {
+        return false;
+    };
+    match status {
+        DisplayStatus::Detached { .. } => !win.is_visible().unwrap_or(false),
+        DisplayStatus::Attached { monitor } => {
+            win.is_visible().unwrap_or(false)
+                && native_fullscreen(&win)
+                && win.current_monitor().ok().flatten().is_some_and(|current| {
+                    current.position().x == monitor.x
+                        && current.position().y == monitor.y
+                        && current.size().width == monitor.width
+                        && current.size().height == monitor.height
+                })
         }
     }
 }
 
 /// Toggles fullscreen on the Stage window on whichever monitor it currently occupies (`F11` / double-click).
 pub fn toggle_stage_fullscreen(app: &AppHandle) {
+    if !app
+        .state::<ShellState>()
+        .stage_capture_open
+        .load(Ordering::Relaxed)
+    {
+        return;
+    }
     let Some(win) = app.get_webview_window("stage") else {
         return;
     };
-    let is_fs = win.is_fullscreen().unwrap_or(false);
+    let is_fs = native_fullscreen(&win);
     if is_fs {
-        let _ = win.set_fullscreen(false);
-        let _ = win.set_decorations(true);
-        let _ = win.set_cursor_visible(true);
+        let _ = set_capture_fullscreen(&win, false);
+        let _ = win.set_decorations(false);
+        let _ = win.set_cursor_visible(false);
     } else {
         let _ = win.set_cursor_visible(false);
-        let _ = win.set_fullscreen(true);
+        let _ = set_capture_fullscreen(&win, true);
     }
 }
 
 /// Exits fullscreen on the Stage window (`Escape` key), returning it to a normal movable window.
 pub fn escape_stage_window(app: &AppHandle) {
+    if !app
+        .state::<ShellState>()
+        .stage_capture_open
+        .load(Ordering::Relaxed)
+    {
+        return;
+    }
     let Some(win) = app.get_webview_window("stage") else {
         return;
     };
-    if win.is_fullscreen().unwrap_or(false) {
-        let _ = win.set_fullscreen(false);
-        let _ = win.set_decorations(true);
-        let _ = win.set_cursor_visible(true);
+    if native_fullscreen(&win) {
+        let _ = set_capture_fullscreen(&win, false);
+        let _ = win.set_decorations(false);
+        let _ = win.set_cursor_visible(false);
     }
 }
 
-/// Shows or hides the Stage window as a normal movable window (1280x720).
-pub fn set_stage_capture_window(app: &AppHandle, open: bool) {
+pub fn set_stage_capture_window(app: &AppHandle, open: bool) -> tauri::Result<()> {
     let Some(win) = app.get_webview_window("stage") else {
-        return;
+        return Ok(());
     };
+    let state = app.state::<ShellState>();
     if open {
-        let _ = win.set_fullscreen(false);
-        let _ = win.set_decorations(true);
-        let _ = win.set_cursor_visible(true);
-        let _ = win.set_size(PhysicalSize::new(1280, 720));
-        let _ = win.show();
-        let _ = win.set_focus();
+        win.hide()?;
+        set_capture_fullscreen(&win, false)?;
+        win.set_decorations(false)?;
+        win.set_cursor_visible(false)?;
+        win.set_size(PhysicalSize::new(1280, 720))?;
+        win.show()?;
+        win.set_focus()?;
     } else {
-        let _ = win.set_fullscreen(false);
-        let _ = win.set_decorations(true);
-        let _ = win.set_cursor_visible(true);
-        let _ = win.hide();
+        let status = state
+            .display_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
+            .clone();
+        apply_stage_window_binding(app, &status)?;
     }
-    let _ = app.emit_to("booth", "stage:window-visibility", open);
+    state.stage_capture_open.store(open, Ordering::Relaxed);
+    app.emit_to("booth", "stage:window-visibility", open)
 }
 
 /// Reconciles monitors once, updates the stage window, and emits status to the booth window if changed.
@@ -128,25 +253,42 @@ pub fn reconcile_and_sync(app: &AppHandle, emit_always: bool) {
         let prev = mgr.status().clone();
         let next = mgr.reconcile_monitors(&available).clone();
         let changed = prev != next;
-        if changed || emit_always {
-            apply_stage_window_binding(app, &mgr);
-        }
         (changed, next)
     };
+    if !state.stage_capture_open.load(Ordering::Relaxed)
+        && (changed || emit_always || !native_binding_matches(app, &status))
+        && let Err(err) = apply_stage_window_binding(app, &status)
+        && (changed || emit_always)
+    {
+        let _ = app.emit_to("booth", "playback:error", format!("Stage display: {err}"));
+    }
     if changed || emit_always {
         let _ = app.emit_to("booth", "stage:display-status", status);
     }
 }
 
-/// Background HDMI hot-plug watcher (off the audio thread, 1.5s cadence).
-/// Survives unplug/replug mid-song without touching playback (US05, HC04).
 pub fn spawn_hotplug_watcher(app: AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let attached = app.clone();
+            display.connect_monitor_added(move |_, _| reconcile_and_sync(&attached, false));
+            let detached = app.clone();
+            display.connect_monitor_removed(move |_, _| reconcile_and_sync(&detached, false));
+        }
+    }
     std::thread::Builder::new()
         .name("stage-monitor-watch".to_string())
         .spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_millis(1500));
-                reconcile_and_sync(&app, false);
+                std::thread::sleep(Duration::from_millis(250));
+                let handle = app.clone();
+                if app
+                    .run_on_main_thread(move || reconcile_and_sync(&handle, false))
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .ok();

@@ -203,3 +203,43 @@ fn w15_preview_pfl_isolation_talkover_ducking_and_stage_gain_contract() {
         "Preview must never bleed over ExternalStageActive on unified stereo"
     );
 }
+
+#[test]
+fn hc07_completion_uses_the_loaded_turn_and_rendition_after_queue_edits() {
+    use hoster_core::queue::get_queue_item;
+    use hoster_core::stage::StagePerformance;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let show = create_offline_show(&store, "Show", "Room").unwrap();
+    let mut add = |singer: &str| {
+        add_walkup(
+            &mut store,
+            show.id,
+            WalkupInput {
+                singer_name: singer.into(),
+                song_title: "Test song".into(),
+                song_artist: String::new(),
+                song_id: String::new(),
+                notes: String::new(),
+                track_id: None,
+                key_change: 0,
+            },
+        )
+        .unwrap()
+    };
+    let first = add("First");
+    let second = add("Second");
+
+    call_to_stage(&mut store, show.id, first.id).unwrap();
+    let played = StagePerformance::new(show.id, first.id, "DISC-01".into(), "Played Brand".into());
+    call_to_stage(&mut store, show.id, second.id).unwrap();
+    played.complete(&mut store).unwrap();
+    assert!(played.complete(&mut store).is_err());
+
+    let history = list_history(&store, show.id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, first.id);
+    assert_eq!(history[0].played_disc, "DISC-01");
+    assert_eq!(history[0].played_brand, "Played Brand");
+    assert_eq!(get_queue_item(&store, second.id).unwrap().status, "up_next");
+}

@@ -2189,6 +2189,7 @@ dependencies = [
 name = "micup-hoster"
 version = "0.1.0"
 dependencies = [
+ "gtk",
  "hoster-core",
  "keyring",
  "rtrb",

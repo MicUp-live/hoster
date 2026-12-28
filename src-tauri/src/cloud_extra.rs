@@ -212,13 +212,8 @@ pub fn detach_show_cmd(
         if changed == 0 {
             return Err("show not found or already ended".to_string());
         }
-    }
-    state.playback.stop_stage();
-    {
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = hoster_core::stage::StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
+        crate::stage_turn::stop(&state, &mut tr, None);
     }
     let _ = build_and_emit_projection(&app, &state);
     let _ = app.emit_to("booth", "booth:snapshot-updated", ());
@@ -333,10 +328,7 @@ pub async fn restart_cloud_event_cmd(
         .map_err(|e| e.to_string())?;
         if clear_session && was_current {
             let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-            state.playback.stop_stage();
-            tr.scene = hoster_core::stage::StageScene::Idle;
-            tr.is_playing = false;
-            tr.vibe_playing = true;
+            crate::stage_turn::stop(&state, &mut tr, None);
         }
         Ok::<(), String>(())
     })();
@@ -532,11 +524,12 @@ pub fn decline_queue_item_cmd(
     decline_reason: Option<String>,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    let (was_on_stage, next_head) = {
+    {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
         let item =
             hoster_core::queue::get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
-        let was_on_stage = item.status == "up_next";
+        let was_on_stage = crate::stage_turn::is_on_stage(&state, &tr, &item);
         let show = hoster_core::queue::get_show(&store, show_id).map_err(|e| e.to_string())?;
         if show.mode == hoster_core::queue::ShowMode::Connected {
             hoster_core::queue::connected_ops::connected_triage_request(
@@ -555,18 +548,11 @@ pub fn decline_queue_item_cmd(
             )
             .map_err(|e| e.to_string())?;
         }
-        let next_head = hoster_core::queue::list_active_queue(&store, show_id)
-            .ok()
-            .and_then(|q| q.into_iter().next());
-        (was_on_stage, next_head)
-    };
-    if was_on_stage {
-        state.playback.stop_stage();
-        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = hoster_core::stage::StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
-        crate::preview_commands::sync_transport_to_item(&mut tr, next_head.as_ref());
+        if was_on_stage {
+            let queue = hoster_core::queue::list_active_queue(&store, show.id)
+                .map_err(|e| e.to_string())?;
+            crate::stage_turn::stop(&state, &mut tr, queue.first());
+        }
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(())

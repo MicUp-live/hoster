@@ -4,9 +4,13 @@ use std::sync::RwLock;
 use qrcode::QrCode;
 use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
+use crate::queue::sync::{SyncError, connected_complete_item};
 use crate::queue::types::{QueueItem, ShowMode, ShowRecord};
+use crate::queue::{complete_item, get_show};
+use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -270,5 +274,43 @@ impl StageDisplayManager {
             };
         }
         &self.status
+    }
+}
+
+pub struct StagePerformance {
+    pub id: u64,
+    pub show_id: i64,
+    pub item_id: i64,
+    disc: String,
+    brand: String,
+    pub is_external: bool,
+}
+
+impl StagePerformance {
+    pub fn new(show_id: i64, item_id: i64, disc: String, brand: String) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            show_id,
+            item_id,
+            disc,
+            brand,
+            is_external: false,
+        }
+    }
+
+    pub fn external(show_id: i64, item_id: i64) -> Self {
+        let mut turn = Self::new(show_id, item_id, String::new(), String::new());
+        turn.is_external = true;
+        turn
+    }
+
+    pub fn complete(&self, store: &mut Store) -> Result<(), SyncError> {
+        if get_show(store, self.show_id)?.mode == ShowMode::Connected {
+            connected_complete_item(store, self.show_id, self.item_id, &self.disc, &self.brand)?;
+        } else {
+            complete_item(store, self.show_id, self.item_id, &self.disc, &self.brand)?;
+        }
+        Ok(())
     }
 }

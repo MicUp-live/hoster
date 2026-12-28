@@ -9,7 +9,7 @@ use hoster_core::audio::mixer::{
     AudioClock, MixerCommand, MixerConfig, MixerHandles, OutputRouting,
 };
 use hoster_core::audio::output::AudioOutputStream;
-use hoster_core::stage::{StageMediaRegistry, StageVisualMode};
+use hoster_core::stage::{StageMediaRegistry, StagePerformance, StageVisualMode};
 use rtrb::Producer;
 use tauri::{AppHandle, Emitter};
 
@@ -98,6 +98,7 @@ pub struct PlaybackRuntime {
     cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
     audio_reconfig_tx: Mutex<Option<mpsc::Sender<AudioReconfigReq>>>,
     stage_ctrl: mpsc::Sender<StageWorkerMsg>,
+    pub(crate) stage_performance: Mutex<Option<StagePerformance>>,
     vibe_ctrl: mpsc::Sender<VibeWorkerMsg>,
     preview_ctrl: mpsc::Sender<PreviewWorkerMsg>,
     preview_state: Arc<Mutex<PreviewStateDto>>,
@@ -346,6 +347,7 @@ impl PlaybackRuntime {
             cmd_tx,
             audio_reconfig_tx: Mutex::new(Some(reconfig_tx)),
             stage_ctrl,
+            stage_performance: Mutex::new(None),
             vibe_ctrl,
             preview_ctrl,
             preview_state,
@@ -396,8 +398,10 @@ impl PlaybackRuntime {
         }
     }
 
-    pub fn load_and_play_stage(&self, load: StageTrackLoad) {
-        let _ = self.stage_ctrl.send(StageWorkerMsg::LoadAndPlay(load));
+    pub fn load_and_play_stage(&self, load: StageTrackLoad) -> Result<(), String> {
+        self.stage_ctrl
+            .send(StageWorkerMsg::LoadAndPlay(load))
+            .map_err(|_| "stage audio worker stopped".to_string())
     }
 
     pub fn set_stage_paused(&self, paused: bool) {
@@ -424,6 +428,11 @@ impl PlaybackRuntime {
     }
 
     pub fn stop_stage(&self) {
+        let mut current = self
+            .stage_performance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *current = None;
         let _ = self.stage_ctrl.send(StageWorkerMsg::Stop);
     }
 
@@ -526,10 +535,6 @@ impl PlaybackRuntime {
 
     pub fn start_external_stage(&self) {
         let _ = self.stage_ctrl.send(StageWorkerMsg::StartExternalStage);
-    }
-
-    pub fn finish_external_stage(&self) {
-        self.send_mixer_cmd(MixerCommand::FinishExternalStage);
     }
 
     pub fn audio_pts_ms(&self) -> u64 {

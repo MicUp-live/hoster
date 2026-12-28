@@ -1,16 +1,15 @@
 use hoster_core::audio::mixer::MixerCommand;
 use hoster_core::profile::CustomizationProfile;
 use hoster_core::queue::connected_ops::{
-    connected_add_walkup_after_stage_lock, connected_call_up_next, connected_cancel_item,
-    connected_complete_item, connected_defer_item, connected_enqueue_announcement,
-    connected_enqueue_show_status, connected_reorder_active,
+    connected_add_walkup_after_stage_lock, connected_cancel_item, connected_defer_item,
+    connected_enqueue_announcement, connected_enqueue_show_status, connected_reorder_active,
 };
 use hoster_core::queue::outbox::list_outbox;
 use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode, ShowRecord, WalkupInput};
 use hoster_core::queue::{
-    add_walkup, call_to_stage, complete_item, create_offline_show, defer_three, edit_queue_item,
-    get_queue_item, get_show, list_active_queue, recover_session, remove_queue_item,
-    reorder_active_queue, requeue_from_history, set_show_status, update_show_announcement,
+    add_walkup, create_offline_show, defer_three, edit_queue_item, get_queue_item, get_show,
+    list_active_queue, recover_session, remove_queue_item, reorder_active_queue,
+    requeue_from_history, set_show_status, update_show_announcement,
 };
 use hoster_core::stage::{DisplayStatus, StageProjection, StageScene};
 use hoster_core::store::{LibraryRoot, Store, TrackRecord};
@@ -62,28 +61,6 @@ pub fn find_track_for_item(store: &Store, item: &QueueItem) -> Option<TrackRecor
         return store.get_available_track_by_song_id(&item.song_id).ok()?;
     }
     None
-}
-
-pub fn resolve_played_disc_brand(
-    store: &Store,
-    item: &QueueItem,
-    explicit_disc: &str,
-    explicit_brand: &str,
-) -> (String, String) {
-    let mut disc = explicit_disc.trim().to_string();
-    let mut brand = explicit_brand.trim().to_string();
-    if !disc.is_empty() && !brand.is_empty() {
-        return (disc, brand);
-    }
-    if let Some(track) = find_track_for_item(store, item) {
-        if disc.is_empty() {
-            disc = track.disc;
-        }
-        if brand.is_empty() {
-            brand = track.brand;
-        }
-    }
-    (disc, brand)
 }
 
 pub fn build_projection(state: &ShellState) -> Result<StageProjection, String> {
@@ -307,67 +284,21 @@ pub fn call_to_stage_cmd(
     let item = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
-        if show.mode == ShowMode::Connected {
-            connected_call_up_next(&mut store, show_id, item_id)
-                .map(|(it, _)| it)
-                .map_err(|e| e.to_string())?
-        } else {
-            call_to_stage(&mut store, show_id, item_id).map_err(|e| e.to_string())?
+        let item = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+        if item.show_id != show_id {
+            return Err("Queue item belongs to a different show".to_string());
         }
-    };
-    {
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let item = crate::stage_turn::call_singer(&mut store, &show, &item)?;
         if tr.scene == StageScene::Performance {
             state.playback.stop_stage();
         }
         tr.scene = StageScene::CallToStage;
         tr.is_playing = false;
         sync_transport_to_item(&mut tr, Some(&item));
-    }
-    state.playback.send_mixer_cmd(MixerCommand::CallToStage);
-    let _ = build_and_emit_projection(&app, &state);
-    Ok(item)
-}
-
-#[tauri::command]
-pub fn complete_item_cmd(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    show_id: i64,
-    item_id: i64,
-    played_disc: String,
-    played_brand: String,
-) -> Result<QueueItem, String> {
-    require_booth(&window)?;
-    let item = {
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let existing = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
-        let (disc, brand) =
-            resolve_played_disc_brand(&store, &existing, &played_disc, &played_brand);
-        let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
-        if show.mode == ShowMode::Connected {
-            connected_complete_item(&mut store, show_id, item_id, &disc, &brand)
-                .map(|(it, _)| it)
-                .map_err(|e| e.to_string())?
-        } else {
-            complete_item(&store, show_id, item_id, &disc, &brand).map_err(|e| e.to_string())?
-        }
+        item
     };
-    state.playback.stop_stage();
-    {
-        let next_head = {
-            let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-            list_active_queue(&store, show_id)
-                .ok()
-                .and_then(|q| q.into_iter().next())
-        };
-        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
-        sync_transport_to_item(&mut tr, next_head.as_ref());
-    }
+    state.playback.send_mixer_cmd(MixerCommand::CallToStage);
     let _ = build_and_emit_projection(&app, &state);
     Ok(item)
 }
@@ -381,11 +312,11 @@ pub fn defer_three_cmd(
     item_id: i64,
 ) -> Result<Vec<QueueItem>, String> {
     require_booth(&window)?;
-    let (was_on_stage, queue) = {
+    let queue = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let was_on_stage = get_queue_item(&store, item_id)
-            .map(|it| it.status == "up_next")
-            .unwrap_or(false);
+        let item = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let was_on_stage = crate::stage_turn::is_on_stage(&state, &tr, &item);
         let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
         let queue = if show.mode == ShowMode::Connected {
             connected_defer_item(&mut store, show_id, item_id).map_err(|e| e.to_string())?;
@@ -393,16 +324,11 @@ pub fn defer_three_cmd(
         } else {
             defer_three(&mut store, show_id, item_id).map_err(|e| e.to_string())?
         };
-        (was_on_stage, queue)
+        if was_on_stage {
+            crate::stage_turn::stop(&state, &mut tr, queue.first());
+        }
+        queue
     };
-    if was_on_stage {
-        state.playback.stop_stage();
-        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
-        sync_transport_to_item(&mut tr, queue.first());
-    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(queue)
 }
@@ -451,28 +377,21 @@ pub fn remove_queue_item_cmd(
     item_id: i64,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    let (was_on_stage, next_head) = {
+    {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let item = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
-        let was_on_stage = item.status == "up_next";
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let was_on_stage = crate::stage_turn::is_on_stage(&state, &tr, &item);
         let show = get_show(&store, item.show_id).map_err(|e| e.to_string())?;
         if show.mode == ShowMode::Connected {
             connected_cancel_item(&mut store, show.id, item_id).map_err(|e| e.to_string())?;
         } else {
             remove_queue_item(&store, item_id).map_err(|e| e.to_string())?;
         }
-        let next_head = list_active_queue(&store, show.id)
-            .ok()
-            .and_then(|q| q.into_iter().next());
-        (was_on_stage, next_head)
-    };
-    if was_on_stage {
-        state.playback.stop_stage();
-        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
-        sync_transport_to_item(&mut tr, next_head.as_ref());
+        if was_on_stage {
+            let queue = list_active_queue(&store, show.id).map_err(|e| e.to_string())?;
+            crate::stage_turn::stop(&state, &mut tr, queue.first());
+        }
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(())

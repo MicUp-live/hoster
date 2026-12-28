@@ -8,9 +8,7 @@ use hoster_core::client::{
     ClientError, CloudEvent, CreateEventPayload, DEFAULT_API_BASE_URL, MicupClient,
     compute_backoff_ms, validate_http_url,
 };
-use hoster_core::queue::connected_ops::{
-    connected_call_up_next, connected_complete_item, connected_triage_request,
-};
+use hoster_core::queue::connected_ops::connected_triage_request;
 use hoster_core::queue::outbox::{
     ConflictChoice, DrainOutcome, drain_outbox_once, find_connected_show_with_pending_outbox,
     list_outbox, resolve_outbox_conflict,
@@ -19,13 +17,13 @@ use hoster_core::queue::sync::{
     PollSyncOutcome, SyncError, attach_connected_show, poll_and_merge_cloud_queue,
 };
 use hoster_core::queue::types::{QueueItem, ShowMode, ShowRecord};
-use hoster_core::queue::{call_to_stage, complete_item, get_queue_item, get_show, recover_session};
-use hoster_core::stage::StageScene;
+use hoster_core::queue::{get_queue_item, get_show, recover_session};
+use hoster_core::stage::{StagePerformance, StageScene};
 use hoster_core::store::Store;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use crate::commands::{build_and_emit_projection, require_booth, resolve_played_disc_brand};
+use crate::commands::{build_and_emit_projection, require_booth};
 use crate::{ShellState, keyring};
 
 #[derive(Debug, Clone, Serialize)]
@@ -432,6 +430,15 @@ pub fn launch_external_video_cmd(
 ) -> Result<(), String> {
     require_booth(&window)?;
     let safe_url = validate_external_video_url(&video_url)?;
+    let (show_id, item_id) = show_id
+        .zip(item_id)
+        .ok_or("Select a queued singer for external playback")?;
+    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let show = get_show(&store, show_id).map_err(|e| e.to_string())?;
+    let item = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+    if item.show_id != show_id || !matches!(item.status.as_str(), "accepted" | "up_next") {
+        return Err("External playback requires an active item in this show".into());
+    }
 
     #[cfg(target_os = "linux")]
     let spawn_res = Command::new("xdg-open").arg(&safe_url).spawn();
@@ -444,22 +451,19 @@ pub fn launch_external_video_cmd(
 
     spawn_res.map_err(|e| format!("failed to launch external browser: {e}"))?;
 
-    if let (Some(sid), Some(iid)) = (show_id, item_id) {
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let show = get_show(&store, sid).map_err(|e| e.to_string())?;
-        if show.mode == ShowMode::Connected {
-            connected_call_up_next(&mut store, sid, iid).map_err(|e| e.to_string())?;
-        } else {
-            call_to_stage(&mut store, sid, iid).map_err(|e| e.to_string())?;
-        }
-    }
-
-    state.playback.start_external_stage();
+    crate::stage_turn::call_singer(&mut store, &show, &item)?;
     {
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = state
+            .playback
+            .stage_performance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *current = Some(StagePerformance::external(show_id, item_id));
+        state.playback.start_external_stage();
         tr.scene = StageScene::Performance;
-        tr.vibe_playing = false;
     }
+    drop(store);
     let _ = build_and_emit_projection(&app, &state);
     Ok(())
 }
@@ -473,24 +477,22 @@ pub fn finish_external_video_cmd(
     item_id: Option<i64>,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    if let (Some(sid), Some(iid)) = (show_id, item_id) {
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let show = get_show(&store, sid).map_err(|e| e.to_string())?;
-        let existing = get_queue_item(&store, iid).map_err(|e| e.to_string())?;
-        let (disc, brand) = resolve_played_disc_brand(&store, &existing, "", "");
-        if show.mode == ShowMode::Connected {
-            connected_complete_item(&mut store, sid, iid, &disc, &brand)
-                .map_err(|e| e.to_string())?;
-        } else {
-            complete_item(&store, sid, iid, &disc, &brand).map_err(|e| e.to_string())?;
-        }
-    }
-    state.playback.finish_external_stage();
+    let item_id = item_id.ok_or("Select an external performance to finish")?;
     {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
-        tr.scene = StageScene::Idle;
-        tr.is_playing = false;
-        tr.vibe_playing = true;
+        if let Some(show_id) = show_id
+            && get_queue_item(&store, item_id)
+                .map_err(|e| e.to_string())?
+                .show_id
+                != show_id
+        {
+            return Err("External performance belongs to a different show".into());
+        }
+        if !crate::stage_turn::finish(&state, &mut store, &mut tr, None, Some(item_id))? {
+            return Ok(());
+        }
+        state.playback.stop_stage();
     }
     let _ = build_and_emit_projection(&app, &state);
     Ok(())

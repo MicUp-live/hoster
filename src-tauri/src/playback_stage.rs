@@ -12,11 +12,11 @@ use hoster_core::media::cdg::{CDG_HEIGHT, CDG_WIDTH, CdgPlayer};
 use hoster_core::media::decoder::{DecodedAudio, decode_audio_bytes, decode_audio_file};
 use hoster_core::media::lrc::LrcDocument;
 use hoster_core::media::zip_archive::load_cdg_zip_from_path;
-use hoster_core::stage::{StageMediaRegistry, StageScene, StageVisualMode};
+use hoster_core::stage::{StageMediaRegistry, StageVisualMode};
 use hoster_core::store::Store;
 use rtrb::Producer;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 use crate::playback_vibe::{find_companion_audio, resample_stereo};
 
@@ -35,16 +35,6 @@ pub enum StageWorkerMsg {
         stage_tx: Option<Producer<[f32; 2]>>,
     },
     Shutdown,
-}
-
-fn reset_shell_transport_idle(app: &AppHandle) {
-    if let Some(st) = app.try_state::<crate::ShellState>() {
-        let mut tr = st.transport.lock().unwrap_or_else(|e| e.into_inner());
-        if tr.scene == StageScene::Performance || tr.is_playing {
-            tr.scene = StageScene::Idle;
-            tr.is_playing = false;
-        }
-    }
 }
 
 fn emit_cdg_frame(app: &AppHandle, frame: String) {
@@ -90,6 +80,7 @@ pub struct StageCueOverview {
 }
 
 pub struct StageTrackLoad {
+    pub performance_id: u64,
     pub track_id: Option<i64>,
     pub path: PathBuf,
     pub format: String,
@@ -102,6 +93,7 @@ pub struct StageTrackLoad {
 }
 
 pub struct ActiveStageDecode {
+    performance_id: u64,
     pub samples: Vec<f32>,
     pub cursor: usize,
     pub pending_frames: Vec<[f32; 2]>,
@@ -250,6 +242,7 @@ pub fn prepare_stage_track(
     };
 
     Ok(ActiveStageDecode {
+        performance_id: load.performance_id,
         samples,
         cursor: start_cursor,
         pending_frames: Vec::with_capacity(2048),
@@ -287,6 +280,7 @@ pub fn spawn_stage_worker(
             let mut output_sr = initial_sr.max(8_000);
             let mut active: Option<ActiveStageDecode> = None;
             let mut paused = false;
+            let mut external = false;
             let mut seek_guard: Option<(u64, Instant)> = None;
             let mut last_tick = Instant::now();
             let mut last_cdg = Instant::now();
@@ -313,15 +307,21 @@ pub fn spawn_stage_worker(
                 while let Ok(msg) = rx.try_recv() {
                     match msg {
                         StageWorkerMsg::LoadAndPlay(load) => {
-                            match prepare_stage_track(
-                                &load,
-                                output_sr,
-                                db_path.as_ref(),
-                                &media_registry,
-                                &active_visual,
-                                &cue_overview,
-                                &duration_ms,
-                            ) {
+                            external = false;
+                            let result = if stage_tx.is_none() {
+                                Err("No audio output is available for Stage playback".to_string())
+                            } else {
+                                prepare_stage_track(
+                                    &load,
+                                    output_sr,
+                                    db_path.as_ref(),
+                                    &media_registry,
+                                    &active_visual,
+                                    &cue_overview,
+                                    &duration_ms,
+                                )
+                            };
+                            match result {
                                 Ok(mut prepared) => {
                                     let start_ms = prepared.lead_in_ms;
                                     if let Some(cdg) = prepared.cdg.as_mut() {
@@ -346,7 +346,7 @@ pub fn spawn_stage_worker(
                                 }
                                 Err(err_msg) => {
                                     clear_stage(&mut active, &mut paused, &mut seek_guard);
-                                    reset_shell_transport_idle(&app);
+                                    crate::stage_turn::reset(&app, Some(load.performance_id));
                                     push_mixer_cmds(&cmd_tx, &[MixerCommand::StageDecodeError]);
                                     let _ = app.emit_to("booth", "playback:error", err_msg);
                                 }
@@ -395,6 +395,7 @@ pub fn spawn_stage_worker(
                             }
                         }
                         StageWorkerMsg::Stop => {
+                            external = false;
                             clear_stage(&mut active, &mut paused, &mut seek_guard);
                             push_mixer_cmds(
                                 &cmd_tx,
@@ -406,6 +407,7 @@ pub fn spawn_stage_worker(
                             );
                         }
                         StageWorkerMsg::StartExternalStage => {
+                            external = true;
                             clear_stage(&mut active, &mut paused, &mut seek_guard);
                             push_mixer_cmds(
                                 &cmd_tx,
@@ -424,8 +426,13 @@ pub fn spawn_stage_worker(
                             output_sr = new_sr.max(8_000);
                             clock = new_clock;
                             stage_tx = new_tx;
+                            let interrupted = active.as_ref().map(|track| track.performance_id);
                             clear_stage(&mut active, &mut paused, &mut seek_guard);
-                            reset_shell_transport_idle(&app);
+                            if let Some(id) = interrupted {
+                                crate::stage_turn::reset(&app, Some(id));
+                            } else if external {
+                                push_mixer_cmds(&cmd_tx, &[MixerCommand::StartExternalStage]);
+                            }
                         }
                         StageWorkerMsg::Shutdown => {
                             shutdown = true;
@@ -448,8 +455,6 @@ pub fn spawn_stage_worker(
                                 break;
                             }
                         }
-                    } else {
-                        a.pending_cursor = a.pending_frames.len();
                     }
 
                     if a.pending_cursor >= a.pending_frames.len() && a.cursor < a.samples.len() {
@@ -496,7 +501,7 @@ pub fn spawn_stage_worker(
                         && (pts_ms >= a.tail_out_ms
                             || (a.tail_fade_started && clock.state() == BusState::IdleVibe));
                     let ring_drained = !seek_settling
-                        && stage_tx.as_ref().is_none_or(|tx| {
+                        && stage_tx.as_ref().is_some_and(|tx| {
                             tx.slots() + 64 >= tx.buffer().capacity() || pts_ms >= track_dur
                         });
 
@@ -505,6 +510,7 @@ pub fn spawn_stage_worker(
                             && a.pending_cursor >= a.pending_frames.len()
                             && ring_drained)
                     {
+                        let id = a.performance_id;
                         let already_fading = a.tail_fade_started;
                         clear_stage(&mut active, &mut paused, &mut seek_guard);
                         if !already_fading {
@@ -517,8 +523,7 @@ pub fn spawn_stage_worker(
                                 MixerCommand::ResetStageClock,
                             ],
                         );
-                        reset_shell_transport_idle(&app);
-                        let _ = app.emit_to("booth", "playback:eof", ());
+                        crate::stage_turn::handle_eof(&app, id);
                     }
 
                     if let Some(a) = active.as_mut() {
