@@ -29,7 +29,7 @@ impl VibePlaylist {
 
     /// Recursively loads supported audio files from a folder in deterministic sorted order.
     #[must_use]
-    pub fn from_folder(folder: &Path, shuffle: bool, seed: u64) -> Self {
+    pub fn from_folder(folder: &Path, shuffle: bool) -> Self {
         let mut tracks: Vec<PathBuf> = WalkDir::new(folder)
             .follow_links(false)
             .into_iter()
@@ -46,6 +46,14 @@ impl VibePlaylist {
             })
             .collect();
         tracks.sort();
+        // Keep the saved cursor meaningful across process restarts.
+        let seed = folder
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            });
         Self::from_tracks(tracks, shuffle, seed)
     }
 

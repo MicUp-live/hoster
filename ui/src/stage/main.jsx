@@ -89,6 +89,10 @@ function StageApp() {
               stageTickSignal.value = {
                 audio_pts_ms: next?.audio_pts_ms ?? 0,
                 is_playing: next?.is_playing ?? false,
+                tempo_ratio: next?.scene === 'performance' &&
+                    stageProjectionSignal.value?.scene === 'performance'
+                  ? stageTickSignal.value?.tempo_ratio ?? next?.tempo_ratio
+                  : next?.tempo_ratio,
               }
               stageProjectionSignal.value = next
             }),
@@ -101,6 +105,7 @@ function StageApp() {
               stageTickSignal.value = {
                 audio_pts_ms: tick.audio_pts_ms,
                 is_playing: tick.is_playing,
+                tempo_ratio: tick.tempo_ratio,
               }
               const cur = stageProjectionSignal.value
               if (cur?.scene === 'performance' && tick.visual_mode) {

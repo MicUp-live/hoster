@@ -230,7 +230,7 @@ fn hc04_us05_hdmi_hotplug_unplug_replug_never_stalls_stage_audio() {
 
     for tick in 0..10 {
         for _ in 0..480 {
-            let _ = handles.stage_tx.push([0.2, 0.2]);
+            let _ = handles.stage_tx.push([0.2, 0.2].into());
             let _ = handles.vibe_tx.push([0.1, 0.1]);
         }
         if tick == 3 {

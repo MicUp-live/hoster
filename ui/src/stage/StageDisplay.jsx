@@ -33,13 +33,14 @@ function StageVideoPlayer({
   const tick = tickSignal?.value
   const audioPtsMs = tick?.audio_pts_ms ?? fallbackPtsMs
   const isPlaying = tick?.is_playing ?? fallbackPlaying
+  const sourceRate = tick?.tempo_ratio ?? tempoRatio
   const videoFailed = !mediaToken || videoFailedToken === mediaToken
 
   useEffect(() => {
     if (!videoFailed) {
-      syncVideoToAudioClock(videoRef.current, audioPtsMs, tempoRatio, isPlaying)
+      syncVideoToAudioClock(videoRef.current, audioPtsMs, sourceRate, isPlaying)
     }
-  }, [audioPtsMs, tempoRatio, isPlaying, mediaToken, videoFailed])
+  }, [audioPtsMs, sourceRate, isPlaying, mediaToken, videoFailed])
 
   if (videoFailed) {
     return (
@@ -63,7 +64,7 @@ function StageVideoPlayer({
       autoPlay
       playsInline
       onLoadedMetadata={() =>
-        syncVideoToAudioClock(videoRef.current, audioPtsMs, tempoRatio, isPlaying)
+        syncVideoToAudioClock(videoRef.current, audioPtsMs, sourceRate, isPlaying)
       }
       onError={(e) => {
         console.error('Stage video error', e?.currentTarget?.error)

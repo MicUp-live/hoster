@@ -39,13 +39,17 @@ fn hc01_realtime_mixer_render_performs_zero_heap_allocations_under_load_and_star
     let (mut mixer, mut handles) = RealtimeMixer::create(cfg, 4096);
 
     // Pre-fill stereo frame ring buffers and queue live state/tempo transitions.
-    for _ in 0..1024 {
+    for frame in 0..1024 {
         let _ = handles.vibe_tx.push([0.25, -0.25]);
-        let _ = handles.stage_tx.push([0.5, -0.5]);
+        let _ = handles
+            .stage_tx
+            .push(hoster_core::audio::mixer::StagePcmFrame::new(
+                [0.5, -0.5],
+                if frame < 512 { 1.0 } else { 1.1 },
+            ));
     }
     let _ = handles.cmd_tx.push(MixerCommand::CallToStage);
     let _ = handles.cmd_tx.push(MixerCommand::StartStage);
-    let _ = handles.cmd_tx.push(MixerCommand::SetTempoRatio(1.10));
 
     let mut callback_buf = vec![0.0_f32; 256 * 4];
 

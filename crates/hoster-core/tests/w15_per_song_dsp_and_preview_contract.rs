@@ -105,7 +105,7 @@ fn w15_preview_pfl_isolation_talkover_ducking_and_stage_gain_contract() {
         .push(MixerCommand::SetPreviewActive(true))
         .unwrap();
     for _ in 0..4000 {
-        let _ = handles.stage_tx.push([0.5, 0.5]);
+        let _ = handles.stage_tx.push([0.5, 0.5].into());
         let _ = handles.vibe_tx.push([0.2, 0.2]);
         let _ = handles.preview_tx.push([0.8, -0.8]);
     }
@@ -127,7 +127,7 @@ fn w15_preview_pfl_isolation_talkover_ducking_and_stage_gain_contract() {
         .push(MixerCommand::SetTalkover(true))
         .unwrap();
     for _ in 0..4000 {
-        let _ = handles.stage_tx.push([1.0, 1.0]);
+        let _ = handles.stage_tx.push([1.0, 1.0].into());
     }
     let mut duck_buf = vec![0.0_f32; 4000 * 4];
     mixer.render(&mut duck_buf, 4);
@@ -146,7 +146,7 @@ fn w15_preview_pfl_isolation_talkover_ducking_and_stage_gain_contract() {
         .push(MixerCommand::SetStageGainDb(-6.0))
         .unwrap();
     for _ in 0..4000 {
-        let _ = handles.stage_tx.push([1.0, 1.0]);
+        let _ = handles.stage_tx.push([1.0, 1.0].into());
     }
     mixer.render(&mut duck_buf, 4);
     let gained_val = duck_buf[(3999) * 4];
@@ -181,7 +181,7 @@ fn w15_preview_pfl_isolation_talkover_ducking_and_stage_gain_contract() {
     // Once Stage starts on unified stereo, Preview must NOT bleed over Stage.
     sh.cmd_tx.push(MixerCommand::StartStage).unwrap();
     for _ in 0..4000 {
-        let _ = sh.stage_tx.push([0.4, 0.4]);
+        let _ = sh.stage_tx.push([0.4, 0.4].into());
         let _ = sh.preview_tx.push([0.9, 0.9]);
     }
     let mut buf2_stage = vec![0.0_f32; 4000 * 2];

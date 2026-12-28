@@ -169,7 +169,7 @@ fn hc02_dual_bus_envelope_monotonicity_decode_recovery_vibe_bus_and_6min_av_sync
     let mut prev_vibe = v0;
     for _ in 0..12 {
         for _ in 0..480 {
-            let _ = handles.stage_tx.push([0.1, 0.1]);
+            let _ = handles.stage_tx.push([0.1, 0.1].into());
         }
         mixer.render(&mut out, 2);
         let (s, v) = mixer.envelopes();
@@ -200,10 +200,14 @@ fn hc02_dual_bus_envelope_monotonicity_decode_recovery_vibe_bus_and_6min_av_sync
         (1.00, 12_000), // 120s at 1.00x
     ];
     for &(tempo, blocks_10ms) in phases {
-        let _ = handles.cmd_tx.push(MixerCommand::SetTempoRatio(tempo));
         for _ in 0..blocks_10ms {
             for _ in 0..480 {
-                let _ = handles.stage_tx.push([0.05, 0.05]);
+                let _ = handles
+                    .stage_tx
+                    .push(hoster_core::audio::mixer::StagePcmFrame::new(
+                        [0.05, 0.05],
+                        tempo,
+                    ));
             }
             mixer.render(&mut out, 2);
             expected_visual_ms += 10.0 * f64::from(tempo);
@@ -255,4 +259,28 @@ fn hc02_dual_bus_envelope_monotonicity_decode_recovery_vibe_bus_and_6min_av_sync
             .iter()
             .all(|&s| s.abs() <= LIMITER_CEILING_LINEAR)
     );
+}
+
+#[test]
+fn hc02_live_tempo_change_keeps_buffered_frames_on_their_own_source_clock() {
+    use hoster_core::audio::mixer::StagePcmFrame;
+
+    let (mut mixer, mut handles) = RealtimeMixer::create(MixerConfig::default(), 24_000);
+    handles.cmd_tx.push(MixerCommand::StartStage).unwrap();
+    for tempo in [0.8, 1.2] {
+        for _ in 0..12_000 {
+            handles
+                .stage_tx
+                .push(StagePcmFrame::new([0.1, 0.1], tempo))
+                .unwrap();
+        }
+    }
+
+    let mut buf = vec![0.0; 24_000];
+    mixer.render(&mut buf, 2);
+    assert!(handles.clock.visual_pts_ms().abs_diff(200) <= 1);
+    assert_eq!(handles.clock.tempo_ratio(), 0.8);
+    mixer.render(&mut buf, 2);
+    assert!(handles.clock.visual_pts_ms().abs_diff(500) <= 1);
+    assert_eq!(handles.clock.tempo_ratio(), 1.2);
 }

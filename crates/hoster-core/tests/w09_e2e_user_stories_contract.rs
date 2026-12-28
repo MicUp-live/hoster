@@ -170,7 +170,7 @@ fn w09_e2e_offline_night_stage_firewall_dsp_and_control_dispatch() {
     let mut render_buf = vec![0.0_f32; 480 * 2];
     for tick in 0..3 {
         for _ in 0..480 {
-            let _ = handles.stage_tx.push([0.2, 0.2]);
+            let _ = handles.stage_tx.push([0.2, 0.2].into());
             let _ = handles.vibe_tx.push([0.1, 0.1]);
         }
         if tick == 1 {

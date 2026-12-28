@@ -56,7 +56,6 @@ pub enum MixerCommand {
     SetTalkover(bool),
     SetPreviewActive(bool),
     FlushPreviewRing,
-    SetTempoRatio(f32),
     ResetStageClock,
     SeekStagePtsMs(u64),
     SetPreviewTempoRatio(f32),
@@ -160,9 +159,34 @@ impl AudioClock {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StagePcmFrame {
+    pub(crate) samples: [f32; 2],
+    pub(crate) source_rate: f32,
+}
+
+impl StagePcmFrame {
+    pub fn new(samples: [f32; 2], tempo_ratio: f32) -> Self {
+        Self {
+            samples,
+            source_rate: if tempo_ratio.is_finite() {
+                tempo_ratio.clamp(0.80, 1.20)
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+impl From<[f32; 2]> for StagePcmFrame {
+    fn from(samples: [f32; 2]) -> Self {
+        Self::new(samples, 1.0)
+    }
+}
+
 /// Producer-side handle for pushing stereo `[L, R]` frames and lock-free mixer commands.
 pub struct MixerHandles {
-    pub stage_tx: Producer<[f32; 2]>,
+    pub stage_tx: Producer<StagePcmFrame>,
     pub vibe_tx: Producer<[f32; 2]>,
     pub preview_tx: Producer<[f32; 2]>,
     pub cmd_tx: Producer<MixerCommand>,

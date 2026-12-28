@@ -4,13 +4,14 @@ use rtrb::{Consumer, RingBuffer};
 
 use crate::audio::mixer_types::db_to_linear;
 pub use crate::audio::mixer_types::{
-    AudioClock, BusState, MixerCommand, MixerConfig, MixerHandles, OutputRouting, soft_limit_sample,
+    AudioClock, BusState, MixerCommand, MixerConfig, MixerHandles, OutputRouting, StagePcmFrame,
+    soft_limit_sample,
 };
 
 /// Strictly real-time, lock-free, zero-allocation dual-bus + PFL preview audio mixer (HC01, HC02).
 /// Stereo frames (`[f32; 2]`) cross ring buffers atomically so L/R can never desynchronize.
 pub struct RealtimeMixer {
-    stage_rx: Consumer<[f32; 2]>,
+    stage_rx: Consumer<StagePcmFrame>,
     vibe_rx: Consumer<[f32; 2]>,
     preview_rx: Consumer<[f32; 2]>,
     cmd_rx: Consumer<MixerCommand>,
@@ -55,7 +56,7 @@ impl RealtimeMixer {
     #[must_use]
     pub fn create(cfg: MixerConfig, ring_frames: usize) -> (Self, MixerHandles) {
         let cap_frames = ring_frames.max(256);
-        let (stage_tx, stage_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
+        let (stage_tx, stage_rx) = RingBuffer::<StagePcmFrame>::new(cap_frames);
         let (vibe_tx, vibe_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
         let (preview_tx, preview_rx) = RingBuffer::<[f32; 2]>::new(cap_frames);
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(256);
@@ -170,13 +171,19 @@ impl RealtimeMixer {
                 stage_active && (!self.stage_paused || self.stage_pause_gain > 0.0);
             let (stage_frame, stage_consumed) = if should_consume_stage {
                 match self.stage_rx.pop() {
-                    Ok([l, r]) => (
-                        [
-                            if l.is_finite() { l } else { 0.0 },
-                            if r.is_finite() { r } else { 0.0 },
-                        ],
-                        !self.stage_paused,
-                    ),
+                    Ok(StagePcmFrame {
+                        samples: [l, r],
+                        source_rate,
+                    }) => {
+                        self.tempo_ratio = f64::from(source_rate);
+                        (
+                            [
+                                if l.is_finite() { l } else { 0.0 },
+                                if r.is_finite() { r } else { 0.0 },
+                            ],
+                            !self.stage_paused,
+                        )
+                    }
                     Err(_) => {
                         if !self.stage_paused {
                             xruns += 1;
@@ -309,6 +316,7 @@ impl RealtimeMixer {
         self.clock
             .store_pts_ns(self.audio_pts_ns_f64 as u64, self.visual_pts_ns_f64 as u64);
         self.clock.store_state(self.state);
+        self.clock.store_tempo_ratio(self.tempo_ratio as f32);
         self.preview_clock.store_pts_ns(
             self.preview_audio_pts_ns_f64 as u64,
             self.preview_visual_pts_ns_f64 as u64,
@@ -402,14 +410,6 @@ impl RealtimeMixer {
                     self.preview_active = active;
                 }
                 MixerCommand::FlushPreviewRing => while self.preview_rx.pop().is_ok() {},
-                MixerCommand::SetTempoRatio(ratio) => {
-                    if !ratio.is_finite() {
-                        continue;
-                    }
-                    let clamped = ratio.clamp(0.80, 1.20);
-                    self.tempo_ratio = f64::from(clamped);
-                    self.clock.store_tempo_ratio(clamped);
-                }
                 MixerCommand::ResetStageClock => {
                     self.audio_pts_ns_f64 = 0.0;
                     self.visual_pts_ns_f64 = 0.0;

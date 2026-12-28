@@ -17,7 +17,7 @@ fn w10_mixer_seek_command_flushes_ring_and_updates_audio_clock_lock_free() {
 
     // Push stale frames, start stage, then issue SeekStagePtsMs(45_000).
     for _ in 0..512 {
-        handles.stage_tx.push([0.5, 0.5]).unwrap();
+        handles.stage_tx.push([0.5, 0.5].into()).unwrap();
     }
     handles.cmd_tx.push(MixerCommand::StartStage).unwrap();
     handles
@@ -39,7 +39,7 @@ fn w10_mixer_seek_command_flushes_ring_and_updates_audio_clock_lock_free() {
 
     // Subsequent frames advance cleanly from 45_000ms and ramp up click-free from zero.
     for _ in 0..480 {
-        handles.stage_tx.push([0.25, 0.25]).unwrap();
+        handles.stage_tx.push([0.25, 0.25].into()).unwrap();
     }
     let mut out2 = vec![0.0_f32; 480 * 2];
     mixer.render(&mut out2, 2);
@@ -61,7 +61,7 @@ fn w10_stage_pause_halts_ring_consumption_pts_and_xruns_and_soft_limits_master()
     let (mut mixer, mut handles) = RealtimeMixer::create(cfg, 4096);
     handles.cmd_tx.push(MixerCommand::StartStage).unwrap();
     for _ in 0..1000 {
-        handles.stage_tx.push([0.5, 0.5]).unwrap();
+        handles.stage_tx.push([0.5, 0.5].into()).unwrap();
     }
     let mut warmup = vec![0.0_f32; 500 * 2];
     mixer.render(&mut warmup, 2);
@@ -161,4 +161,24 @@ fn w10_waveform_peaks_track_analysis_and_vibe_cursor_persist_across_restart() {
             .as_deref(),
         Some("-9.5")
     );
+}
+
+#[test]
+fn hc10_shuffled_folder_reopens_at_the_same_track_and_keeps_its_order() {
+    use hoster_core::audio::vibe::VibePlaylist;
+
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..12 {
+        std::fs::write(dir.path().join(format!("track-{n:02}.wav")), []).unwrap();
+    }
+    let mut before = VibePlaylist::from_folder(dir.path(), true);
+    for _ in 0..7 {
+        before.next_track();
+    }
+    let mut after = VibePlaylist::from_folder(dir.path(), true);
+    after.set_cursor(before.cursor());
+    assert_eq!(before.current_track(), after.current_track());
+    for _ in 0..12 {
+        assert_eq!(before.next_track(), after.next_track());
+    }
 }

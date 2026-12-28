@@ -1,10 +1,8 @@
-use std::collections::hash_map::RandomState;
 use std::fs;
-use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use hoster_core::audio::dsp::VibeDspChain;
 use hoster_core::audio::mixer::MixerCommand;
@@ -40,11 +38,6 @@ fn push_vibe_active(cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>, active:
     {
         let _ = tx.push(MixerCommand::SetVibeActive(active));
     }
-}
-
-fn os_entropy_seed() -> u64 {
-    let seed = RandomState::new().hash_one(SystemTime::now());
-    seed.max(1)
 }
 
 fn decode_and_normalize_vibe_track(path: &Path, output_sr: u32) -> Option<Vec<f32>> {
@@ -128,8 +121,7 @@ pub fn spawn_vibe_worker(
                             shuffle,
                             cursor: saved_cursor,
                         } => {
-                            let mut pl =
-                                VibePlaylist::from_folder(&folder, shuffle, os_entropy_seed());
+                            let mut pl = VibePlaylist::from_folder(&folder, shuffle);
                             pl.set_cursor(saved_cursor);
                             folder_path = Some(folder);
                             playlist = Some(pl);

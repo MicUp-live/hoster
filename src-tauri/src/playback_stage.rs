@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
-use hoster_core::audio::mixer::{AudioClock, BusState, MixerCommand};
+use hoster_core::audio::mixer::{AudioClock, BusState, MixerCommand, StagePcmFrame};
 use hoster_core::media::analysis::{AnalysisConfig, analyze_pcm, compute_waveform_peaks};
 use hoster_core::media::cdg::{CDG_HEIGHT, CDG_WIDTH, CdgPlayer};
 use hoster_core::media::decoder::{DecodedAudio, decode_audio_bytes, decode_audio_file};
@@ -32,7 +32,7 @@ pub enum StageWorkerMsg {
     RebindMixer {
         output_sr: u32,
         clock: Arc<AudioClock>,
-        stage_tx: Option<Producer<[f32; 2]>>,
+        stage_tx: Option<Producer<StagePcmFrame>>,
     },
     Shutdown,
 }
@@ -63,7 +63,6 @@ pub struct PlaybackTick {
     pub cue: StageCueOverview,
 }
 
-/// Minimal public-only playback tick for the isolated Stage window (HC04).
 #[derive(Debug, Clone, Serialize)]
 struct StagePlaybackTick {
     audio_pts_ms: u64,
@@ -96,7 +95,8 @@ pub struct ActiveStageDecode {
     performance_id: u64,
     pub samples: Vec<f32>,
     pub cursor: usize,
-    pub pending_frames: Vec<[f32; 2]>,
+    pub pending_frames: Vec<StagePcmFrame>,
+    tempo_ratio: f32,
     pub pending_cursor: usize,
     pub dsp: StageDspChain,
     pub cdg: Option<CdgPlayer>,
@@ -118,7 +118,6 @@ pub fn prepare_stage_track(
     duration_ms: &Arc<AtomicU64>,
 ) -> Result<ActiveStageDecode, String> {
     media_registry.clear();
-
     let mut cdg: Option<CdgPlayer> = None;
     let mut lrc: Option<LrcDocument> = None;
     let visual: StageVisualMode;
@@ -246,6 +245,7 @@ pub fn prepare_stage_track(
         samples,
         cursor: start_cursor,
         pending_frames: Vec::with_capacity(2048),
+        tempo_ratio: load.tempo_ratio,
         pending_cursor: 0,
         dsp,
         cdg,
@@ -266,7 +266,7 @@ pub fn spawn_stage_worker(
     initial_sr: u32,
     mut clock: Arc<AudioClock>,
     cmd_tx: Arc<Mutex<Option<Producer<MixerCommand>>>>,
-    mut stage_tx: Option<Producer<[f32; 2]>>,
+    mut stage_tx: Option<Producer<StagePcmFrame>>,
     rx: mpsc::Receiver<StageWorkerMsg>,
     active_visual: Arc<Mutex<StageVisualMode>>,
     cue_overview: Arc<Mutex<StageCueOverview>>,
@@ -284,7 +284,6 @@ pub fn spawn_stage_worker(
             let mut seek_guard: Option<(u64, Instant)> = None;
             let mut last_tick = Instant::now();
             let mut last_cdg = Instant::now();
-
             let clear_stage =
                 |active: &mut Option<ActiveStageDecode>,
                  paused: &mut bool,
@@ -339,7 +338,6 @@ pub fn spawn_stage_worker(
                                         &cmd_tx,
                                         &[
                                             MixerCommand::SeekStagePtsMs(start_ms),
-                                            MixerCommand::SetTempoRatio(load.tempo_ratio),
                                             MixerCommand::StartStage,
                                         ],
                                     );
@@ -364,8 +362,8 @@ pub fn spawn_stage_worker(
                         }
                         StageWorkerMsg::SetTempo(t) => {
                             let clamped = t.clamp(0.80, 1.20);
-                            push_mixer_cmds(&cmd_tx, &[MixerCommand::SetTempoRatio(clamped)]);
                             if let Some(a) = active.as_mut() {
+                                a.tempo_ratio = clamped;
                                 a.dsp.set_tempo_ratio(f64::from(clamped));
                             }
                         }
@@ -465,8 +463,13 @@ pub fn spawn_stage_worker(
                             .process(&a.samples[a.cursor..end], is_final, &mut a.dsp_out);
                         a.cursor = end;
                         a.pending_frames.clear();
-                        a.pending_frames
-                            .extend_from_slice(a.dsp_out.as_chunks::<2>().0);
+                        a.pending_frames.extend(
+                            a.dsp_out
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|&samples| StagePcmFrame::new(samples, a.tempo_ratio)),
+                        );
                         a.pending_cursor = 0;
                         progressed = true;
                     }
@@ -484,8 +487,6 @@ pub fn spawn_stage_worker(
                         None => false,
                     };
                     let track_dur = duration_ms.load(Ordering::Relaxed);
-                    // Trigger the 2-second Vibe crossfade ahead of tail_out_ms so Stage audio
-                    // fades smoothly instead of cutting off abruptly at the trim point.
                     if !seek_settling
                         && !a.tail_fade_started
                         && a.tail_out_ms > 0
