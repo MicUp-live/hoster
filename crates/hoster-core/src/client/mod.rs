@@ -280,7 +280,7 @@ impl MicupClient {
         let resp = self.send_authed(
             self.http
                 .post(&url)
-                .json(&serde_json::json!({ "clear_session": clear_session })),
+                .json(&serde_json::json!({ "clear_queue": clear_session })),
         )?;
         decode_json_response(resp)
     }

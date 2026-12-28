@@ -43,6 +43,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0003_indexes",
         sql: include_str!("migrations/0003_indexes.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_queue_snapshot_version",
+        sql: include_str!("migrations/0004_queue_snapshot_version.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq)]

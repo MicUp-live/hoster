@@ -443,3 +443,116 @@ fn hc10_crash_mid_outbox_preserves_idempotency_key_and_us09_external_video_ducks
     assert_eq!(mixer.state(), BusState::IdleVibe);
     assert!(mixer.envelopes().1 > 0.45);
 }
+
+#[test]
+fn hc07_mutation_version_cannot_skip_authoritative_rotation_or_restore_old_requests() {
+    use hoster_core::queue::{list_history, list_staging_queue};
+    use serde_json::json;
+
+    let event = serde_json::from_value(json!({
+        "id": "rotation", "queue_version": 1, "status": "active", "current_round": 1
+    }))
+    .unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    let show = attach_connected_show(&store, &event).unwrap();
+    let request = |id, status, rank| {
+        json!({"id": id, "singer_name": id, "song_title": "Test track",
+            "status": status, "rank": rank})
+    };
+    let snapshot = |version, requests| json!({"queue_version": version, "current_round": 1, "requests": requests});
+    let initial = snapshot(
+        1,
+        vec![request("a", "pending", 1), request("b", "accepted", 2)],
+    );
+    let accepted = request("a", "accepted", 3);
+    let reordered = snapshot(2, vec![accepted.clone(), request("b", "accepted", 2)]);
+    let completed = snapshot(
+        3,
+        vec![request("a", "completed", 3), request("b", "accepted", 2)],
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client =
+        MicupClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+    let server = thread::spawn(move || {
+        for (route, status, version, body) in [
+            ("GET /events/rotation/requests ", 200, 1, initial.clone()),
+            ("PATCH /events/rotation/requests/a ", 200, 2, accepted),
+            ("GET /events/rotation/requests?since=1 ", 200, 2, reordered),
+            ("GET /events/rotation/requests?since=2 ", 200, 3, completed),
+            ("GET /events/rotation/requests ", 200, 1, initial),
+            (
+                "GET /events/rotation/requests?since=3 ",
+                204,
+                3,
+                json!(null),
+            ),
+            (
+                "GET /events/rotation/requests ",
+                200,
+                4,
+                snapshot(4, Vec::new()),
+            ),
+        ] {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&mut conn);
+            assert!(
+                headers.starts_with(route),
+                "unexpected request: {}",
+                headers.lines().next().unwrap()
+            );
+            send_resp(&mut conn, status, Some(version), &body.to_string());
+        }
+    });
+
+    poll_and_merge_cloud_queue(&mut store, &client, show.id, false).unwrap();
+    let pending = list_staging_queue(&store, show.id).unwrap()[0].id;
+    connected_triage_request(&mut store, show.id, pending, true, None).unwrap();
+    assert!(matches!(
+        drain_outbox_once(&mut store, &client, show.id).unwrap(),
+        DrainOutcome::Applied {
+            new_queue_version: 2,
+            ..
+        }
+    ));
+    poll_and_merge_cloud_queue(&mut store, &client, show.id, false).unwrap();
+    assert_eq!(
+        list_active_queue(&store, show.id).unwrap()[0].singer_name,
+        "b"
+    );
+
+    poll_and_merge_cloud_queue(&mut store, &client, show.id, false).unwrap();
+    assert_eq!(list_history(&store, show.id).unwrap()[0].singer_name, "a");
+    assert_eq!(
+        poll_and_merge_cloud_queue(&mut store, &client, show.id, true).unwrap(),
+        PollSyncOutcome::Unchanged { queue_version: 3 }
+    );
+    assert_eq!(list_history(&store, show.id).unwrap()[0].singer_name, "a");
+    assert_eq!(
+        poll_and_merge_cloud_queue(&mut store, &client, show.id, false).unwrap(),
+        PollSyncOutcome::Unchanged { queue_version: 3 }
+    );
+
+    let walkup = connected_add_walkup_after_stage_lock(
+        &mut store,
+        show.id,
+        WalkupInput {
+            singer_name: "Walk-up".into(),
+            song_title: "Test track".into(),
+            song_artist: String::new(),
+            song_id: String::new(),
+            notes: String::new(),
+            track_id: None,
+            key_change: 0,
+        },
+    )
+    .unwrap();
+    poll_and_merge_cloud_queue(&mut store, &client, show.id, true).unwrap();
+    let active = list_active_queue(&store, show.id).unwrap();
+    assert_eq!(
+        active.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [walkup.id]
+    );
+    assert!(list_history(&store, show.id).unwrap().is_empty());
+    server.join().unwrap();
+}

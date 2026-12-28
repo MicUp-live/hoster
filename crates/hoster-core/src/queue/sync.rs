@@ -70,9 +70,45 @@ pub(crate) struct AnnouncementOutboxPayload {
 
 /// Attaches or updates a Connected `micup.live` show in SQLite (`mode = 'connected'`).
 pub fn attach_connected_show(store: &Store, event: &CloudEvent) -> Result<ShowRecord, SyncError> {
+    let id = save_connected_event(store.conn(), event)?;
+    Ok(get_show(store, id)?)
+}
+
+pub fn apply_connected_restart(
+    store: &mut Store,
+    show_id: i64,
+    event: &CloudEvent,
+    status_at_start: &str,
+    clear_queue: bool,
+) -> Result<(), SyncError> {
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = require_connected_show(&tx, show_id)?;
+    if current.cloud_event_id.as_deref() != Some(event.id.as_str()) {
+        return Err(QueueError::InvalidState("restart returned a different event").into());
+    }
+    save_connected_event(&tx, event)?;
+    if current.status != status_at_start {
+        tx.execute(
+            "UPDATE shows SET status = ?1 WHERE id = ?2",
+            params![current.status, show_id],
+        )?;
+    }
+    if clear_queue {
+        tx.execute(
+            "UPDATE queue_items SET status = 'archived'
+             WHERE show_id = ?1 AND cloud_request_id IS NULL",
+            params![show_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn save_connected_event(conn: &rusqlite::Connection, event: &CloudEvent) -> Result<i64, SyncError> {
     let now = now_rfc3339();
-    let existing_id: Option<i64> = store
-        .conn()
+    let existing_id: Option<i64> = conn
         .query_row(
             "SELECT id FROM shows WHERE mode = 'connected' AND cloud_event_id = ?1",
             params![event.id],
@@ -82,12 +118,14 @@ pub fn attach_connected_show(store: &Store, event: &CloudEvent) -> Result<ShowRe
 
     let announcement = event.announcement.as_deref().unwrap_or("");
     let id = if let Some(id) = existing_id {
-        store.conn().execute(
+        conn.execute(
             "UPDATE shows
              SET cloud_songbook_id = ?1, join_code = ?2, venue_name = ?3, name = ?4,
                  status = ?5, rotation_mode = ?6,
                  queue_version = MAX(queue_version, ?7),
-                 current_round = ?8, announcement = ?9, updated_at = ?10
+                 queue_snapshot_version = NULL,
+                 current_round = CASE WHEN ?7 >= queue_version THEN ?8 ELSE current_round END,
+                 announcement = ?9, updated_at = ?10
              WHERE id = ?11",
             params![
                 event.songbook_id,
@@ -105,7 +143,7 @@ pub fn attach_connected_show(store: &Store, event: &CloudEvent) -> Result<ShowRe
         )?;
         id
     } else {
-        store.conn().execute(
+        conn.execute(
             "INSERT INTO shows (
                 mode, cloud_event_id, cloud_songbook_id, join_code, venue_name,
                 name, status, rotation_mode, queue_version, current_round,
@@ -125,10 +163,10 @@ pub fn attach_connected_show(store: &Store, event: &CloudEvent) -> Result<ShowRe
                 now,
             ],
         )?;
-        store.conn().last_insert_rowid()
+        conn.last_insert_rowid()
     };
 
-    Ok(get_show(store, id)?)
+    Ok(id)
 }
 
 pub fn connected_pause_show(
@@ -215,14 +253,18 @@ pub(crate) fn poll_and_merge_cloud_queue_with_requests(
     let since = if force_full {
         None
     } else {
-        Some(show.queue_version)
+        store.conn().query_row(
+            "SELECT queue_snapshot_version FROM shows WHERE id = ?1",
+            params![show_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?
     };
 
     match client.poll_host_requests(event_id, since)? {
         PollOutcome::Unchanged { queue_version } => {
             if queue_version > show.queue_version {
                 store.conn().execute(
-                    "UPDATE shows SET queue_version = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE shows SET queue_version = MAX(queue_version, ?1), updated_at = ?2 WHERE id = ?3",
                     params![queue_version, now_rfc3339(), show_id],
                 )?;
             }
@@ -237,23 +279,17 @@ pub(crate) fn poll_and_merge_cloud_queue_with_requests(
             queue_version,
             body,
         } => {
-            let effective_ver = queue_version
-                .max(body.queue_version)
-                .max(show.queue_version);
-            let count = merge_cloud_requests(
+            let snapshot_version = queue_version.max(body.queue_version);
+            let outcome = merge_cloud_requests(
                 store,
                 show_id,
-                effective_ver,
+                snapshot_version,
                 body.current_round,
                 &body.requests,
             )?;
-            Ok((
-                PollSyncOutcome::Merged {
-                    queue_version: effective_ver,
-                    count,
-                },
-                Some(body.requests),
-            ))
+            let requests =
+                matches!(outcome, PollSyncOutcome::Merged { .. }).then_some(body.requests);
+            Ok((outcome, requests))
         }
     }
 }
@@ -264,11 +300,17 @@ fn merge_cloud_requests(
     queue_version: i64,
     current_round: i64,
     requests: &[CloudRequest],
-) -> Result<usize, SyncError> {
+) -> Result<PollSyncOutcome, SyncError> {
     let now = now_rfc3339();
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current_version = require_connected_show(&tx, show_id)?.queue_version;
+    if queue_version < current_version {
+        return Ok(PollSyncOutcome::Unchanged {
+            queue_version: current_version,
+        });
+    }
 
     let pending_cloud_ids: HashSet<String> = {
         let mut stmt = tx.prepare(
@@ -283,6 +325,26 @@ fn merge_cloud_requests(
         params![show_id],
         |row| row.get::<_, i64>(0),
     )? != 0;
+
+    let current_ids: HashSet<_> = requests.iter().map(|req| req.id.as_str()).collect();
+    let previous = {
+        let mut rows = tx.prepare(
+            "SELECT id, cloud_request_id FROM queue_items
+             WHERE show_id = ?1 AND cloud_request_id IS NOT NULL AND status != 'archived'",
+        )?;
+        let rows = rows.query_map(params![show_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, cloud_id) in previous {
+        if !current_ids.contains(cloud_id.as_str()) && !pending_cloud_ids.contains(&cloud_id) {
+            tx.execute(
+                "UPDATE queue_items SET status = 'archived', updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+        }
+    }
 
     for req in requests {
         if pending_cloud_ids.contains(&req.id) {
@@ -381,12 +443,15 @@ fn merge_cloud_requests(
 
     tx.execute(
         "UPDATE shows
-         SET queue_version = MAX(queue_version, ?1), current_round = ?2, updated_at = ?3
+         SET queue_version = ?1, queue_snapshot_version = ?1, current_round = ?2, updated_at = ?3
          WHERE id = ?4",
         params![queue_version, current_round, now, show_id],
     )?;
     tx.commit()?;
-    Ok(requests.len())
+    Ok(PollSyncOutcome::Merged {
+        queue_version,
+        count: requests.len(),
+    })
 }
 
 fn resolve_preferred_track_id(

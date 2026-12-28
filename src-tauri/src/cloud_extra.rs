@@ -300,21 +300,56 @@ pub async fn restart_cloud_event_cmd(
     clear_session: bool,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    let event_id = {
+    let (event_id, status_at_start) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let show = hoster_core::queue::get_show(&store, show_id).map_err(|e| e.to_string())?;
-        show.cloud_event_id
-            .ok_or_else(|| "show is not linked to a cloud event".to_string())?
+        (
+            show.cloud_event_id
+                .ok_or_else(|| "show is not linked to a cloud event".to_string())?,
+            show.status,
+        )
     };
-    tauri::async_runtime::spawn_blocking(move || {
-        let client = build_client()?;
-        client
+    let event = tauri::async_runtime::spawn_blocking(move || {
+        build_client()?
             .restart_event(&event_id, clear_session)
-            .map(|_| ())
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
+    let applied = (|| {
+        let event = serde_json::from_value(event).map_err(|e| e.to_string())?;
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let was_current = hoster_core::queue::recover_session(&store)
+            .map_err(|e| e.to_string())?
+            .active_show
+            .is_some_and(|show| show.id == show_id);
+        hoster_core::queue::sync::apply_connected_restart(
+            &mut store,
+            show_id,
+            &event,
+            &status_at_start,
+            clear_session,
+        )
+        .map_err(|e| e.to_string())?;
+        if clear_session && was_current {
+            let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+            state.playback.stop_stage();
+            tr.scene = hoster_core::stage::StageScene::Idle;
+            tr.is_playing = false;
+            tr.vibe_playing = true;
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(err) = applied {
+        let _ = app.emit_to(
+            "booth",
+            "booth:sync-health",
+            crate::cloud::SyncHealthNotice {
+                status: "warning".into(),
+                message: format!("Show restarted. Updating the booth session failed: {err}"),
+            },
+        );
+    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(())
 }

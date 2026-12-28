@@ -119,12 +119,20 @@ pub fn spawn_sync_loop(
                     fail_streak = 0;
                 }
 
-                let active_connected = recover_session(&bg_store)
-                    .ok()
-                    .and_then(|r| r.active_show)
-                    .filter(|s| s.mode == ShowMode::Connected)
-                    .map(|s| (s.id, s.status == "ended"))
-                    .or_else(|| find_connected_show_with_pending_outbox(&bg_store));
+                let active_connected = match recover_session(&bg_store) {
+                    Ok(session) => match session.active_show {
+                        Some(show) if show.mode == ShowMode::Offline => None,
+                        Some(show) => Some((show.id, false)),
+                        None => find_connected_show_with_pending_outbox(&bg_store),
+                    },
+                    Err(err) => {
+                        let _ = app.emit_to("booth", "booth:sync-health", SyncHealthNotice {
+                            status: "warning".to_string(),
+                            message: err.to_string(),
+                        });
+                        continue;
+                    }
+                };
                 let Some((show_id, is_ended)) = active_connected else {
                     fail_streak = 0;
                     auth_halted = false;
@@ -147,7 +155,8 @@ pub fn spawn_sync_loop(
                 }
 
                 let mut changed = false;
-                let mut sync_err: Option<ClientError> = None;
+                let mut sync_err = None;
+                let mut mutation_retry = None;
                 for _ in 0..8 {
                     match drain_outbox_once(&mut bg_store, &client, show_id) {
                         Ok(
@@ -185,26 +194,32 @@ pub fn spawn_sync_loop(
                             );
                             break;
                         }
-                        Ok(_) => break,
-                        Err(SyncError::Client(ce)) => {
-                            sync_err = Some(ce);
+                        Ok(DrainOutcome::OfflineRetryable { retry_after_secs, .. }) => {
+                            mutation_retry = Some(retry_after_secs);
                             break;
                         }
-                        Err(_) => break,
+                        Ok(DrainOutcome::AuthRequired) => {
+                            sync_err = Some(SyncError::Client(ClientError::Unauthorized));
+                            break;
+                        }
+                        Ok(DrainOutcome::Empty) => break,
+                        Err(err) => {
+                            sync_err = Some(err);
+                            break;
+                        }
                     }
                 }
 
-                if sync_err.is_none() && !is_ended {
+                if sync_err.is_none() && mutation_retry.is_none() && !is_ended {
                     match poll_and_merge_cloud_queue(&mut bg_store, &client, show_id, false) {
                         Ok(PollSyncOutcome::Merged { .. }) => changed = true,
                         Ok(PollSyncOutcome::Unchanged { .. }) => {}
-                        Err(SyncError::Client(ce)) => sync_err = Some(ce),
-                        Err(_) => {}
+                        Err(err) => sync_err = Some(err)
                     }
                 }
 
                 match sync_err {
-                    None => {
+                    None if mutation_retry.is_none() => {
                         if fail_streak > 0 {
                             fail_streak = 0;
                             let _ = app.emit_to(
@@ -217,7 +232,7 @@ pub fn spawn_sync_loop(
                             );
                         }
                     }
-                    Some(ClientError::Unauthorized) => {
+                    Some(SyncError::Client(ClientError::Unauthorized)) => {
                         auth_halted = true;
                         let _ = app.emit_to(
                             "booth",
@@ -228,10 +243,10 @@ pub fn spawn_sync_loop(
                             },
                         );
                     }
-                    Some(ClientError::InsufficientScope {
+                    Some(SyncError::Client(ClientError::InsufficientScope {
                         required_scope,
                         detail,
-                    }) => {
+                    })) => {
                         auth_halted = true;
                         let _ = app.emit_to(
                             "booth",
@@ -242,35 +257,23 @@ pub fn spawn_sync_loop(
                             },
                         );
                     }
-                    Some(ClientError::Retryable {
-                        retry_after_secs, ..
-                    }) => {
-                        fail_streak = fail_streak.saturating_add(1);
-                        next_sleep_ms = compute_backoff_ms(
-                            fail_streak,
-                            retry_after_secs,
-                            u64::from(fail_streak) * 137,
-                        );
-                        let _ = app.emit_to(
-                            "booth",
-                            "booth:sync-health",
-                            SyncHealthNotice {
-                                status: "offline".to_string(),
-                                message: "Offline — Queuing Sync (server busy, backing off)".to_string(),
-                            },
-                        );
-                    }
-                    Some(_) => {
+                    failure => {
+                        let retry_after = mutation_retry.flatten().or(match &failure {
+                            Some(SyncError::Client(ClientError::Retryable { retry_after_secs, .. })) => *retry_after_secs,
+                            _ => None,
+                        });
                         fail_streak = fail_streak.saturating_add(1);
                         next_sleep_ms =
-                            compute_backoff_ms(fail_streak, None, u64::from(fail_streak) * 137);
+                            compute_backoff_ms(fail_streak, retry_after, u64::from(fail_streak) * 137);
+                        let (status, message) = match failure {
+                            Some(error) if !matches!(error, SyncError::Client(_)) =>
+                                ("warning", error.to_string()),
+                            _ => ("offline", "Offline — Queuing Sync".to_string()),
+                        };
                         let _ = app.emit_to(
                             "booth",
                             "booth:sync-health",
-                            SyncHealthNotice {
-                                status: "offline".to_string(),
-                                message: "Offline — Queuing Sync".to_string(),
-                            },
+                            SyncHealthNotice { status: status.to_string(), message },
                         );
                     }
                 }
@@ -356,7 +359,7 @@ pub async fn create_cloud_event_cmd(
 }
 
 #[tauri::command]
-pub async fn cloud_triage_request_cmd(
+pub fn cloud_triage_request_cmd(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, ShellState>,
@@ -378,14 +381,6 @@ pub async fn cloud_triage_request_cmd(
         .map_err(|e| e.to_string())?;
         updated
     };
-    if let Some(db_path) = state.db_path.clone() {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            if let (Ok(mut bg_store), Ok(client)) = (Store::open(&db_path), build_client()) {
-                let _ = drain_outbox_once(&mut bg_store, &client, show_id);
-            }
-        })
-        .await;
-    }
     let _ = build_and_emit_projection(&app, &state);
     Ok(item)
 }

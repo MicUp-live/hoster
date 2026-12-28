@@ -311,3 +311,13 @@
   - Updated `connected-live-show` Playwright walkthrough covering Show Settings + 1-tap Decline + Accept + `409` conflict + external video handoff.
 - **Verification:** `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check && mise run docs:walkthroughs`
 - **Evidence:** `mise run docs:walkthroughs` passed all 4 walkthroughs (0 findings); `MICUP_CONTRACT_FIXTURES_DIR=../server/testdata/contracts mise run check` and `mise run lint:sonar` passed.
+
+## Full Project Review — `68ecda9`
+
+- Passed `mise run check` with sibling server fixtures, 16 UI tests, token lint, and 17 advisory hotspots. Passed `mise run build --locked`.
+- Built `vignette_bridge` and ran `node scripts/vignettes/run.mjs --all` with local Chrome. Passed all 18 beats across four browser walkthroughs.
+- Launched the Linux release binary on virtual Wayland. Verified SQLite creation and startup through the 10-second smoke window. Physical HDMI, audio hardware, live cloud, and macOS/Windows installers remain unverified.
+- Reproduced four queue failures with isolated SQLite and a loopback mock. Accept preserved the old rank after a mutation and `204`. An older snapshot resurrected a completed request. An empty authoritative snapshot retained a prior-session request. A connected walk-up created no outbox row.
+- Reopen acceptance for authoritative rotation and reconciliation (W07), Stage fullscreen recovery (W08), and native launch sign-off (W14). Use the committed user stories and contracts as acceptance criteria.
+
+- Queue reconciliation now separates the poll cursor from mutation fences, rejects stale responses, and archives absent cloud rows. The regression covers Accept, stale snapshots, `204`, and a cleared session. `mise run check` passed.

@@ -172,7 +172,10 @@ fn commit_outbox_applied(
         params![entry.seq, show_id],
     )?;
     tx.execute(
-        "UPDATE shows SET queue_version = MAX(queue_version, ?1), updated_at = ?2 WHERE id = ?3",
+        "UPDATE shows SET queue_version = MAX(queue_version, ?1), updated_at = ?2,
+                          queue_snapshot_version = CASE WHEN queue_snapshot_version >= ?1 THEN NULL
+                                                        ELSE queue_snapshot_version END
+         WHERE id = ?3",
         params![new_ver, now, show_id],
     )?;
     // Only advance subsequent rows when the server incremented by exactly 1
@@ -303,7 +306,10 @@ fn handle_version_conflict(
     expected: i64,
     current: i64,
 ) -> Result<DrainOutcome, SyncError> {
-    // 1. Reload authoritative cloud snapshot (no `since`) and keep the fetched cloud requests.
+    store.conn().execute(
+        "UPDATE shows SET queue_version = MAX(queue_version, ?1) WHERE id = ?2",
+        params![current, show_id],
+    )?;
     let (outcome, fetched_requests) =
         poll_and_merge_cloud_queue_with_requests(store, client, show_id, true)?;
     let authoritative_ver = match outcome {
@@ -314,17 +320,23 @@ fn handle_version_conflict(
     // 2. Retire already-satisfied single-item status ops idempotently, or perform <= 1 bounded auto-rebase.
     if entry.op_kind == "patch_status"
         && let Some(ref cid) = entry.target_cloud_id
+        && let Some(requests) = fetched_requests.as_deref()
     {
         let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)?;
-        let cloud_status = fetched_requests
-            .as_deref()
-            .and_then(|reqs| reqs.iter().find(|r| r.id == *cid))
+        let cloud_status = requests
+            .iter()
+            .find(|r| r.id == *cid)
             .map(|r| r.status.as_str());
+        if cloud_status.is_none() {
+            return quarantine_outbox_entry(
+                store,
+                show_id,
+                entry.seq,
+                "Request is absent from the current cloud session",
+            );
+        }
         if cloud_status == Some(p.status.as_str()) {
-            store.conn().execute(
-                "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
-                params![entry.seq, show_id],
-            )?;
+            retire_outbox_entry(store, show_id, entry.seq)?;
             return Ok(DrainOutcome::RetiredIdempotent {
                 seq: entry.seq,
                 current_queue_version: authoritative_ver,
@@ -407,13 +419,7 @@ pub fn resolve_outbox_conflict(
 ) -> Result<DrainOutcome, SyncError> {
     match choice {
         ConflictChoice::AdoptCloudOrder => {
-            let deleted = store.conn().execute(
-                "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
-                params![seq, show_id],
-            )?;
-            if deleted == 0 {
-                return Err(SyncError::OutboxNotFound(seq));
-            }
+            retire_outbox_entry(store, show_id, seq)?;
             let ver = match poll_and_merge_cloud_queue(store, client, show_id, true)? {
                 PollSyncOutcome::Merged { queue_version, .. }
                 | PollSyncOutcome::Unchanged { queue_version } => queue_version,
@@ -477,19 +483,35 @@ fn is_terminal_client_error(err: &ClientError) -> bool {
 /// Removes a permanently rejected (4xx) outbox entry so it cannot head-of-line block
 /// subsequent valid mutations for the rest of the show.
 fn quarantine_outbox_entry(
-    store: &Store,
+    store: &mut Store,
     show_id: i64,
     seq: i64,
     reason: &str,
 ) -> Result<DrainOutcome, SyncError> {
-    store.conn().execute(
-        "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
-        params![seq, show_id],
-    )?;
+    retire_outbox_entry(store, show_id, seq)?;
     Ok(DrainOutcome::Quarantined {
         seq,
         reason: reason.to_string(),
     })
+}
+
+fn retire_outbox_entry(store: &mut Store, show_id: i64, seq: i64) -> Result<(), SyncError> {
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
+        "DELETE FROM sync_outbox WHERE seq = ?1 AND show_id = ?2",
+        params![seq, show_id],
+    )?;
+    if deleted == 0 {
+        return Err(SyncError::OutboxNotFound(seq));
+    }
+    tx.execute(
+        "UPDATE shows SET queue_snapshot_version = NULL WHERE id = ?1",
+        params![show_id],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn bump_outbox_attempts(store: &Store, seq: i64) -> Result<i64, SyncError> {
