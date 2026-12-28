@@ -35,6 +35,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout server wire contract fixtures
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: micup-live/server
+          path: server-contracts
+          sparse-checkout: testdata/contracts
+          persist-credentials: false
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -76,6 +84,8 @@ jobs:
 
       - name: Run tests and install UI dependencies (Linux/macOS)
         if: runner.os != 'Windows'
+        env:
+          MICUP_CONTRACT_FIXTURES_DIR: ${{ github.workspace }}/server-contracts/testdata/contracts
         run: |
           cargo test --workspace --locked
           mise run ui:install
@@ -97,6 +107,8 @@ jobs:
       - name: Run tests and build UI (Windows)
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          MICUP_CONTRACT_FIXTURES_DIR: ${{ github.workspace }}/server-contracts/testdata/contracts
         run: |
           export RUBBERBAND_LIB_DIR="$(cygpath -w "${VCPKG_INSTALLATION_ROOT}/installed/x64-windows/lib")"
           cargo test --workspace --locked

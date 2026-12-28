@@ -45,6 +45,19 @@ test('CI runs cargo test on macOS/Windows and Release pins Tauri CLI, signing en
   assert.match(release, /SHA256SUMS\.txt/)
 })
 
+test('Every job running the Rust workspace tests checks out and points to the server fixtures', () => {
+  for (const file of ['ci.yml', 'release.yml']) {
+    const text = readFileSync(resolve(WORKFLOWS_DIR, file), 'utf8')
+    for (const job of text.split(/^  [\w-]+:\s*$/m)) {
+      if (!/cargo test --workspace|mise run check\b/.test(job)) continue
+      const checkout = job.indexOf('repository: micup-live/server')
+      assert.ok(checkout >= 0 && checkout < job.search(/cargo test --workspace|mise run check\b/))
+      assert.match(job, /sparse-checkout: testdata\/contracts/)
+      assert.match(job, /MICUP_CONTRACT_FIXTURES_DIR:.*\/testdata\/contracts/)
+    }
+  }
+})
+
 test('stage.css preserves 300:216 CD+G aspect ratio and shortcuts.js preserves Shift on named keys', () => {
   const stageCss = readFileSync(resolve(REPO_ROOT, 'ui/src/stage/stage.css'), 'utf8')
   assert.match(stageCss, /grid-template-rows:\s*minmax\(0,\s*1fr\)\s+auto/)
