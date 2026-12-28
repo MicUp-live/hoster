@@ -15,7 +15,8 @@ use rtrb::Producer;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::playback_vibe::{find_companion_audio, resample_stereo};
+use crate::playback_vibe::resample_stereo;
+use hoster_core::media::find_companion_audio;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreviewStateDto {

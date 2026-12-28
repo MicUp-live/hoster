@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -302,34 +301,6 @@ pub fn spawn_vibe_worker(
             }
         })
         .ok()
-}
-
-pub fn find_companion_audio(path: &Path) -> Option<PathBuf> {
-    let (parent, stem) = (path.parent()?, path.file_stem()?.to_str()?);
-    let mut matches: Vec<(u8, PathBuf)> = fs::read_dir(parent)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter_map(|p| {
-            let s = p.file_stem().and_then(|x| x.to_str())?;
-            if !s.eq_ignore_ascii_case(stem) {
-                return None;
-            }
-            let ext = p.extension().and_then(|x| x.to_str())?.to_ascii_lowercase();
-            let prio = match ext.as_str() {
-                "flac" => 0,
-                "wav" => 1,
-                "m4a" => 2,
-                "mp3" => 3,
-                "ogg" => 4,
-                "opus" => 5,
-                _ => return None,
-            };
-            Some((prio, p))
-        })
-        .collect();
-    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    matches.into_iter().next().map(|(_, p)| p)
 }
 
 /// Anti-aliased windowed-sinc (Lanczos-4) stereo resampler with automatic low-pass

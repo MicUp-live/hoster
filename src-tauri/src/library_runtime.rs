@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::ShellState;
 use crate::commands::require_booth;
-use crate::playback_vibe::find_companion_audio;
+use hoster_core::media::find_companion_audio;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryScanProgress {
@@ -32,14 +32,19 @@ pub struct LibraryScanProgress {
     pub total_to_analyze: usize,
 }
 
-fn rebuild_search_index(app: &AppHandle, store: &Store) {
-    let Ok(tracks) = store.list_tracks() else {
-        return;
-    };
-    let brands = store.list_brand_preferences().unwrap_or_default();
+pub(crate) fn rebuild_search_index(app: &AppHandle, store: &Store) -> Result<(), String> {
     let state = app.state::<ShellState>();
-    let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    *index = SearchIndex::build(tracks, &brands);
+    let generation = state.search_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let tracks = store.list_tracks().map_err(|e| e.to_string())?;
+    let brands = store.list_brand_preferences().map_err(|e| e.to_string())?;
+    let candidate = SearchIndex::build(tracks, &brands);
+    let mut current = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
+    if generation > current.0 {
+        let previous = std::mem::replace(&mut *current, (generation, candidate));
+        drop(current);
+        drop(previous);
+    }
+    Ok(())
 }
 
 fn analyze_single_track(track: &TrackRecord) -> Option<(u64, f64, f64, u64, u64)> {
@@ -174,8 +179,14 @@ pub fn spawn_library_watcher(app: AppHandle, db_path: Option<PathBuf>) -> mpsc::
                     first_pending_at = None;
                     last_event_at = None;
                     if any_mutated {
-                        rebuild_search_index(&app, &bg_store);
-                        let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+                        match rebuild_search_index(&app, &bg_store) {
+                            Ok(()) => {
+                                let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+                            }
+                            Err(error) => {
+                                let _ = app.emit_to("booth", "playback:error", error);
+                            }
+                        }
                     }
                 }
 
@@ -221,8 +232,8 @@ pub async fn scan_library_root_cmd(
         );
 
         let report = scan_root(&mut bg_store, Path::new(&trimmed)).map_err(|e| e.to_string())?;
-        rebuild_search_index(&app_clone, &bg_store);
         let _ = reload_tx.send(());
+        rebuild_search_index(&app_clone, &bg_store)?;
         let _ = app_clone.emit_to("booth", "booth:snapshot-updated", ());
 
         // Background EBU R128 + silence analysis for newly scanned tracks missing loudness metadata.
@@ -295,7 +306,7 @@ pub async fn scan_library_root_cmd(
             if removed_failed > 0 {
                 let _ = bg_store.refresh_library_root_track_count(report.root_id);
             }
-            rebuild_search_index(&app_clone, &bg_store);
+            rebuild_search_index(&app_clone, &bg_store)?;
         }
 
         let valid_indexed = report.indexed.saturating_sub(removed_failed);
@@ -329,44 +340,56 @@ pub fn search_library_cmd(
 ) -> Result<Vec<SongGroup>, String> {
     require_booth(&window)?;
     let index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(index.search(&query, limit.unwrap_or(50)))
+    Ok(index.1.search(&query, limit.unwrap_or(50)))
 }
 
 #[tauri::command]
-pub fn set_brand_preferences_cmd(
+pub async fn set_brand_preferences_cmd(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, ShellState>,
     brands: Vec<String>,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    store
-        .set_brand_preferences(&brands)
-        .map_err(|e| e.to_string())?;
-    let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-    index.set_brand_preferences(&brands);
-    Ok(())
+    let path = state
+        .db_path
+        .clone()
+        .ok_or("persistent SQLite store unavailable")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(path).map_err(|e| e.to_string())?;
+        store
+            .set_brand_preferences(&brands)
+            .map_err(|e| e.to_string())?;
+        rebuild_search_index(&app, &store)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn remove_library_root_cmd(
+pub async fn remove_library_root_cmd(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, ShellState>,
     root_id: i64,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    {
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let path = state
+        .db_path
+        .clone()
+        .ok_or("persistent SQLite store unavailable")?;
+    let handle = app.clone();
+    let reload = state.watcher_reload_tx.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(path).map_err(|e| e.to_string())?;
         store
             .remove_library_root(root_id)
             .map_err(|e| e.to_string())?;
-        let tracks = store.list_tracks().map_err(|e| e.to_string())?;
-        let brands = store.list_brand_preferences().map_err(|e| e.to_string())?;
-        let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-        *index = SearchIndex::build(tracks, &brands);
-    }
-    let _ = state.watcher_reload_tx.send(());
+        let _ = reload.send(());
+        rebuild_search_index(&handle, &store)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app.emit_to("booth", "booth:snapshot-updated", ());
     Ok(())
 }

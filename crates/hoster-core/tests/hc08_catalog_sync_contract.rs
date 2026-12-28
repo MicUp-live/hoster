@@ -246,3 +246,72 @@ fn hc08_manifest_over_50_mib_is_rejected_preflight_and_prefix_remap_preserves_so
     );
     assert_eq!(before_id, after_id);
 }
+
+#[test]
+fn hc08_pulled_track_availability_follows_the_resolved_local_path() {
+    use hoster_core::media::media_path_available;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sidecar = dir.path().join("Fixture - Selection.cdg");
+    let companion = sidecar.with_extension("wav");
+    std::fs::write(&sidecar, []).unwrap();
+    std::fs::create_dir(&companion).unwrap();
+    assert!(!media_path_available(&sidecar, "cdg_pair"));
+
+    let mut store = Store::open_in_memory().unwrap();
+    let track = NewTrack {
+        root_id: None,
+        song_id: "fixture-track".into(),
+        canonical_key: "fixture:::selection".into(),
+        file_path: sidecar.to_string_lossy().into_owned(),
+        format: "cdg_pair".into(),
+        artist: "Fixture".into(),
+        title: "Selection".into(),
+        genre: String::new(),
+        disc: String::new(),
+        brand: String::new(),
+        file_size: 0,
+        mtime_ns: 0,
+    };
+
+    store
+        .upsert_tracks_batch(
+            &[(track.clone(), media_path_available(&sidecar, "cdg_pair"))],
+            "{}",
+        )
+        .unwrap();
+    let first = store.list_tracks().unwrap().remove(0);
+    assert!(!first.is_available);
+    assert_eq!(store.count_available_tracks().unwrap(), 0);
+    store
+        .upsert_track(&NewTrack {
+            file_path: dir.path().join("other.mp3").to_string_lossy().into_owned(),
+            song_id: "other-local-track".into(),
+            ..track.clone()
+        })
+        .unwrap();
+    store
+        .set_setting(
+            "linked_songbook",
+            r#"{"songbook_id":"fixture","songbook_name":"Friendly name"}"#,
+        )
+        .unwrap();
+
+    std::fs::remove_dir(&companion).unwrap();
+    std::fs::write(&companion, []).unwrap();
+    assert!(media_path_available(&sidecar, "cdg_pair"));
+    store
+        .upsert_tracks_batch(
+            &[(track, media_path_available(&sidecar, "cdg_pair"))],
+            r#"{"songbook_id":"fixture"}"#,
+        )
+        .unwrap();
+    let available = store.get_track_by_id(first.id).unwrap().unwrap();
+    assert!(available.is_available);
+    assert_eq!(available.song_id, first.song_id);
+    assert_eq!(store.count_available_tracks().unwrap(), 2);
+    assert_eq!(
+        store.get_setting("linked_songbook").unwrap().as_deref(),
+        Some(r#"{"songbook_id":"fixture","last_synced_count":2,"songbook_name":"Friendly name"}"#)
+    );
+}

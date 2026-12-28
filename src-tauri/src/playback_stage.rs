@@ -18,8 +18,8 @@ use rtrb::Producer;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::playback_vibe::{find_companion_audio, resample_stereo};
-
+use crate::playback_vibe::resample_stereo;
+use hoster_core::media::find_companion_audio;
 pub enum StageWorkerMsg {
     LoadAndPlay(StageTrackLoad),
     SetPaused(bool),
@@ -91,7 +91,7 @@ pub struct StageTrackLoad {
     pub cached_tail_out_ms: Option<u64>,
 }
 
-pub struct ActiveStageDecode {
+struct ActiveStageDecode {
     performance_id: u64,
     pub samples: Vec<f32>,
     pub cursor: usize,
@@ -108,7 +108,7 @@ pub struct ActiveStageDecode {
     pub tail_fade_started: bool,
 }
 
-pub fn prepare_stage_track(
+fn prepare_stage_track(
     load: &StageTrackLoad,
     output_sr: u32,
     db_path: Option<&PathBuf>,
@@ -118,7 +118,7 @@ pub fn prepare_stage_track(
     duration_ms: &Arc<AtomicU64>,
 ) -> Result<ActiveStageDecode, String> {
     media_registry.clear();
-    let mut cdg: Option<CdgPlayer> = None;
+    let mut cdg = None;
     let mut lrc: Option<LrcDocument> = None;
     let visual: StageVisualMode;
     let decoded: DecodedAudio;

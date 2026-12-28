@@ -7,7 +7,6 @@ use hoster_core::client::{
 };
 use hoster_core::library::identity::canonical_key;
 use hoster_core::library::scanner::classify_media_format;
-use hoster_core::library::search::SearchIndex;
 use hoster_core::store::{NewTrack, Store};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -363,29 +362,17 @@ pub async fn pull_songbook_cmd(
     local_prefix: String,
 ) -> Result<PullSongbookReport, String> {
     require_booth(&window)?;
-    let sb_id = songbook_id.clone();
-    let songs = tauri::async_runtime::spawn_blocking(move || {
-        let client = build_client()?;
-        client
-            .list_songbook_songs(&sb_id)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let imported;
-    let mut remapped = 0usize;
-    {
-        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        if !remote_prefix.trim().is_empty() && !local_prefix.trim().is_empty() {
-            let remap_json = serde_json::json!({
-                "songbook_id": songbook_id,
-                "remote_prefix": remote_prefix.trim(),
-                "local_prefix": local_prefix.trim(),
-            });
-            let _ = store.set_setting("songbook_prefix_remap", &remap_json.to_string());
-        }
-
+    let path = state
+        .db_path
+        .clone()
+        .ok_or("persistent SQLite store unavailable")?;
+    let handle = app.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(path).map_err(|e| e.to_string())?;
+        let songs = build_client()?
+            .list_songbook_songs(&songbook_id)
+            .map_err(|e| e.to_string())?;
+        let mut remapped = 0;
         let mut batch = Vec::with_capacity(songs.len());
         for song in songs {
             let raw_loc = song.location.trim();
@@ -394,60 +381,54 @@ pub async fn pull_songbook_cmd(
             }
             let resolved_loc =
                 remap_location_prefix(raw_loc, remote_prefix.trim(), local_prefix.trim());
-            if resolved_loc != raw_loc {
-                remapped += 1;
-            }
-            let fmt = classify_media_format(Path::new(&resolved_loc)).unwrap_or("audio");
-            batch.push(NewTrack {
-                root_id: None,
-                song_id: song.id,
-                canonical_key: canonical_key(&song.artist, &song.title),
-                file_path: resolved_loc,
-                format: fmt.to_string(),
-                artist: song.artist,
-                title: song.title,
-                genre: song.genre,
-                disc: song.disc,
-                brand: song.source,
-                mtime_ns: 0,
-                file_size: 0,
-            });
+            remapped += usize::from(resolved_loc != raw_loc);
+            let path = Path::new(&resolved_loc);
+            let fmt = classify_media_format(path).unwrap_or("audio");
+            let available = hoster_core::media::media_path_available(path, fmt);
+            batch.push((
+                NewTrack {
+                    root_id: None,
+                    song_id: song.id,
+                    canonical_key: canonical_key(&song.artist, &song.title),
+                    file_path: resolved_loc,
+                    format: fmt.to_string(),
+                    artist: song.artist,
+                    title: song.title,
+                    genre: song.genre,
+                    disc: song.disc,
+                    brand: song.source,
+                    mtime_ns: 0,
+                    file_size: 0,
+                },
+                available,
+            ));
         }
-        imported = store
-            .upsert_tracks_batch(&batch)
+        let link = LinkedSongbook {
+            songbook_name: songbook_id.clone(),
+            songbook_id,
+            last_synced_at: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_secs()
+                    .to_string(),
+            ),
+            last_synced_count: 0,
+            remote_prefix: remote_prefix.trim().to_string(),
+            local_prefix: local_prefix.trim().to_string(),
+        };
+        let json = serde_json::to_string(&link).map_err(|err| err.to_string())?;
+        let imported = store
+            .upsert_tracks_batch(&batch, &json)
             .map_err(|e| e.to_string())?;
-
-        let tracks = store.list_tracks().map_err(|e| e.to_string())?;
-        let avail_count = tracks.iter().filter(|t| t.is_available).count();
-        let prev = load_linked_songbook(&store);
-        let name = prev
-            .as_ref()
-            .filter(|p| p.songbook_id == songbook_id)
-            .map(|p| p.songbook_name.clone())
-            .unwrap_or_else(|| songbook_id.clone());
-        save_linked_songbook(
-            &store,
-            &LinkedSongbook {
-                songbook_id: songbook_id.clone(),
-                songbook_name: name,
-                last_synced_at: Some(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs().to_string())
-                        .unwrap_or_default(),
-                ),
-                last_synced_count: avail_count,
-                remote_prefix: remote_prefix.trim().to_string(),
-                local_prefix: local_prefix.trim().to_string(),
-            },
-        );
-        let brands = store.list_brand_preferences().map_err(|e| e.to_string())?;
-        let mut index = state.search_index.lock().unwrap_or_else(|e| e.into_inner());
-        *index = SearchIndex::build(tracks, &brands);
-    }
+        crate::library_runtime::rebuild_search_index(&handle, &store)?;
+        Ok::<_, String>(PullSongbookReport { imported, remapped })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let _ = app.emit_to("booth", "booth:snapshot-updated", ());
-    Ok(PullSongbookReport { imported, remapped })
+    Ok(report)
 }
 
 #[derive(Debug, Deserialize)]

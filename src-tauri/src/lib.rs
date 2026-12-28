@@ -14,7 +14,7 @@ mod stage_turn;
 pub mod transport_commands;
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, mpsc};
 
 use hoster_core::audio::mixer::{MixerConfig, OutputRouting};
@@ -31,7 +31,8 @@ use playback::PlaybackRuntime;
 pub struct ShellState {
     pub db_path: Option<PathBuf>,
     pub store: Mutex<Store>,
-    pub search_index: Mutex<SearchIndex>,
+    pub search_index: Mutex<(u64, SearchIndex)>,
+    pub search_generation: AtomicU64,
     pub media_registry: Arc<StageMediaRegistry>,
     pub display_manager: Mutex<StageDisplayManager>,
     pub stage_capture_open: AtomicBool,
@@ -159,7 +160,8 @@ pub fn run() {
             app.manage(ShellState {
                 db_path: db_path.clone(),
                 store: Mutex::new(store),
-                search_index: Mutex::new(search_index),
+                search_index: Mutex::new((0, search_index)),
+                search_generation: AtomicU64::new(0),
                 media_registry,
                 display_manager: Mutex::new(display_mgr),
                 stage_capture_open: AtomicBool::new(false),

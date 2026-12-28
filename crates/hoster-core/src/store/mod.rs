@@ -108,19 +108,16 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens a file-backed SQLite store with WAL, foreign keys, and checksummed migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         Self::initialize(conn, MIGRATIONS)
     }
 
-    /// Opens an in-memory SQLite store for headless tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         Self::initialize(conn, MIGRATIONS)
     }
 
-    /// Opens a file-backed SQLite store with an explicit migration list (used by HC07 tamper tests).
     pub fn open_with_migrations(
         path: impl AsRef<Path>,
         migrations: &[Migration],
@@ -134,7 +131,6 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-
         apply_migrations(&mut conn, migrations)?;
         Ok(Self { conn })
     }
@@ -183,6 +179,7 @@ impl Store {
         conn: &Connection,
         sql: &str,
         track: &NewTrack,
+        available: bool,
     ) -> Result<(), StoreError> {
         conn.execute(
             sql,
@@ -199,6 +196,7 @@ impl Store {
                 track.brand,
                 track.mtime_ns,
                 track.file_size,
+                available,
             ],
         )?;
         Ok(())
@@ -210,7 +208,7 @@ impl Store {
             "INSERT INTO tracks (
                 root_id, song_id, canonical_key, file_path, format,
                 artist, title, genre, disc, brand, mtime_ns, file_size, is_available
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(file_path) DO UPDATE SET
                 root_id = excluded.root_id, song_id = excluded.song_id,
                 canonical_key = excluded.canonical_key, format = excluded.format,
@@ -223,6 +221,7 @@ impl Store {
                 tail_out_ms = CASE WHEN tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size THEN NULL ELSE tracks.tail_out_ms END,
                 mtime_ns = excluded.mtime_ns, file_size = excluded.file_size, is_available = 1",
             track,
+            true,
         )?;
         let id: i64 = self.conn.query_row(
             "SELECT id FROM tracks WHERE file_path = ?1",
@@ -232,12 +231,15 @@ impl Store {
         Ok(id)
     }
 
-    /// Upserts a batch of tracks in a single SQLite transaction, preserving existing `root_id`.
-    pub fn upsert_tracks_batch(&mut self, tracks: &[NewTrack]) -> Result<usize, StoreError> {
+    pub fn upsert_tracks_batch(
+        &mut self,
+        tracks: &[(NewTrack, bool)],
+        linked_songbook: &str,
+    ) -> Result<usize, StoreError> {
         const SQL: &str = "INSERT INTO tracks (
                 root_id, song_id, canonical_key, file_path, format,
                 artist, title, genre, disc, brand, mtime_ns, file_size, is_available
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(file_path) DO UPDATE SET
                 song_id = excluded.song_id, canonical_key = excluded.canonical_key,
                 format = excluded.format, artist = excluded.artist, title = excluded.title,
@@ -249,11 +251,21 @@ impl Store {
                 tail_out_ms = CASE WHEN (excluded.mtime_ns > 0 OR excluded.file_size > 0) AND (tracks.mtime_ns != excluded.mtime_ns OR tracks.file_size != excluded.file_size) THEN NULL ELSE tracks.tail_out_ms END,
                 mtime_ns = CASE WHEN excluded.mtime_ns > 0 OR excluded.file_size > 0 THEN excluded.mtime_ns ELSE tracks.mtime_ns END,
                 file_size = CASE WHEN excluded.mtime_ns > 0 OR excluded.file_size > 0 THEN excluded.file_size ELSE tracks.file_size END,
-                is_available = 1";
+                is_available = CASE WHEN tracks.root_id IS NULL THEN excluded.is_available ELSE tracks.is_available END";
         let tx = self.conn.transaction()?;
-        for track in tracks {
-            Self::execute_track_upsert(&tx, SQL, track)?;
+        for (track, available) in tracks {
+            Self::execute_track_upsert(&tx, SQL, track, *available)?;
         }
+        tx.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('linked_songbook',
+                json_set(?1, '$.last_synced_count', (SELECT COUNT(*) FROM tracks WHERE is_available = 1)))
+             ON CONFLICT(key) DO UPDATE SET value_json = CASE WHEN json_valid(settings.value_json) THEN CASE
+                    WHEN json_extract(settings.value_json, '$.songbook_id') = json_extract(?1, '$.songbook_id')
+                         AND json_type(settings.value_json, '$.songbook_name') = 'text' THEN
+                    json_set(excluded.value_json, '$.songbook_name', json_extract(settings.value_json, '$.songbook_name'))
+                    ELSE excluded.value_json END ELSE excluded.value_json END",
+            [linked_songbook],
+        )?;
         tx.commit()?;
         Ok(tracks.len())
     }
@@ -348,12 +360,11 @@ impl Store {
     }
 
     pub fn count_available_tracks(&self) -> Result<usize, StoreError> {
-        let count: i64 = self.conn.query_row(
+        Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM tracks WHERE is_available = 1",
             [],
             |row| row.get(0),
-        )?;
-        Ok(count.max(0) as usize)
+        )?)
     }
 
     pub fn set_brand_preferences(&mut self, brands: &[String]) -> Result<(), StoreError> {
