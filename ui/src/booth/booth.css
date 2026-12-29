@@ -181,12 +181,17 @@
 .search-bar,
 .inline-form {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-2);
+  min-inline-size: 0;
 }
 
 .field-input,
 .field-select {
-  flex: 1;
+  flex: 1 1 140px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   min-height: var(--touch-target-min);
   padding: var(--space-2) var(--space-3);
   background-color: var(--color-surface-alt);
@@ -319,6 +324,7 @@
 .library-group,
 .root-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
@@ -327,6 +333,13 @@
   border: var(--border-width) solid var(--color-border);
   border-left: var(--stripe-width) solid var(--color-border-strong);
   border-radius: var(--radius-card);
+  min-inline-size: 0;
+}
+
+.root-item > span {
+  flex: 1 1 180px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .queue-card--onstage {
@@ -429,32 +442,61 @@
 .roots-panel,
 .stack-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   align-content: start;
+  min-inline-size: 0;
 }
 
 .booth-dialog {
-  width: min(520px, 92vw);
-  padding: var(--space-6);
+  inline-size: min(680px, 94vw);
+  max-inline-size: 94vw;
+  max-block-size: 88vh;
+  max-block-size: 88dvh;
+  padding: var(--space-4);
   background-color: var(--color-surface);
   color: var(--color-text);
   border: var(--border-width) solid var(--color-border-strong);
   border-radius: var(--radius-card);
   box-shadow: var(--shadow-sticker);
+  overflow-x: clip;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.booth-dialog:modal {
+  overscroll-behavior: contain;
 }
 
 .booth-dialog::backdrop {
   background-color: var(--color-overlay-backdrop);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .dialog-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
+  min-inline-size: 0;
+}
+
+.dialog-section {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .dialog-header,
 .dialog-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);

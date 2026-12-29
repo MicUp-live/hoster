@@ -241,7 +241,7 @@ export function SyncDialog({
 
         {patConfigured && (
           <>
-            <div class="stack-form">
+            <div class="stack-form dialog-section">
               <span class="field-label">Attach Live micup.live Event</span>
               {events.length === 0 ? (
                 <p class="pane-meta">No active cloud events found.</p>
@@ -277,23 +277,23 @@ export function SyncDialog({
               )}
             </div>
 
-            <div class="stack-form">
+            <div class="stack-form dialog-section">
               <label for="songbook-select" class="field-label">
                 Sync Local Library to Cloud Songbook
               </label>
-              <div class="inline-form">
-                <select
-                  id="songbook-select"
-                  class="field-select"
-                  value={selectedSongbook}
-                  onChange={(e) => setSelectedSongbook(e.currentTarget.value)}
-                >
-                  {songbooks.map((sb) => (
-                    <option key={sb.id} value={sb.id}>
-                      {sb.name} ({sb.song_count} songs)
-                    </option>
-                  ))}
-                </select>
+              <select
+                id="songbook-select"
+                class="field-select"
+                value={selectedSongbook}
+                onChange={(e) => setSelectedSongbook(e.currentTarget.value)}
+              >
+                {songbooks.map((sb) => (
+                  <option key={sb.id} value={sb.id}>
+                    {sb.name} ({sb.song_count} songs)
+                  </option>
+                ))}
+              </select>
+              <div class="dialog-actions">
                 {onLinkSongbook && (
                   <button
                     type="button"
@@ -360,7 +360,7 @@ export function SyncDialog({
             </div>
 
             {onCreateEvent && (
-              <form class="stack-form" onSubmit={handleCreateEvent}>
+              <form class="stack-form dialog-section" onSubmit={handleCreateEvent}>
                 <span class="field-label">Create New Cloud Event</span>
                 <div class="inline-form">
                   <input
@@ -389,7 +389,7 @@ export function SyncDialog({
             )}
 
             {onPullSongbook && (
-              <div class="stack-form">
+              <div class="stack-form dialog-section">
                 <span class="field-label">Pull Cloud Songbook (Secondary Booth Laptop)</span>
                 <div class="inline-form">
                   <input

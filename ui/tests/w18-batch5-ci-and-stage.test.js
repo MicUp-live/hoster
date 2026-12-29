@@ -120,4 +120,11 @@ test('applyProfileTokens sets booth layout CSS vars and shortcuts do not hijack 
   assert.equal(matchKeyboardEvent({ key: ' ', target: buttonTarget }, map), null)
   assert.equal(matchKeyboardEvent({ key: 'Enter', target: tabTarget }, map), null)
   assert.equal(matchKeyboardEvent({ key: 'Enter', ctrlKey: true, target: buttonTarget }, map), 'complete_and_next')
+
+  const boothCss = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/booth.css'), 'utf8')
+  assert.match(boothCss, /\.booth-dialog\s*\{[\s\S]*max-block-size:\s*88dvh/)
+  assert.match(boothCss, /\.booth-dialog\s*\{[\s\S]*overflow-y:\s*auto/)
+  assert.match(boothCss, /\.booth-dialog:modal\s*\{[\s\S]*overscroll-behavior:\s*contain/)
+  assert.match(boothCss, /\.inline-form\s*\{[\s\S]*flex-wrap:\s*wrap/)
+  assert.match(boothCss, /\.field-select\s*\{[\s\S]*min-inline-size:\s*0/)
 })
