@@ -20,7 +20,7 @@ lofty = "0.22"
 midir = "0.10"
 notify = "8"
 pkg-config = "0.3"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rtrb = "0.3"
 rusqlite = { version = "0.35", features = ["bundled"] }
