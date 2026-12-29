@@ -189,7 +189,6 @@
 
 .field-input,
 .field-select {
-  flex: 1 1 140px;
   min-inline-size: 0;
   max-inline-size: 100%;
   min-height: var(--touch-target-min);
@@ -200,6 +199,13 @@
   border-radius: var(--radius-btn);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
+}
+
+.inline-form > .field-input,
+.inline-form > .field-select,
+.announcement-bar > .field-input,
+.search-bar > .field-input {
+  flex: 1 1 140px;
 }
 
 .field-input--compact {

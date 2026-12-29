@@ -66,7 +66,7 @@ export function StageBridge({
         )}
         <button
           type="button"
-          class={previewIsNotNext ? 'btn btn--danger bridge-btn' : 'btn btn--accent bridge-btn'}
+          class={previewIsNotNext ? 'btn btn--sm btn--danger bridge-btn' : 'btn btn--sm btn--accent bridge-btn'}
           disabled={!activeSinger && !previewSinger}
           onClick={handlePrimaryClick}
         >
@@ -74,7 +74,7 @@ export function StageBridge({
         </button>
         <button
           type="button"
-          class="btn btn--go bridge-btn"
+          class="btn btn--sm btn--go bridge-btn"
           disabled={scene !== 'performance'}
           onClick={() => onAction('complete_and_next')}
         >
@@ -82,7 +82,7 @@ export function StageBridge({
         </button>
         <button
           type="button"
-          class={talkoverActive ? 'btn btn--sm btn--accent bridge-btn' : 'btn btn--sm bridge-btn'}
+          class={talkoverActive ? 'btn btn--xs btn--accent bridge-btn' : 'btn btn--xs bridge-btn'}
           aria-pressed={talkoverActive}
           title="Duck music by -18 dB for booth announcements"
           onClick={() => onSetTalkover?.(!talkoverActive)}

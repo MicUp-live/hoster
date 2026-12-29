@@ -2,7 +2,7 @@
 
 .studio-deck-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 212px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 176px minmax(0, 1fr);
   gap: var(--space-3);
   align-items: stretch;
 }
@@ -54,7 +54,9 @@
 
 .deck-monitor {
   width: 100%;
-  height: 108px;
+  flex: 1 1 168px;
+  min-height: 168px;
+  max-height: 240px;
   background-color: var(--color-bg);
   border: var(--border-width) solid var(--color-border-strong);
   border-radius: var(--radius-btn);
@@ -194,6 +196,10 @@
   min-width: 0;
 }
 
+.deck-output-label > .field-select {
+  flex: 1 1 120px;
+}
+
 .deck-routing-select {
   flex: 0 0 auto;
   max-width: 132px;
@@ -228,7 +234,8 @@
   flex-direction: column;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  min-width: 0;
 }
 
 .bridge-brand {
@@ -252,10 +259,23 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  min-width: 0;
+}
+
+.bridge-select-wrap {
+  gap: var(--space-1);
+}
+
+.bridge-select-wrap > .field-select {
+  width: 100%;
+  flex: 0 0 auto;
 }
 
 .bridge-btn {
   width: 100%;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-xs);
 }
 
 .bridge-warn-chip {
