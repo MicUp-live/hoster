@@ -66,8 +66,6 @@ function StageApp() {
 
     let disposed = false
     let unlistenProjection = null
-    let unlistenCdg = null
-    let unlistenTick = null
     if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
       window.__TAURI_INTERNALS__
         .invoke('get_stage_projection_cmd')
@@ -157,8 +155,6 @@ function StageApp() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('dblclick', onDblClick)
       unlistenProjection?.()
-      unlistenCdg?.()
-      unlistenTick?.()
     }
   }, [])
 

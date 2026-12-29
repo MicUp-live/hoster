@@ -290,7 +290,7 @@ export function BoothApp() {
               }
             } catch (err) {
               if (!dspSaved && seq === previewDspSeqRef.current) {
-                previewTickSignal.value = snapshot.preview
+                previewTickSignal.value = currentPv
               }
               throw err
             }
@@ -353,8 +353,8 @@ export function BoothApp() {
         }
         onToggleStageWindow={(open) =>
           runIpc(async () => {
-            setStageWindowOpen(open)
             await invokeTauri('toggle_stage_capture_window_cmd', { open })
+            setStageWindowOpen(open)
           })
         }
         onSetTempo={(tempoRatio) => callAndRefresh('set_tempo_cmd', { tempoRatio })}

@@ -351,6 +351,16 @@ export function QueuePane({
                           <input
                             class="field-input field-input--compact"
                             type="text"
+                            aria-label="Edit song artist"
+                            placeholder="Artist"
+                            value={editDraft.song_artist}
+                            onInput={(e) =>
+                              setEditDraft((d) => ({ ...d, song_artist: e.currentTarget.value }))
+                            }
+                          />
+                          <input
+                            class="field-input field-input--compact"
+                            type="text"
                             aria-label="Edit private booth note"
                             placeholder="Booth note"
                             value={editDraft.notes}

@@ -214,8 +214,10 @@ pub fn spawn_vibe_worker(
                     }
                 }
 
-                let has_audio =
-                    cursor < samples.len() || playlist.as_ref().is_some_and(|pl| !pl.is_empty());
+                let has_audio = cursor < samples.len()
+                    || playlist
+                        .as_ref()
+                        .is_some_and(|pl| !pl.is_empty() && failed_streak < pl.len());
                 let vibe_active = playing && has_audio && vibe_tx.is_some();
                 if vibe_active != last_vibe_active {
                     last_vibe_active = vibe_active;

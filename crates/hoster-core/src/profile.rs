@@ -287,6 +287,22 @@ impl CustomizationProfile {
                         shortcut: "Ctrl+Shift+S".to_string(),
                         action: BoothAction::VibeSkipTrack,
                     },
+                    KeyBinding {
+                        shortcut: "Ctrl+Shift+P".to_string(),
+                        action: BoothAction::VibeTogglePlayPause,
+                    },
+                    KeyBinding {
+                        shortcut: "Ctrl+Shift+D".to_string(),
+                        action: BoothAction::ToggleTalkover,
+                    },
+                    KeyBinding {
+                        shortcut: "Ctrl+Shift+R".to_string(),
+                        action: BoothAction::RestartStage,
+                    },
+                    KeyBinding {
+                        shortcut: "Ctrl+Shift+X".to_string(),
+                        action: BoothAction::StopStage,
+                    },
                 ],
                 midi: vec![
                     MidiBinding {
@@ -372,6 +388,16 @@ impl CustomizationProfile {
         if !(-30.0..=0.0).contains(&self.transitions.vibe_intermission_db) {
             return Err(ProfileValidationError::InvalidTransitionTiming(
                 "vibe_intermission_db",
+            ));
+        }
+        if self.transitions.lead_in_preroll_ms > 10_000 {
+            return Err(ProfileValidationError::InvalidTransitionTiming(
+                "lead_in_preroll_ms",
+            ));
+        }
+        if self.transitions.tail_out_hold_ms > 10_000 {
+            return Err(ProfileValidationError::InvalidTransitionTiming(
+                "tail_out_hold_ms",
             ));
         }
 

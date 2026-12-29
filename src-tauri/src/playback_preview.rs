@@ -88,49 +88,37 @@ fn multiplex_label(mode: MultiplexMode) -> String {
 }
 
 fn decode_preview_media(load: &PreviewTrackLoad, output_sr: u32) -> Result<ActivePreview, String> {
-    let mut cdg: Option<CdgPlayer> = None;
-    let mut lrc: Option<LrcDocument> = None;
-    let visual_kind: String;
-    let decoded = match load.format.as_str() {
+    let (decoded, cdg, lrc, visual_kind) = match load.format.as_str() {
         "cdg_zip" => {
-            let zip = load_cdg_zip_from_path(&load.path)
-                .map_err(|e| format!("preview failed to read CD+G zip: {e}"))?;
-            cdg = Some(CdgPlayer::from_bytes(&zip.cdg_bytes));
-            visual_kind = "cdg".to_string();
-            decode_audio_bytes(zip.audio_bytes, Some(&zip.audio_ext))
-                .map_err(|e| format!("preview failed to decode zip audio: {e}"))?
+            let z = load_cdg_zip_from_path(&load.path).map_err(|e| format!("preview zip: {e}"))?;
+            let dec = decode_audio_bytes(z.audio_bytes, Some(&z.audio_ext))
+                .map_err(|e| format!("preview zip audio: {e}"))?;
+            (dec, Some(CdgPlayer::from_bytes(&z.cdg_bytes)), None, "cdg")
         }
         "cdg_pair" => {
-            let cdg_bytes = fs::read(&load.path)
-                .map_err(|e| format!("preview failed to read CD+G file: {e}"))?;
-            cdg = Some(CdgPlayer::from_bytes(&cdg_bytes));
-            visual_kind = "cdg".to_string();
-            let audio_path = find_companion_audio(&load.path)
-                .ok_or_else(|| "preview companion audio file not found".to_string())?;
-            decode_audio_file(&audio_path)
-                .map_err(|e| format!("preview failed to decode companion audio: {e}"))?
+            let bytes = fs::read(&load.path).map_err(|e| format!("preview CD+G: {e}"))?;
+            let audio =
+                find_companion_audio(&load.path).ok_or("preview companion audio missing")?;
+            let dec = decode_audio_file(&audio).map_err(|e| format!("preview audio: {e}"))?;
+            (dec, Some(CdgPlayer::from_bytes(&bytes)), None, "cdg")
         }
         "audio_lrc" => {
-            let text = fs::read_to_string(&load.path)
-                .map_err(|e| format!("preview failed to read .lrc file: {e}"))?;
-            lrc = Some(LrcDocument::parse(&text));
-            visual_kind = "lrc".to_string();
-            let audio_path = find_companion_audio(&load.path)
-                .ok_or_else(|| "preview companion audio file not found".to_string())?;
-            decode_audio_file(&audio_path)
-                .map_err(|e| format!("preview failed to decode companion audio: {e}"))?
+            let txt = fs::read_to_string(&load.path).map_err(|e| format!("preview .lrc: {e}"))?;
+            let audio =
+                find_companion_audio(&load.path).ok_or("preview companion audio missing")?;
+            let dec = decode_audio_file(&audio).map_err(|e| format!("preview audio: {e}"))?;
+            (dec, None, Some(LrcDocument::parse(&txt)), "lrc")
         }
         "video" => {
-            visual_kind = "video".to_string();
-            decode_audio_file(&load.path)
-                .map_err(|e| format!("preview failed to decode video audio: {e}"))?
+            let dec = decode_audio_file(&load.path).map_err(|e| format!("preview video: {e}"))?;
+            (dec, None, None, "video")
         }
         _ => {
-            visual_kind = "audio".to_string();
-            decode_audio_file(&load.path)
-                .map_err(|e| format!("preview failed to decode audio: {e}"))?
+            let dec = decode_audio_file(&load.path).map_err(|e| format!("preview audio: {e}"))?;
+            (dec, None, None, "audio")
         }
     };
+    let visual_kind = visual_kind.to_string();
 
     let duration_ms = decoded.duration_ms();
     let samples = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
@@ -490,11 +478,7 @@ pub fn spawn_preview_worker(
                 if state.is_playing
                     && let Some(a) = active.as_mut()
                 {
-                    let active_tx = if dedicated_tx.is_some() {
-                        dedicated_tx.as_mut()
-                    } else {
-                        shared_mixer_tx.as_mut()
-                    };
+                    let active_tx = dedicated_tx.as_mut().or(shared_mixer_tx.as_mut());
                     if let Some(tx) = active_tx {
                         while a.pending_cursor < a.pending_frames.len() {
                             if tx.push(a.pending_frames[a.pending_cursor]).is_ok() {
@@ -505,10 +489,19 @@ pub fn spawn_preview_worker(
                             }
                         }
                     } else {
-                        a.pending_cursor = a.pending_frames.len();
+                        state.is_playing = false;
+                        state_dirty = true;
+                        let _ = app.emit_to(
+                            "booth",
+                            "playback:error",
+                            "No audio output is available for Preview playback.",
+                        );
                     }
 
-                    if a.pending_cursor >= a.pending_frames.len() && a.cursor < a.samples.len() {
+                    if state.is_playing
+                        && a.pending_cursor >= a.pending_frames.len()
+                        && a.cursor < a.samples.len()
+                    {
                         let end = (a.cursor + block_samples).min(a.samples.len());
                         let is_final = end >= a.samples.len();
                         a.dsp_out.clear();
@@ -540,10 +533,12 @@ pub fn spawn_preview_worker(
                         None => (raw_pts_ms, false),
                     };
                     state.position_ms = pos_ms;
+                    let lat_ms = ((a.dsp.latency_frames() as u64) * 1_000) / u64::from(output_sr);
+                    let visual_ms = pos_ms.saturating_sub(lat_ms);
 
                     if let Some(cdg) = a.cdg.as_mut()
                         && last_cdg.elapsed() >= Duration::from_millis(33)
-                        && cdg.seek_ms(pos_ms)
+                        && cdg.seek_ms(visual_ms)
                     {
                         last_cdg = Instant::now();
                         let _ = app.emit_to(
@@ -554,7 +549,7 @@ pub fn spawn_preview_worker(
                     }
                     if let Some(lrc) = a.lrc.as_ref() {
                         let lyric = lrc
-                            .active_line_index(pos_ms)
+                            .active_line_index(visual_ms)
                             .and_then(|i| lrc.lines.get(i))
                             .map(|l| l.text.clone())
                             .unwrap_or_default();

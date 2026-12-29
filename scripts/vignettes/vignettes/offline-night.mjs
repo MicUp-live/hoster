@@ -124,7 +124,7 @@ export async function run(runner, { tmpDir }) {
   await runner.snap(
     'history-requeued',
     'Completed Turn & 1-Click Re-Queue Preserving Singer Key',
-    'Completing Alice swells Vibe Bus back in and records her turn in History; clicking ↻ Sing Again re-queues her with +2 st remembered.',
+    'Completing Alice swells BG Music back in and records her turn in History; clicking ↻ Sing Again re-queues her with +2 st remembered.',
     ['booth', 'stage']
   )
 }

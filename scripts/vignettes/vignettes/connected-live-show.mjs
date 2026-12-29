@@ -128,8 +128,8 @@ export async function run(runner, { cloud }) {
 
   await runner.snap(
     'external-video-handoff',
-    'External Video Handoff Ducks Vibe Bus & Holds Up Next',
-    'Launching Charlie’s external video_url ducks Vibe Bus, marks Charlie ON STAGE, and switches Stage TV cleanly until Trent clicks Complete & Vibe.',
+    'External Video Handoff Ducks BG Music & Holds Up Next',
+    'Launching Charlie’s external video_url ducks BG Music, marks Charlie ON STAGE, and switches Stage TV cleanly until Trent clicks Complete & BG Music.',
     ['booth', 'stage']
   )
 
