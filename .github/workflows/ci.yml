@@ -43,7 +43,7 @@ jobs:
             pkg-config \
             shellcheck
 
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           working_directory: hoster
 
@@ -80,7 +80,7 @@ jobs:
       - name: Install Rubber Band
         run: brew install rubberband pkg-config
 
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
       - name: Run Rust workspace tests on macOS
         env:
