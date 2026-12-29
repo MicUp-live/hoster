@@ -339,7 +339,7 @@ fn handle_version_conflict(
                     current_queue_version: authoritative_ver,
                 });
             }
-            false
+            true
         }
         ("patch_status", Some(id), Some(requests)) => {
             let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)?;

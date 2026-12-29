@@ -403,8 +403,16 @@ pub async fn pull_songbook_cmd(
                 available,
             ));
         }
+        let existing_name = store
+            .get_setting("linked_songbook")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<LinkedSongbook>(&raw).ok())
+            .filter(|prev| prev.songbook_id == songbook_id && !prev.songbook_name.is_empty())
+            .map(|prev| prev.songbook_name)
+            .unwrap_or_else(|| songbook_id.clone());
         let link = LinkedSongbook {
-            songbook_name: songbook_id.clone(),
+            songbook_name: existing_name,
             songbook_id,
             last_synced_at: Some(
                 std::time::SystemTime::now()
@@ -413,7 +421,7 @@ pub async fn pull_songbook_cmd(
                     .as_secs()
                     .to_string(),
             ),
-            last_synced_count: 0,
+            last_synced_count: batch.len(),
             remote_prefix: remote_prefix.trim().to_string(),
             local_prefix: local_prefix.trim().to_string(),
         };

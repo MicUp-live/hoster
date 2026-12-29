@@ -136,7 +136,17 @@ pub fn spawn_sync_loop(
                 };
                 let Some((show_id, is_ended)) = active_connected else {
                     fail_streak = 0;
-                    auth_halted = false;
+                    if auth_halted {
+                        auth_halted = false;
+                        let _ = app.emit_to(
+                            "booth",
+                            "booth:sync-health",
+                            SyncHealthNotice {
+                                status: "online".to_string(),
+                                message: String::new(),
+                            },
+                        );
+                    }
                     continue;
                 };
                 if is_ended
@@ -148,12 +158,22 @@ pub fn spawn_sync_loop(
                     auth_halted = false;
                     continue;
                 }
-                let Ok(client) = build_client() else {
-                    continue;
-                };
                 if auth_halted {
                     continue;
                 }
+                let Ok(client) = build_client() else {
+                    auth_halted = true;
+                    let _ = app.emit_to(
+                        "booth",
+                        "booth:sync-health",
+                        SyncHealthNotice {
+                            status: "auth_required".to_string(),
+                            message: "micup.live PAT not configured — open Sync to sign in."
+                                .to_string(),
+                        },
+                    );
+                    continue;
+                };
 
                 let mut changed = false;
                 let mut sync_err = None;

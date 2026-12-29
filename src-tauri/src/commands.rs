@@ -190,12 +190,14 @@ pub fn set_show_status_cmd(
     require_booth(&window)?;
     let show = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let show = set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?;
-        if show.mode == ShowMode::Connected {
+        let current = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if current.mode == ShowMode::Connected {
             connected_enqueue_show_status(&mut store, show_id, &status)
                 .map_err(|e| e.to_string())?;
+            get_show(&store, show_id).map_err(|e| e.to_string())?
+        } else {
+            set_show_status(&store, show_id, &status).map_err(|e| e.to_string())?
         }
-        show
     };
     if status == "ended" {
         state.playback.stop_stage();
@@ -218,13 +220,14 @@ pub fn update_announcement_cmd(
     require_booth(&window)?;
     let show = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let show =
-            update_show_announcement(&store, show_id, &announcement).map_err(|e| e.to_string())?;
-        if show.mode == ShowMode::Connected {
+        let current = get_show(&store, show_id).map_err(|e| e.to_string())?;
+        if current.mode == ShowMode::Connected {
             connected_enqueue_announcement(&mut store, show_id, &announcement)
                 .map_err(|e| e.to_string())?;
+            get_show(&store, show_id).map_err(|e| e.to_string())?
+        } else {
+            update_show_announcement(&store, show_id, &announcement).map_err(|e| e.to_string())?
         }
-        show
     };
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)
@@ -362,8 +365,11 @@ pub fn reorder_queue_cmd(
             if !cloud_ids.is_empty() {
                 connected_reorder_active(&mut store, show_id, &cloud_ids)
                     .map_err(|e| e.to_string())?;
+                list_active_queue(&store, show_id).map_err(|e| e.to_string())?
+            } else {
+                reorder_active_queue(&mut store, show_id, &ordered_ids)
+                    .map_err(|e| e.to_string())?
             }
-            reorder_active_queue(&mut store, show_id, &ordered_ids).map_err(|e| e.to_string())?
         } else {
             reorder_active_queue(&mut store, show_id, &ordered_ids).map_err(|e| e.to_string())?
         }

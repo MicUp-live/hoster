@@ -11,7 +11,7 @@ use hoster_core::audio::mixer::{
 use hoster_core::audio::output::AudioOutputStream;
 use hoster_core::stage::{StageMediaRegistry, StagePerformance, StageVisualMode};
 use rtrb::Producer;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub use crate::playback_preview::{PreviewStateDto, PreviewTrackLoad};
 use crate::playback_preview::{PreviewWorkerMsg, spawn_preview_worker};
@@ -69,26 +69,31 @@ fn start_with_default_fallback(
     device: Option<&str>,
     cfg: MixerConfig,
 ) -> Result<(AudioOutputStream, MixerHandles, Option<String>, MixerConfig), String> {
-    match AudioOutputStream::start(device, cfg) {
-        Ok((stream, handles)) => Ok((stream, handles, device.map(str::to_string), cfg)),
+    let stereo_cfg = MixerConfig {
+        routing: OutputRouting::UnifiedStereo,
+        ..cfg
+    };
+    let (stream, handles, used_dev) = match AudioOutputStream::start(device, cfg) {
+        Ok((s, h)) => (s, h, device.map(str::to_string)),
         Err(first_err) => {
             if device.is_some()
-                && let Ok((stream, handles)) = AudioOutputStream::start(None, cfg)
+                && let Ok((s, h)) = AudioOutputStream::start(None, cfg)
             {
-                return Ok((stream, handles, None, cfg));
+                (s, h, None)
+            } else if cfg.routing == OutputRouting::SplitFourChannel
+                && let Ok((s, h)) = AudioOutputStream::start(None, stereo_cfg)
+            {
+                (s, h, None)
+            } else {
+                return Err(first_err.to_string());
             }
-            if cfg.routing == OutputRouting::SplitFourChannel {
-                let stereo_cfg = MixerConfig {
-                    routing: OutputRouting::UnifiedStereo,
-                    ..cfg
-                };
-                if let Ok((stream, handles)) = AudioOutputStream::start(None, stereo_cfg) {
-                    return Ok((stream, handles, None, stereo_cfg));
-                }
-            }
-            Err(first_err.to_string())
         }
-    }
+    };
+    let eff_cfg = MixerConfig {
+        routing: stream.routing,
+        ..cfg
+    };
+    Ok((stream, handles, used_dev, eff_cfg))
 }
 
 /// Live dual-bus + PFL preview audio runtime owning the `cpal` stream,
@@ -246,6 +251,12 @@ impl PlaybackRuntime {
                                             &host_gain_bits,
                                             &host_talkover,
                                         );
+                                        if let Some(shell) = host_app.try_state::<crate::ShellState>() {
+                                            let mut tr = shell.transport.lock().unwrap_or_else(|e| e.into_inner());
+                                            tr.audio_device = active_dev.clone();
+                                            tr.audio_routing = if active_cfg.routing == OutputRouting::SplitFourChannel { "split_four_channel" } else { "unified_stereo" }.into();
+                                        }
+                                        let _ = host_app.emit_to("booth", "booth:snapshot-updated", ());
                                         let _ = host_app.emit_to(
                                             "booth",
                                             "playback:error",
@@ -507,10 +518,7 @@ impl PlaybackRuntime {
     }
 
     pub fn preview_state(&self) -> PreviewStateDto {
-        self.preview_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock_clone(&self.preview_state)
     }
 
     pub fn load_vibe_folder(&self, folder: PathBuf, shuffle: bool, cursor: usize) {
@@ -553,25 +561,20 @@ impl PlaybackRuntime {
     }
 
     pub fn visual_mode(&self) -> StageVisualMode {
-        self.active_visual
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock_clone(&self.active_visual)
     }
 
     pub fn cue_overview(&self) -> StageCueOverview {
-        self.cue_overview
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock_clone(&self.cue_overview)
     }
 
     pub fn vibe_now_playing(&self) -> Option<String> {
-        self.vibe_now_playing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock_clone(&self.vibe_now_playing)
     }
+}
+
+fn lock_clone<T: Clone>(m: &Mutex<T>) -> T {
+    m.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 impl Drop for PlaybackRuntime {

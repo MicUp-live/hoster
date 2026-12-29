@@ -69,6 +69,10 @@ export function QueuePane({
     setAnnouncementDraft(show?.announcement ?? '')
   }, [show?.id, show?.announcement])
 
+  useEffect(() => {
+    setSettingsOpen(false)
+  }, [show?.id])
+
   const handleAnnouncementSubmit = (e) => {
     e.preventDefault()
     if (show) onUpdateAnnouncement(announcementDraft)

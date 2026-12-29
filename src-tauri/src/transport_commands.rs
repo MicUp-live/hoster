@@ -39,9 +39,11 @@ pub fn save_pat(
 }
 
 #[tauri::command]
-pub fn clear_pat(window: WebviewWindow) -> Result<(), String> {
+pub fn clear_pat(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
     require_booth(&window)?;
-    keyring::delete_pat().map_err(|e| e.to_string())
+    keyring::delete_pat().map_err(|e| e.to_string())?;
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
+    Ok(())
 }
 
 #[tauri::command]

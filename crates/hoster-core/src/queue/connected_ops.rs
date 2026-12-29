@@ -479,19 +479,29 @@ pub fn connected_cancel_item(
     Ok(seq)
 }
 
-/// Enqueues a durable cloud show status transition (`paused`, `active`, `ended`)
-/// in `sync_outbox` so offline transitions sync automatically upon reconnection.
+/// Atomically updates local show status and enqueues a durable cloud show status
+/// transition (`paused`, `active`, `ended`) in `sync_outbox` (HC07).
 pub fn connected_enqueue_show_status(
     store: &mut Store,
     show_id: i64,
     status: &str,
 ) -> Result<i64, SyncError> {
+    if !matches!(status, "active" | "paused" | "ended") {
+        return Err(QueueError::InvalidState("invalid show status").into());
+    }
     let now = now_rfc3339();
     let idempotency_key = Uuid::new_v4().to_string();
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     let show = require_connected_show(&tx, show_id)?;
+    if show.status == "ended" && status != "ended" {
+        return Err(QueueError::InvalidState("cannot reopen an ended show").into());
+    }
+    tx.execute(
+        "UPDATE shows SET status = ?1, updated_at = ?2 WHERE id = ?3",
+        params![status, now, show_id],
+    )?;
     let payload = serde_json::to_string(&ShowStatusOutboxPayload {
         status: status.to_string(),
         songbook_id: show.cloud_songbook_id.clone(),
@@ -508,20 +518,25 @@ pub fn connected_enqueue_show_status(
     Ok(seq)
 }
 
-/// Enqueues a durable cloud show announcement update in `sync_outbox`.
+/// Atomically updates local show announcement and enqueues a durable cloud update in `sync_outbox` (HC07).
 pub fn connected_enqueue_announcement(
     store: &mut Store,
     show_id: i64,
     announcement: &str,
 ) -> Result<i64, SyncError> {
     let now = now_rfc3339();
+    let trimmed = announcement.trim();
     let idempotency_key = Uuid::new_v4().to_string();
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let show = require_connected_show(&tx, show_id)?;
+    let show = require_mutable_connected_show(&tx, show_id)?;
+    tx.execute(
+        "UPDATE shows SET announcement = ?1, updated_at = ?2 WHERE id = ?3",
+        params![trimmed, now, show_id],
+    )?;
     let payload = serde_json::to_string(&AnnouncementOutboxPayload {
-        announcement: announcement.to_string(),
+        announcement: trimmed.to_string(),
     })?;
     tx.execute(
         "INSERT INTO sync_outbox (

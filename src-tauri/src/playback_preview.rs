@@ -464,7 +464,27 @@ pub fn spawn_preview_worker(
                 if shutdown {
                     break;
                 }
-                let _ = &dedicated_stream;
+                if dedicated_stream
+                    .as_ref()
+                    .is_some_and(PreviewOutputStream::stream_failed)
+                {
+                    dedicated_stream = None;
+                    dedicated_tx = None;
+                    active_device = None;
+                    output_sr = mixer_sr;
+                    active = None;
+                    seek_guard = None;
+                    state = PreviewStateDto {
+                        audio_device: None,
+                        ..PreviewStateDto::default()
+                    };
+                    sync_and_emit(&app, &shared_state, &state);
+                    let _ = app.emit_to(
+                        "booth",
+                        "playback:error",
+                        "Preview audio device disconnected — switched to Follow Stage.",
+                    );
+                }
 
                 let mut progressed = false;
                 if state.is_playing
