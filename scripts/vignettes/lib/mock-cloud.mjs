@@ -18,6 +18,9 @@ export async function startMockCloudServer() {
         join_code: 'NEON42',
         status: 'active',
         rotation_mode: 'round_robin',
+        auto_accept: true,
+        allow_key_change: false,
+        max_active_per_singer: 27,
         queue_version: 3,
         current_round: 1,
         announcement: 'Welcome to Neon Lounge Karaoke!',
@@ -116,6 +119,21 @@ export async function startMockCloudServer() {
     }
     if (req.method === 'GET' && p === '/api/v1/events') {
       return send(200, { events: state.events })
+    }
+    const eventRoute = p.match(/^\/api\/v1\/events\/([^/]+)$/)
+    if (eventRoute) {
+      const event = state.events.find((entry) => entry.id === eventRoute[1])
+      if (!event) return send(404, { error: 'not_found' })
+      if (req.method === 'GET') return send(200, event)
+      if (req.method === 'PATCH') {
+        state.lastPolicyPatch = jsonBody
+        Object.assign(event, jsonBody)
+        if (jsonBody.rotation_mode) {
+          for (const request of state.requests) request.rank += 100
+          event.queue_version = ++state.queueVersion
+        }
+        return send(200, event)
+      }
     }
     if (req.method === 'GET' && p === '/api/v1/songbooks') {
       return send(200, { songbooks: state.songbooks })

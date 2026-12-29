@@ -134,8 +134,13 @@ fn decode_preview_media(load: &PreviewTrackLoad, output_sr: u32) -> Result<Activ
 
     let duration_ms = decoded.duration_ms();
     let samples = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
-    let track_lufs = load.cached_lufs.unwrap_or(-14.0);
-    let mut dsp = StageDspChain::new(output_sr, -14.0, track_lufs)
+    let target_lufs = f64::from(
+        hoster_core::profile::CustomizationProfile::default_dark_sticker()
+            .transitions
+            .target_lufs,
+    );
+    let track_lufs = load.cached_lufs.unwrap_or(target_lufs);
+    let mut dsp = StageDspChain::new(output_sr, target_lufs, track_lufs)
         .map_err(|e| format!("preview Rubber Band init failed: {e}"))?;
     dsp.set_semitones(load.semitones);
     dsp.set_tempo_ratio(f64::from(load.tempo_ratio));

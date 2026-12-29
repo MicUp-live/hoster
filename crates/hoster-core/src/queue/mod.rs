@@ -552,7 +552,7 @@ pub fn recover_session(store: &Store) -> Result<RecoveredSession, QueueError> {
     let vibe_cursor: usize = store
         .conn()
         .query_row(
-            "SELECT cursor_idx FROM vibe_sources ORDER BY id ASC LIMIT 1",
+            "SELECT cursor_idx FROM vibe_sources ORDER BY id DESC LIMIT 1",
             [],
             |row| row.get::<_, i64>(0),
         )

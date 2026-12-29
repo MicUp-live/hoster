@@ -21,7 +21,7 @@ fn spawn_mock_server(responses: Vec<MockResp>) -> String {
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
             let mut resp = format!(
-                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
                 body.len()
             );
             for (k, v) in extra_headers {
@@ -96,4 +96,99 @@ fn w13_connected_cancel_enqueues_outbox_and_lifecycle_endpoints_roundtrip() {
     assert_eq!(updated.announcement.as_deref(), Some("Last call!"));
     let restarted = client.restart_event("ev_1", false).unwrap();
     assert_eq!(restarted["restarted"], serde_json::json!(true));
+}
+
+#[test]
+fn w13_connected_show_policies_load_patch_refresh_and_ended_guard() {
+    let base_url = spawn_mock_server(vec![
+        // 1. GET /events/ev_1 with omitted optional fields (HC06 tolerant defaults)
+        (
+            200,
+            r#"{"id":"ev_1","rotation_mode":"round_robin","auto_accept":true,"max_active_per_singer":0}"#.to_string(),
+            vec![],
+        ),
+        // 2. PATCH /events/ev_1 advancing queue_version from 2 -> 3
+        (
+            200,
+            r#"{"id":"ev_1","songbook_id":"sb_1","name":"Sat Night","venue_name":"Dive","join_code":"ABCD","status":"active","rotation_mode":"fair_priority","queue_version":3,"current_round":1}"#.to_string(),
+            vec![],
+        ),
+        // 3. Follow-up GET /events/ev_1/requests triggered by queue_version bump
+        (
+            200,
+            r#"{"queue_version":3,"current_round":1,"requests":[{"id":"req_1","singer_name":"Maya","song_title":"Dreams","song_artist":"Fleetwood Mac","status":"accepted","rank":101,"round":1,"singer_turn":1,"key_change":0,"created_at":"2026-12-26T00:00:00Z"}]}"#.to_string(),
+            vec![("X-Queue-Version", "3")],
+        ),
+        // 4. PATCH /events/ev_1 advancing queue_version 3 -> 4
+        (
+            200,
+            r#"{"id":"ev_1","songbook_id":"sb_1","name":"Sat Night","venue_name":"Dive","join_code":"ABCD","status":"active","rotation_mode":"fcfs","queue_version":4,"current_round":1}"#.to_string(),
+            vec![],
+        ),
+        // 5. Follow-up GET /events/ev_1/requests fails with 500 -> partial refresh warning
+        (500, r#"{"error":"server_error"}"#.to_string(), vec![]),
+    ]);
+
+    let client = MicupClient::new(base_url, Some(SecretToken::new("mk_live_test"))).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    let ev: CloudEvent = serde_json::from_value(serde_json::json!({
+        "id": "ev_1",
+        "songbook_id": "sb_1",
+        "name": "Sat Night",
+        "venue_name": "Dive",
+        "join_code": "ABCD",
+        "status": "active",
+        "rotation_mode": "round_robin",
+        "queue_version": 2,
+        "current_round": 1
+    }))
+    .unwrap();
+    let show = attach_connected_show(&store, &ev).unwrap();
+
+    let policies = client.get_event_policies("ev_1").unwrap();
+    assert_eq!(policies.rotation_mode, "round_robin");
+    assert!(policies.auto_accept);
+    assert!(!policies.allow_write_ins);
+    assert!(!policies.allow_key_change);
+    assert_eq!(policies.max_active_per_singer, 0);
+
+    let refresh_err = hoster_core::queue::sync::update_connected_show_policies(
+        &mut store,
+        &client,
+        show.id,
+        &serde_json::json!({ "rotation_mode": "fair_priority" }),
+    )
+    .unwrap();
+    assert!(refresh_err.is_none());
+    let updated_show = hoster_core::queue::get_show(&store, show.id).unwrap();
+    assert_eq!(updated_show.rotation_mode, "fair_priority");
+    assert_eq!(updated_show.queue_version, 3);
+    let active = hoster_core::queue::list_active_queue(&store, show.id).unwrap();
+    assert_eq!(active[0].local_rank, 101);
+
+    let partial_err = hoster_core::queue::sync::update_connected_show_policies(
+        &mut store,
+        &client,
+        show.id,
+        &serde_json::json!({ "rotation_mode": "fcfs" }),
+    )
+    .unwrap();
+    assert!(partial_err.is_some());
+    assert_eq!(
+        hoster_core::queue::get_show(&store, show.id)
+            .unwrap()
+            .rotation_mode,
+        "fcfs"
+    );
+
+    // Ended show must reject policy mutation locally without hitting network.
+    hoster_core::queue::set_show_status(&store, show.id, "ended").unwrap();
+    let err = hoster_core::queue::sync::update_connected_show_policies(
+        &mut store,
+        &client,
+        show.id,
+        &serde_json::json!({ "rotation_mode": "manual" }),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("ended"));
 }

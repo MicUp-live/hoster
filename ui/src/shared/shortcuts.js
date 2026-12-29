@@ -64,6 +64,16 @@ export function isEditableTarget(target) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable)
 }
 
+export function isInteractiveTarget(target) {
+  if (!target || typeof target.tagName !== 'string') return false
+  const tag = target.tagName.toUpperCase()
+  if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY') return true
+  const role = typeof target.getAttribute === 'function' ? target.getAttribute('role') : target.role
+  return ['button', 'tab', 'slider', 'menuitem', 'checkbox', 'radio', 'switch'].includes(
+    String(role ?? '').toLowerCase()
+  )
+}
+
 export function buildShortcutMap(bindings = []) {
   const map = new Map()
   for (const b of bindings) {
@@ -83,6 +93,9 @@ export function matchKeyboardEvent(event, shortcutMap) {
   if (inOpenDialog) return null
   const hasModifier = Boolean(event.ctrlKey || event.altKey || event.metaKey)
   if (isEditableTarget(event.target) && !hasModifier) {
+    return null
+  }
+  if (!hasModifier && (shortcut === 'enter' || shortcut === 'space') && isInteractiveTarget(event.target)) {
     return null
   }
   return shortcutMap.get(shortcut) ?? null

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { DECLINE_REASON_PRESETS } from './queueHelpers.js'
 
 export function DeclineInlineForm({ singerName, onConfirm, onCancel }) {
@@ -44,13 +44,28 @@ export function DeclineInlineForm({ singerName, onConfirm, onCancel }) {
   )
 }
 
-export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose }) {
-  const [rotationMode, setRotationMode] = useState(show?.rotation_mode ?? 'round_robin')
-  const [autoAccept, setAutoAccept] = useState(Boolean(show?.auto_accept ?? false))
-  const [allowWriteIns, setAllowWriteIns] = useState(show?.allow_write_ins ?? true)
-  const [allowKeyChange, setAllowKeyChange] = useState(show?.allow_key_change ?? true)
-  const [maxActive, setMaxActive] = useState(show?.max_active_per_singer ?? 3)
+const VALID_ROTATION_MODES = new Set(['round_robin', 'fair_priority', 'fcfs', 'manual'])
+
+export function isCompleteShowPolicies(show) {
+  return Boolean(
+    show &&
+      VALID_ROTATION_MODES.has(show.rotation_mode) &&
+      typeof show.auto_accept === 'boolean' &&
+      typeof show.allow_write_ins === 'boolean' &&
+      typeof show.allow_key_change === 'boolean' &&
+      Number.isInteger(show.max_active_per_singer) &&
+      show.max_active_per_singer >= 0
+  )
+}
+
+export function ShowSettingsPanel({ showId, onLoadSettings, onSaveSettings, onRestartShow, onClose }) {
+  const [saved, setSaved] = useState(null)
+  const [draft, setDraft] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [confirmResetClear, setConfirmResetClear] = useState(false)
+  const mounted = useRef(false)
 
   useEffect(() => {
     if (!confirmResetClear) return undefined
@@ -59,24 +74,47 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
   }, [confirmResetClear])
 
   useEffect(() => {
-    if (show?.rotation_mode) setRotationMode(show.rotation_mode)
-    if (typeof show?.auto_accept === 'boolean') setAutoAccept(show.auto_accept)
-    if (typeof show?.allow_write_ins === 'boolean') setAllowWriteIns(show.allow_write_ins)
-    if (typeof show?.allow_key_change === 'boolean') setAllowKeyChange(show.allow_key_change)
-    if (Number.isFinite(show?.max_active_per_singer)) setMaxActive(show.max_active_per_singer)
-  }, [show?.id, show?.rotation_mode, show?.auto_accept, show?.allow_write_ins, show?.allow_key_change, show?.max_active_per_singer])
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
-  const handleSubmit = (e) => {
-    e.preventDefault()
-    onSaveSettings?.({
-      show_id: show.id,
-      rotation_mode: rotationMode,
-      auto_accept: autoAccept,
-      allow_write_ins: allowWriteIns,
-      allow_key_change: allowKeyChange,
-      max_active_per_singer: Number(maxActive) || 3,
+  useEffect(() => {
+    let cancelled = false
+    setError('')
+    onLoadSettings(showId).then((show) => {
+      if (cancelled) return
+      if (!isCompleteShowPolicies(show)) {
+        throw new Error('Incomplete show policies')
+      }
+      setSaved(show)
+      setDraft(show)
+    }).catch((err) => {
+      if (!cancelled) setError(`Could not load show policies. ${err}`)
     })
-    onClose?.()
+    return () => { cancelled = true }
+  }, [showId, onLoadSettings, loadAttempt])
+
+  const update = (field, value) => setDraft((previous) => ({ ...previous, [field]: value }))
+  const disabled = !draft || saving
+
+  const handleSubmit = async (e) => {
+    e.preventDefault()
+    if (disabled) return
+    if (!Number.isInteger(draft.max_active_per_singer) || draft.max_active_per_singer < 0) {
+      setError('Max active songs per singer must be a whole number (0 = unlimited).')
+      return
+    }
+    const changes = Object.entries(draft).filter(([field, value]) => value !== saved[field])
+    setSaving(true)
+    setError('')
+    try {
+      if (changes.length) await onSaveSettings({ show_id: showId, ...Object.fromEntries(changes) })
+      if (mounted.current) onClose()
+    } catch (err) {
+      if (!mounted.current) return
+      setError(`Could not save show policies. ${err}`)
+      setSaving(false)
+    }
   }
 
   return (
@@ -87,8 +125,9 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
           <select
             class="field-select field-select--compact"
             aria-label="Show rotation policy"
-            value={rotationMode}
-            onChange={(e) => setRotationMode(e.currentTarget.value)}
+            value={draft?.rotation_mode ?? ''}
+            disabled={disabled}
+            onChange={(e) => update('rotation_mode', e.currentTarget.value)}
           >
             <option value="round_robin">Round Robin</option>
             <option value="fair_priority">Fair Priority</option>
@@ -102,11 +141,14 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
           <input
             class="field-input field-input--tiny"
             type="number"
-            min="1"
-            max="20"
+            min="0"
+            step="1"
+            required
+            title="0 means unlimited"
             aria-label="Max active songs per singer"
-            value={maxActive}
-            onInput={(e) => setMaxActive(Number(e.currentTarget.value))}
+            value={draft?.max_active_per_singer ?? ''}
+            disabled={disabled}
+            onInput={(e) => update('max_active_per_singer', e.currentTarget.value === '' ? '' : e.currentTarget.valueAsNumber)}
           />
         </label>
       </div>
@@ -115,41 +157,64 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
         <label class="pane-meta">
           <input
             type="checkbox"
-            checked={autoAccept}
-            onChange={(e) => setAutoAccept(e.currentTarget.checked)}
+            checked={draft?.auto_accept ?? false}
+            disabled={disabled}
+            onChange={(e) => update('auto_accept', e.currentTarget.checked)}
           />{' '}
           Auto-accept mobile requests
         </label>
         <label class="pane-meta">
           <input
             type="checkbox"
-            checked={allowWriteIns}
-            onChange={(e) => setAllowWriteIns(e.currentTarget.checked)}
+            checked={draft?.allow_write_ins ?? false}
+            disabled={disabled}
+            onChange={(e) => update('allow_write_ins', e.currentTarget.checked)}
           />{' '}
           Allow write-ins
         </label>
         <label class="pane-meta">
           <input
             type="checkbox"
-            checked={allowKeyChange}
-            onChange={(e) => setAllowKeyChange(e.currentTarget.checked)}
+            checked={draft?.allow_key_change ?? false}
+            disabled={disabled}
+            onChange={(e) => update('allow_key_change', e.currentTarget.checked)}
           />{' '}
           Allow key changes
         </label>
       </div>
 
+      {error ? (
+        <div role="alert" class="show-settings-row">
+          <span>{error}</span>
+          {!draft && (
+            <button
+              type="button"
+              class="btn btn--xs"
+              onClick={() => setLoadAttempt((n) => n + 1)}
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      ) : !draft && <div role="status">Loading show policies…</div>}
       <div class="show-settings-row">
-        <button type="submit" class="btn btn--xs btn--accent">
-          Save Show Policies
+        <button type="submit" class="btn btn--xs btn--accent" disabled={disabled}>
+          {saving ? 'Saving…' : 'Save Show Policies'}
         </button>
         {onRestartShow && (
           <>
             <button
               type="button"
               class="btn btn--xs"
-              onClick={() => {
-                onRestartShow(false)
-                onClose?.()
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true)
+                try {
+                  await onRestartShow(false)
+                  if (mounted.current) onClose?.()
+                } finally {
+                  if (mounted.current) setSaving(false)
+                }
               }}
             >
               Restart (Keep History)
@@ -157,14 +222,20 @@ export function ShowSettingsPanel({ show, onSaveSettings, onRestartShow, onClose
             <button
               type="button"
               class="btn btn--xs btn--danger"
-              onClick={() => {
+              disabled={saving}
+              onClick={async () => {
                 if (!confirmResetClear) {
                   setConfirmResetClear(true)
                   return
                 }
                 setConfirmResetClear(false)
-                onRestartShow(true)
-                onClose?.()
+                setSaving(true)
+                try {
+                  await onRestartShow(true)
+                  if (mounted.current) onClose?.()
+                } finally {
+                  if (mounted.current) setSaving(false)
+                }
               }}
             >
               {confirmResetClear ? 'Confirm Clear?' : <>Restart &amp; Clear</>}

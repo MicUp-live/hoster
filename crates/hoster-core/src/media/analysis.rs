@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::media::decoder::DecodedAudio;
+use crate::profile::TransitionTimings;
 
 #[derive(Debug, Error)]
 pub enum AnalysisError {
@@ -21,6 +22,22 @@ pub struct AnalysisConfig {
     pub tail_out_hold_ms: u64,
     pub first_lyric_ms: Option<u64>,
     pub last_lyric_ms: Option<u64>,
+}
+
+impl AnalysisConfig {
+    pub fn from_transitions(
+        t: &TransitionTimings,
+        first_lyric_ms: Option<u64>,
+        last_lyric_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            silence_threshold_dbfs: t.silence_threshold_dbfs,
+            lead_in_preroll_ms: u64::from(t.lead_in_preroll_ms),
+            tail_out_hold_ms: u64::from(t.tail_out_hold_ms),
+            first_lyric_ms,
+            last_lyric_ms,
+        }
+    }
 }
 
 impl Default for AnalysisConfig {

@@ -89,6 +89,20 @@ pub struct CloudEvent {
     pub ended_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudShowPolicies {
+    #[serde(default)]
+    pub rotation_mode: String,
+    #[serde(default)]
+    pub auto_accept: bool,
+    #[serde(default)]
+    pub allow_write_ins: bool,
+    #[serde(default)]
+    pub allow_key_change: bool,
+    #[serde(default)]
+    pub max_active_per_singer: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HostRequestsResponse {
     #[serde(default)]

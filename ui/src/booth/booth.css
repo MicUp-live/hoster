@@ -100,7 +100,7 @@
 .booth-columns {
   flex: 1;
   display: grid;
-  grid-template-columns: 1.2fr 1fr;
+  grid-template-columns: minmax(0, var(--booth-queue-weight)) minmax(0, var(--booth-library-weight));
   gap: var(--space-4);
   min-height: 0;
 }

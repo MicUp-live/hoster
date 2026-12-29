@@ -170,7 +170,10 @@ pub fn create_offline_show_cmd(
     require_booth(&window)?;
     let show = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        create_offline_show(&store, &name, &venue_name).map_err(|e| e.to_string())?
+        let show = create_offline_show(&store, &name, &venue_name).map_err(|e| e.to_string())?;
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        crate::stage_turn::stop(&state, &mut tr, None);
+        show
     };
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)

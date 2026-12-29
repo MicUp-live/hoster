@@ -8,6 +8,12 @@ export function applyProfileTokens(profile) {
   for (const [key, value] of Object.entries(profile.theme.css_vars)) {
     root.style.setProperty(key, value)
   }
+  const layout = profile.layout
+  if (layout && document.getElementById('app')) {
+    root.style.setProperty('--booth-queue-weight', `${layout.queue_pane_weight}fr`)
+    root.style.setProperty('--booth-library-weight', `${layout.library_pane_weight}fr`)
+    root.style.setProperty('--booth-font-scale', String(layout.font_scale))
+  }
 }
 
 export async function loadCustomizationProfile() {

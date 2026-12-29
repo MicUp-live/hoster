@@ -4,7 +4,7 @@ use hoster_core::audio::dsp::MultiplexMode;
 use hoster_core::audio::mixer::{MixerCommand, MixerConfig, OutputRouting};
 use hoster_core::audio::output::{AudioDeviceInfo, list_output_devices};
 use hoster_core::client::SecretToken;
-use hoster_core::profile::BoothAction;
+use hoster_core::profile::{BoothAction, CustomizationProfile};
 use hoster_core::queue::connected_ops::connected_defer_item;
 use hoster_core::queue::types::{QueueItem, QueueItemPatch, ShowMode};
 use hoster_core::queue::{
@@ -12,7 +12,7 @@ use hoster_core::queue::{
 };
 use hoster_core::stage::{StageProjection, StageScene};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::commands::{TransportState, build_and_emit_projection, build_projection, require_booth};
 use crate::preview_commands::sync_transport_to_item;
@@ -265,12 +265,27 @@ pub fn set_audio_output_cmd(
             tr.talkover_active,
         )
     };
+    let transitions = CustomizationProfile::default_dark_sticker().transitions;
     let cfg = MixerConfig {
+        fade_to_stage_ms: transitions.fade_to_stage_ms,
+        fade_to_vibe_ms: transitions.fade_to_vibe_ms,
         vibe_intermission_db: vibe_db,
         routing: parsed_routing,
         ..MixerConfig::default()
     };
-    let (_sr, eff_routing) = state.playback.reconfigure_audio(cleaned_dev.clone(), cfg)?;
+    state.playback.stop_stage();
+    {
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        tr.scene = StageScene::Idle;
+        tr.is_playing = false;
+    }
+    let (_sr, eff_routing) = match state.playback.reconfigure_audio(cleaned_dev.clone(), cfg) {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = build_and_emit_projection(&app, &state);
+            return Err(err);
+        }
+    };
     let routing_str = if eff_routing == OutputRouting::SplitFourChannel {
         "split_four_channel".to_string()
     } else {
@@ -395,7 +410,13 @@ pub fn dispatch_booth_action_cmd(
                     tr.is_playing = !tr.is_playing;
                     state.playback.set_stage_paused(!tr.is_playing);
                 } else if let Some((show, first)) = active_head {
-                    if action == BoothAction::CallOrStartSinger && tr.scene == StageScene::Idle {
+                    let hold_call = CustomizationProfile::default_dark_sticker()
+                        .stage
+                        .hold_call_to_stage_until_start;
+                    if action == BoothAction::CallOrStartSinger
+                        && tr.scene == StageScene::Idle
+                        && hold_call
+                    {
                         let called = crate::stage_turn::call_singer(&mut store, &show, &first)?;
                         tr.scene = StageScene::CallToStage;
                         tr.is_playing = false;
@@ -412,14 +433,34 @@ pub fn dispatch_booth_action_cmd(
             BoothAction::CompleteAndNext => {
                 if crate::stage_turn::finish(&state, &mut store, &mut tr, None, None)? {
                     state.playback.stop_stage();
+                } else if tr.scene == StageScene::CallToStage
+                    && let Some((show, first)) = active_head
+                {
+                    let track = crate::commands::find_track_for_item(&store, &first);
+                    let disc = track.as_ref().map(|t| t.disc.clone()).unwrap_or_default();
+                    let brand = track.as_ref().map(|t| t.brand.clone()).unwrap_or_default();
+                    if show.mode == ShowMode::Connected {
+                        hoster_core::queue::sync::connected_complete_item(
+                            &mut store, show.id, first.id, &disc, &brand,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else {
+                        hoster_core::queue::complete_item(&store, show.id, first.id, &disc, &brand)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let next_head = list_active_queue(&store, show.id)
+                        .ok()
+                        .and_then(|q| q.into_iter().next());
+                    crate::stage_turn::stop(&state, &mut tr, next_head.as_ref());
                 }
             }
             BoothAction::DeferSingerThree => {
                 if let Some((show, first)) = active_head {
                     if show.mode == ShowMode::Connected {
-                        let _ = connected_defer_item(&mut store, show.id, first.id);
+                        connected_defer_item(&mut store, show.id, first.id)
+                            .map_err(|e| e.to_string())?;
                     } else {
-                        let _ = defer_three(&mut store, show.id, first.id);
+                        defer_three(&mut store, show.id, first.id).map_err(|e| e.to_string())?;
                     }
                     let next_head = list_active_queue(&store, show.id)
                         .ok()
@@ -431,21 +472,23 @@ pub fn dispatch_booth_action_cmd(
                 tr.is_playing = false;
             }
             BoothAction::CycleMultiplex => {
-                tr.multiplex_mode = match tr.multiplex_mode.as_str() {
+                let next_mode = match tr.multiplex_mode.as_str() {
                     "stereo" => "left_mono".to_string(),
                     "left_mono" => "right_mono".to_string(),
                     _ => "stereo".to_string(),
                 };
                 if let Some((_, first)) = active_head {
-                    let _ = edit_queue_item(
+                    edit_queue_item(
                         &store,
                         first.id,
                         QueueItemPatch {
-                            multiplex_mode: Some(tr.multiplex_mode.clone()),
+                            multiplex_mode: Some(next_mode.clone()),
                             ..Default::default()
                         },
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
+                tr.multiplex_mode = next_mode;
                 state
                     .playback
                     .set_multiplex(parse_multiplex(&tr.multiplex_mode));
@@ -460,7 +503,7 @@ pub fn dispatch_booth_action_cmd(
             BoothAction::StopStage => {
                 if let Some((show, first)) = active_head {
                     if show.mode == ShowMode::Offline && first.status == "up_next" {
-                        let _ = stop_stage_item(&store, show.id, first.id);
+                        stop_stage_item(&store, show.id, first.id).map_err(|e| e.to_string())?;
                     }
                     let next_head = list_active_queue(&store, show.id)
                         .ok()
@@ -492,14 +535,15 @@ pub fn dispatch_booth_action_cmd(
                         BoothAction::KeyReset => 0,
                         _ => first.key_change,
                     };
-                    let _ = edit_queue_item(
+                    edit_queue_item(
                         &store,
                         first.id,
                         QueueItemPatch {
                             key_change: Some(next_key),
                             ..Default::default()
                         },
-                    );
+                    )
+                    .map_err(|e| e.to_string())?;
                     state.playback.set_semitones(next_key);
                 }
             }
@@ -508,6 +552,7 @@ pub fn dispatch_booth_action_cmd(
     }
 
     let _ = build_and_emit_projection(&app, &state);
+    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
     let tr = state
         .transport
         .lock()

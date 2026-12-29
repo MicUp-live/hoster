@@ -20,7 +20,7 @@ export class BoothErrorBoundary extends Component {
             </p>
             <button
               type="button"
-              class="btn btn--primary btn--sm"
+              class="btn btn--accent btn--sm"
               onClick={() => this.setState({ error: null })}
             >
               Recover Console

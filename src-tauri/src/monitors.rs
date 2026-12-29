@@ -83,11 +83,33 @@ fn set_output_fullscreen(
     let window = win.gtk_window()?;
     let screen = WidgetExt::screen(&window)
         .ok_or_else(|| tauri::Error::AssetNotFound("stage display screen".into()))?;
-    let index = available
-        .iter()
-        .position(|m| m.id == monitor.id)
-        .ok_or_else(|| tauri::Error::AssetNotFound("stage display monitor".into()))?;
-    window.fullscreen_on_monitor(&screen, index as i32);
+    // Match GDK monitor index by geometry/scale rather than assuming tao's Vec index
+    // matches GDK's monitor order across HDMI hot-plugs (HC04).
+    let display = screen.display();
+    let gdk_index = (0..display.n_monitors()).find(|&idx| {
+        let Some(m) = display.monitor(idx) else {
+            return false;
+        };
+        let geo = m.geometry();
+        let scale = m.scale_factor().max(1);
+        (geo.x() == monitor.x
+            && geo.y() == monitor.y
+            && geo.width() as u32 == monitor.width
+            && geo.height() as u32 == monitor.height)
+            || (geo.x() * scale == monitor.x
+                && geo.y() * scale == monitor.y
+                && (geo.width() * scale) as u32 == monitor.width
+                && (geo.height() * scale) as u32 == monitor.height)
+    });
+    let index = match gdk_index {
+        Some(idx) => idx,
+        None => available
+            .iter()
+            .position(|m| m.id == monitor.id)
+            .ok_or_else(|| tauri::Error::AssetNotFound("stage display monitor".into()))?
+            as i32,
+    };
+    window.fullscreen_on_monitor(&screen, index);
     Ok(())
 }
 

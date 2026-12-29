@@ -92,7 +92,7 @@ fn hc08_songbook_sync_fixture_push_pull_cursor_pagination_and_scope_denials() {
             };
 
             let mut resp = format!(
-                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
                 body.len()
             );
             for (k, v) in headers {

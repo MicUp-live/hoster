@@ -9,9 +9,10 @@ use hoster_core::audio::dsp::{MultiplexMode, StageDspChain};
 use hoster_core::audio::mixer::{AudioClock, BusState, MixerCommand, StagePcmFrame};
 use hoster_core::media::analysis::{AnalysisConfig, analyze_pcm, compute_waveform_peaks};
 use hoster_core::media::cdg::{CDG_HEIGHT, CDG_WIDTH, CdgPlayer};
-use hoster_core::media::decoder::{DecodedAudio, decode_audio_bytes, decode_audio_file};
+use hoster_core::media::decoder::{decode_audio_bytes, decode_audio_file};
 use hoster_core::media::lrc::LrcDocument;
 use hoster_core::media::zip_archive::load_cdg_zip_from_path;
+use hoster_core::profile::CustomizationProfile;
 use hoster_core::stage::{StageMediaRegistry, StageVisualMode};
 use hoster_core::store::Store;
 use rtrb::Producer;
@@ -118,63 +119,54 @@ fn prepare_stage_track(
     duration_ms: &Arc<AtomicU64>,
 ) -> Result<ActiveStageDecode, String> {
     media_registry.clear();
-    let mut cdg = None;
-    let mut lrc: Option<LrcDocument> = None;
-    let visual: StageVisualMode;
-    let decoded: DecodedAudio;
-
-    match load.format.as_str() {
+    let cdg_visual = || StageVisualMode::CdgCanvas {
+        width: CDG_WIDTH as u32,
+        height: CDG_HEIGHT as u32,
+    };
+    let (decoded, cdg, lrc, visual) = match load.format.as_str() {
         "cdg_zip" => {
-            let zip_media = load_cdg_zip_from_path(&load.path)
-                .map_err(|e| format!("failed to read CD+G zip: {e}"))?;
-            decoded = decode_audio_bytes(zip_media.audio_bytes, Some(&zip_media.audio_ext))
-                .map_err(|e| format!("failed to decode zip audio: {e}"))?;
-            cdg = Some(CdgPlayer::from_bytes(&zip_media.cdg_bytes));
-            visual = StageVisualMode::CdgCanvas {
-                width: CDG_WIDTH as u32,
-                height: CDG_HEIGHT as u32,
-            };
+            let z = load_cdg_zip_from_path(&load.path).map_err(|e| format!("CD+G zip: {e}"))?;
+            let dec = decode_audio_bytes(z.audio_bytes, Some(&z.audio_ext))
+                .map_err(|e| format!("zip audio: {e}"))?;
+            (
+                dec,
+                Some(CdgPlayer::from_bytes(&z.cdg_bytes)),
+                None,
+                cdg_visual(),
+            )
         }
         "cdg_pair" => {
-            let cdg_bytes =
-                fs::read(&load.path).map_err(|e| format!("failed to read CD+G file: {e}"))?;
-            let audio_path = find_companion_audio(&load.path)
-                .ok_or_else(|| "companion audio file not found for .cdg".to_string())?;
-            decoded = decode_audio_file(&audio_path)
-                .map_err(|e| format!("failed to decode companion audio: {e}"))?;
-            cdg = Some(CdgPlayer::from_bytes(&cdg_bytes));
-            visual = StageVisualMode::CdgCanvas {
-                width: CDG_WIDTH as u32,
-                height: CDG_HEIGHT as u32,
-            };
+            let bytes = fs::read(&load.path).map_err(|e| format!("CD+G read: {e}"))?;
+            let audio = find_companion_audio(&load.path).ok_or("companion audio not found")?;
+            let dec = decode_audio_file(&audio).map_err(|e| format!("companion audio: {e}"))?;
+            (dec, Some(CdgPlayer::from_bytes(&bytes)), None, cdg_visual())
         }
         "audio_lrc" => {
-            let lrc_text = fs::read_to_string(&load.path)
-                .map_err(|e| format!("failed to read .lrc file: {e}"))?;
-            let doc = LrcDocument::parse(&lrc_text);
-            let audio_path = find_companion_audio(&load.path)
-                .ok_or_else(|| "companion audio file not found for .lrc".to_string())?;
-            decoded = decode_audio_file(&audio_path)
-                .map_err(|e| format!("failed to decode companion audio: {e}"))?;
+            let txt = fs::read_to_string(&load.path).map_err(|e| format!(".lrc read: {e}"))?;
+            let doc = LrcDocument::parse(&txt);
+            let audio = find_companion_audio(&load.path).ok_or("companion audio not found")?;
+            let dec = decode_audio_file(&audio).map_err(|e| format!("companion audio: {e}"))?;
             let lines = doc.lines.iter().map(|l| l.text.clone()).collect();
-            lrc = Some(doc);
-            visual = StageVisualMode::Lrc {
-                lines,
-                active_index: None,
-            };
+            (
+                dec,
+                None,
+                Some(doc),
+                StageVisualMode::Lrc {
+                    lines,
+                    active_index: None,
+                },
+            )
         }
         "video" => {
-            decoded = decode_audio_file(&load.path)
-                .map_err(|e| format!("failed to decode video audio track: {e}"))?;
-            let token = media_registry.rotate_token(&load.path);
-            visual = StageVisualMode::Video { media_token: token };
+            let dec = decode_audio_file(&load.path).map_err(|e| format!("video audio: {e}"))?;
+            let media_token = media_registry.rotate_token(&load.path);
+            (dec, None, None, StageVisualMode::Video { media_token })
         }
         _ => {
-            decoded = decode_audio_file(&load.path)
-                .map_err(|e| format!("failed to decode audio file: {e}"))?;
-            visual = StageVisualMode::Visualizer;
+            let dec = decode_audio_file(&load.path).map_err(|e| format!("audio decode: {e}"))?;
+            (dec, None, None, StageVisualMode::Visualizer)
         }
-    }
+    };
 
     let first_lyric_ms = cdg
         .as_ref()
@@ -185,6 +177,8 @@ fn prepare_stage_track(
         .and_then(CdgPlayer::last_draw_ms)
         .or_else(|| lrc.as_ref().and_then(LrcDocument::last_lyric_ms));
 
+    let transitions = CustomizationProfile::default_dark_sticker().transitions;
+    let target_lufs = f64::from(transitions.target_lufs);
     let (track_lufs, lead_in_ms, tail_out_ms) = match (
         load.cached_lufs,
         load.cached_lead_in_ms,
@@ -192,11 +186,7 @@ fn prepare_stage_track(
     ) {
         (Some(lufs), Some(lead), Some(tail)) => (lufs, lead, tail),
         _ => {
-            let cfg = AnalysisConfig {
-                first_lyric_ms,
-                last_lyric_ms,
-                ..AnalysisConfig::default()
-            };
+            let cfg = AnalysisConfig::from_transitions(&transitions, first_lyric_ms, last_lyric_ms);
             if let Ok(analysis) = analyze_pcm(&decoded, &cfg) {
                 if let (Some(tid), Some(db)) = (load.track_id, db_path)
                     && let Ok(store) = Store::open(db)
@@ -216,14 +206,14 @@ fn prepare_stage_track(
                     analysis.tail_out_ms,
                 )
             } else {
-                (-14.0, 0, decoded.duration_ms())
+                (target_lufs, 0, decoded.duration_ms())
             }
         }
     };
 
     let waveform_peaks = compute_waveform_peaks(&decoded.samples, 96);
     let samples = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
-    let mut dsp = StageDspChain::new(output_sr, -14.0, track_lufs)
+    let mut dsp = StageDspChain::new(output_sr, target_lufs, track_lufs)
         .map_err(|e| format!("Rubber Band DSP init failed: {e}"))?;
     dsp.set_semitones(load.semitones);
     dsp.set_tempo_ratio(f64::from(load.tempo_ratio));
@@ -284,6 +274,11 @@ pub fn spawn_stage_worker(
             let mut seek_guard: Option<(u64, Instant)> = None;
             let mut last_tick = Instant::now();
             let mut last_cdg = Instant::now();
+            let fade_ms = u64::from(
+                CustomizationProfile::default_dark_sticker()
+                    .transitions
+                    .fade_to_vibe_ms,
+            );
             let clear_stage =
                 |active: &mut Option<ActiveStageDecode>,
                  paused: &mut bool,
@@ -491,7 +486,7 @@ pub fn spawn_stage_worker(
                         && !a.tail_fade_started
                         && a.tail_out_ms > 0
                         && a.tail_out_ms < track_dur
-                        && pts_ms.saturating_add(2_000) >= a.tail_out_ms
+                        && pts_ms.saturating_add(fade_ms) >= a.tail_out_ms
                     {
                         a.tail_fade_started = true;
                         push_mixer_cmds(&cmd_tx, &[MixerCommand::FinishStage]);
@@ -543,11 +538,6 @@ pub fn spawn_stage_worker(
                                     active_visual.lock().unwrap_or_else(|e| e.into_inner());
                                 if let StageVisualMode::Lrc { active_index, .. } = &mut *vis {
                                     *active_index = idx;
-                                } else {
-                                    *vis = StageVisualMode::Lrc {
-                                        lines: lrc.lines.iter().map(|l| l.text.clone()).collect(),
-                                        active_index: idx,
-                                    };
                                 }
                             }
                         }
@@ -566,29 +556,37 @@ pub fn spawn_stage_worker(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    let stage_tick = StagePlaybackTick {
-                        audio_pts_ms: pts,
-                        is_playing: playing,
-                        tempo_ratio: tempo,
-                        visual_mode: vis.clone(),
-                    };
-                    let booth_tick = PlaybackTick {
-                        audio_pts_ms: pts,
-                        duration_ms: duration_ms.load(Ordering::Relaxed),
-                        is_playing: playing,
-                        tempo_ratio: tempo,
-                        visual_mode: vis,
-                        vibe_now_playing: vibe_now_playing
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone(),
-                        cue: cue_overview
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone(),
-                    };
-                    let _ = app.emit_to("booth", "playback:tick", &booth_tick);
-                    let _ = app.emit_to("stage", "playback:tick", &stage_tick);
+                    let _ = app.emit_to(
+                        "stage",
+                        "playback:tick",
+                        &StagePlaybackTick {
+                            audio_pts_ms: pts,
+                            is_playing: playing,
+                            tempo_ratio: tempo,
+                            visual_mode: vis.clone(),
+                        },
+                    );
+                    let vibe_now = vibe_now_playing
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let cue = cue_overview
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let _ = app.emit_to(
+                        "booth",
+                        "playback:tick",
+                        &PlaybackTick {
+                            audio_pts_ms: pts,
+                            duration_ms: duration_ms.load(Ordering::Relaxed),
+                            is_playing: playing,
+                            tempo_ratio: tempo,
+                            visual_mode: vis,
+                            vibe_now_playing: vibe_now,
+                            cue,
+                        },
+                    );
                 }
 
                 if !progressed {

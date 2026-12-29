@@ -162,7 +162,7 @@ function StageApp() {
     }
   }, [])
 
-  const showCornerQr = profileSignal.value?.stage?.show_corner_qr_during_performance ?? true
+  const stageProfile = profileSignal.value?.stage
 
   const proj = stageProjectionSignal.value
   const resetKey = `${proj?.scene ?? 'idle'}:${proj?.on_stage?.singer_name ?? ''}:${proj?.visual_mode?.kind ?? ''}`
@@ -173,7 +173,7 @@ function StageApp() {
         projection={proj}
         cdgSignal={cdgFrameSignal}
         tickSignal={stageTickSignal}
-        showCornerQr={showCornerQr}
+        stageProfile={stageProfile}
       />
     </StageErrorBoundary>
   )

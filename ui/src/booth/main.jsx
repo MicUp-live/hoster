@@ -24,6 +24,8 @@ import {
 } from './liveSignals.js'
 import { collectTonightSingers } from './queueHelpers.js'
 
+const loadShowSettings = (showId) => invokeTauri('get_cloud_show_settings_cmd', { showId })
+
 export function BoothApp() {
   const searchInputRef = useRef(null)
   const handleActionRef = useRef(null)
@@ -420,9 +422,11 @@ export function BoothApp() {
             snapshot.active_show &&
             callAndRefresh('set_show_status_cmd', { showId: snapshot.active_show.id, status })
           }
-          onSaveShowSettings={(patch) =>
-            callAndRefresh('update_cloud_show_settings_cmd', { patch })
-          }
+          onLoadShowSettings={loadShowSettings}
+          onSaveShowSettings={async (patch) => {
+            await invokeTauri('update_cloud_show_settings_cmd', { patch })
+            await refresh().catch(reportError)
+          }}
           onDeclineItem={(itemId, declineReason) =>
             snapshot.active_show &&
             callAndRefresh('decline_queue_item_cmd', {

@@ -203,3 +203,8 @@
   font-size: var(--text-sm);
   color: var(--color-text-muted);
 }
+
+
+.stage-viewport[data-ambient="true"] {
+  background-image: radial-gradient(ellipse at bottom, var(--color-surface), var(--color-bg));
+}

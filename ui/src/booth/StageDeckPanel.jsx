@@ -4,6 +4,7 @@ import { stageTickSignal } from './liveSignals.js'
 import { formatDurationMs } from './queueHelpers.js'
 
 export function StageDeckPanel({
+  showWaveformCues = true,
   transport: transportProp,
   activeSinger,
   stageProjection = null,
@@ -136,8 +137,8 @@ export function StageDeckPanel({
             </div>
           )}
           <div class="waveform-playhead" style={{ width: `${pct.toFixed(2)}%` }} />
-          {leadPct > 0 && <span class="waveform-cue waveform-cue--lead" style={{ left: `${leadPct}%` }} />}
-          {tailPct > 0 && <span class="waveform-cue waveform-cue--tail" style={{ left: `${tailPct}%` }} />}
+          {showWaveformCues && leadPct > 0 && <span class="waveform-cue waveform-cue--lead" style={{ left: `${leadPct}%` }} />}
+          {showWaveformCues && tailPct > 0 && <span class="waveform-cue waveform-cue--tail" style={{ left: `${tailPct}%` }} />}
         </div>
         <span class="cue-marker cue-marker--tail">{formatDurationMs(durationMs)}</span>
       </div>

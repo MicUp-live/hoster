@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use hoster_core::client::{
-    CatalogImportManifest, CatalogImportTrack, ClientError, CloudSongbook, ImportJobStatus,
-    remap_location_prefix,
+    CatalogImportManifest, CatalogImportTrack, ClientError, CloudShowPolicies, CloudSongbook,
+    ImportJobStatus, remap_location_prefix,
 };
 use hoster_core::library::identity::canonical_key;
 use hoster_core::library::scanner::classify_media_format;
@@ -441,6 +441,31 @@ pub struct CloudShowSettingsPatch {
     pub max_active_per_singer: Option<i64>,
 }
 
+fn linked_event_id(state: &ShellState, show_id: i64) -> Result<String, String> {
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    hoster_core::queue::get_show(&store, show_id)
+        .map_err(|e| e.to_string())?
+        .cloud_event_id
+        .ok_or_else(|| "show is not linked to a micup.live cloud event".to_string())
+}
+
+#[tauri::command]
+pub async fn get_cloud_show_settings_cmd(
+    window: WebviewWindow,
+    state: State<'_, ShellState>,
+    show_id: i64,
+) -> Result<CloudShowPolicies, String> {
+    require_booth(&window)?;
+    let event_id = linked_event_id(&state, show_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        build_client()?
+            .get_event_policies(&event_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn update_cloud_show_settings_cmd(
     app: AppHandle,
@@ -449,17 +474,20 @@ pub async fn update_cloud_show_settings_cmd(
     patch: CloudShowSettingsPatch,
 ) -> Result<(), String> {
     require_booth(&window)?;
-    let event_id = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let show =
-            hoster_core::queue::get_show(&store, patch.show_id).map_err(|e| e.to_string())?;
-        show.cloud_event_id
-            .ok_or_else(|| "show is not linked to a micup.live cloud event".to_string())?
-    };
+    let path = state
+        .db_path
+        .clone()
+        .ok_or("persistent SQLite store unavailable")?;
+    let show_id = patch.show_id;
 
-    let rotation_mode = patch.rotation_mode.clone();
     let mut body = serde_json::Map::new();
-    if let Some(ref rot) = rotation_mode {
+    if let Some(rot) = patch.rotation_mode {
+        if !matches!(
+            rot.as_str(),
+            "round_robin" | "fair_priority" | "fcfs" | "manual"
+        ) {
+            return Err(format!("invalid rotation_mode: {rot}"));
+        }
         body.insert("rotation_mode".to_string(), serde_json::json!(rot));
     }
     if let Some(v) = patch.auto_accept {
@@ -472,27 +500,36 @@ pub async fn update_cloud_show_settings_cmd(
         body.insert("allow_key_change".to_string(), serde_json::json!(v));
     }
     if let Some(v) = patch.max_active_per_singer {
-        body.insert(
-            "max_active_per_singer".to_string(),
-            serde_json::json!(v.clamp(1, 20)),
-        );
+        if v < 0 {
+            return Err("max_active_per_singer must be >= 0 (0 = unlimited)".to_string());
+        }
+        body.insert("max_active_per_singer".to_string(), serde_json::json!(v));
+    }
+    if body.is_empty() {
+        return Ok(());
     }
     let payload = serde_json::Value::Object(body);
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let refresh_error = tauri::async_runtime::spawn_blocking(move || {
+        let _sync = crate::cloud::QUEUE_SYNC
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut store = Store::open(path).map_err(|e| e.to_string())?;
         let client = build_client()?;
-        client
-            .update_event(&event_id, &payload)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        hoster_core::queue::sync::update_connected_show_policies(
+            &mut store, &client, show_id, &payload,
+        )
+        .map_err(|err| err.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    if let Some(ref rot) = rotation_mode {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        hoster_core::queue::update_show_rotation_mode(&store, patch.show_id, rot)
-            .map_err(|e| e.to_string())?;
+    if let Some(error) = refresh_error {
+        let _ = app.emit_to(
+            "booth",
+            "playback:error",
+            format!("Show policies saved. Local refresh failed. {error}"),
+        );
     }
 
     let _ = build_and_emit_projection(&app, &state);

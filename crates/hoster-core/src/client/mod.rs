@@ -291,6 +291,12 @@ impl MicupClient {
         decode_json_response(resp)
     }
 
+    pub fn get_event_policies(&self, event_id: &str) -> Result<CloudShowPolicies, ClientError> {
+        let url = format!("{}/events/{}", self.base_url, pct_encode(event_id));
+        let resp = self.send_authed(self.http.get(&url))?;
+        decode_json_response(resp)
+    }
+
     pub fn update_event(
         &self,
         event_id: &str,

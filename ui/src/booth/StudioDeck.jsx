@@ -2,6 +2,7 @@ import { PreviewDeckPanel } from './PreviewDeckPanel.jsx'
 import { StageBridge } from './StageBridge.jsx'
 import { StageDeckPanel } from './StageDeckPanel.jsx'
 import { previewQueueItemIdSignal } from './liveSignals.js'
+import { profileSignal } from '../shared/profile.js'
 import './decks.css'
 
 export function StudioDeck(props) {
@@ -11,8 +12,11 @@ export function StudioDeck(props) {
   const preppedIdx = preppedId ? queue.findIndex((q) => q.id === preppedId) : -1
   const preppedItem = preppedIdx >= 0 ? queue[preppedIdx] : null
 
+  const layout = profileSignal.value?.layout
+  const showWaveformCues = layout?.show_waveform_cues ?? true
+
   return (
-    <header class="studio-deck-grid" aria-label="OBS Studio Mode Dual Deck Console">
+    <header class="studio-deck-grid" data-compact={String(layout?.compact_transport ?? true)} aria-label="OBS Studio Mode Dual Deck Console">
       <PreviewDeckPanel
         preview={props.preview}
         previewCdgRgba={props.previewCdgRgba}
@@ -48,6 +52,7 @@ export function StudioDeck(props) {
       />
 
       <StageDeckPanel
+        showWaveformCues={showWaveformCues}
         transport={props.transport}
         activeSinger={props.activeSinger}
         stageProjection={props.stageProjection}

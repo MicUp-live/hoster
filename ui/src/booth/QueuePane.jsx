@@ -22,6 +22,7 @@ export function QueuePane({
   onSwapVersion,
   onReorderIds,
   onSetShowStatus,
+  onLoadShowSettings,
   onSaveShowSettings,
   onRestartShow,
   onDetachShow,
@@ -111,7 +112,7 @@ export function QueuePane({
                   Settings
                 </button>
               )}
-              {onDetachShow && (
+              {show.mode === 'connected' && onDetachShow && (
                 <button
                   type="button"
                   class="btn btn--xs"
@@ -205,7 +206,9 @@ export function QueuePane({
 
       {show && show.mode === 'connected' && settingsOpen && (
         <ShowSettingsPanel
-          show={show}
+          key={show.id}
+          showId={show.id}
+          onLoadSettings={onLoadShowSettings}
           onSaveSettings={onSaveShowSettings}
           onRestartShow={onRestartShow}
           onClose={() => setSettingsOpen(false)}
@@ -520,7 +523,7 @@ export function QueuePane({
                           >
                             ↓
                           </button>
-                          {onDeclineItem && (
+                          {show?.mode === 'connected' && onDeclineItem && (
                             <button
                               type="button"
                               class="btn btn--xs btn--danger"

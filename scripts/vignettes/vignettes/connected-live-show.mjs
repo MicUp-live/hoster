@@ -65,6 +65,11 @@ export async function run(runner, { cloud }) {
   // Open Show Settings drawer to show live rotation/auto-accept/write-in policies
   await booth.page.getByRole('button', { name: 'Settings' }).click()
   await booth.page.getByLabel('Show rotation policy').selectOption('fair_priority')
+  assert.equal(await booth.page.getByLabel('Max active songs per singer').inputValue(), '27')
+  assert.equal(await booth.page.getByLabel('Auto-accept mobile requests').isChecked(), true)
+  assert.equal(await booth.page.getByLabel('Allow write-ins').isChecked(), false)
+  assert.equal(await booth.page.getByLabel('Allow key changes').isChecked(), false)
+  cloud.state.events[0].max_active_per_singer = 8
 
   await runner.snap(
     'connected-attached-staging',
@@ -74,6 +79,18 @@ export async function run(runner, { cloud }) {
   )
 
   await booth.page.getByRole('button', { name: 'Save Show Policies' }).click()
+  await booth.page.getByRole('form', { name: 'Show Queue Settings' }).waitFor({ state: 'hidden' })
+  assert.deepEqual(cloud.state.lastPolicyPatch, { rotation_mode: 'fair_priority' })
+  assert.equal(cloud.state.events[0].max_active_per_singer, 8)
+  const snapshot = await runner.invokeBridge('get_booth_snapshot')
+  assert.equal(snapshot.active_show.queue_version, cloud.state.queueVersion)
+  assert.equal(snapshot.active_queue.find((item) => item.singer_name === 'Alice').local_rank, 101)
+
+  await booth.page.getByRole('button', { name: 'Settings' }).click()
+  await booth.page.getByLabel('Max active songs per singer').fill('0')
+  await booth.page.getByRole('button', { name: 'Save Show Policies' }).click()
+  await booth.page.getByRole('form', { name: 'Show Queue Settings' }).waitFor({ state: 'hidden' })
+  assert.deepEqual(cloud.state.lastPolicyPatch, { max_active_per_singer: 0 })
 
   // 3. Decline Frank with 1-tap preset ("Don't have track"), then Accept Charlie
   const frankReq = booth.page.locator('#panel-requests .queue-card').filter({ hasText: 'Frank' })

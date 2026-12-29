@@ -76,11 +76,9 @@ fn analyze_single_track(track: &TrackRecord) -> Option<(u64, f64, f64, u64, u64)
         }
     };
 
-    let cfg = AnalysisConfig {
-        first_lyric_ms,
-        last_lyric_ms,
-        ..AnalysisConfig::default()
-    };
+    let transitions =
+        hoster_core::profile::CustomizationProfile::default_dark_sticker().transitions;
+    let cfg = AnalysisConfig::from_transitions(&transitions, first_lyric_ms, last_lyric_ms);
     let analysis = analyze_pcm(&decoded, &cfg).ok()?;
     Some((
         analysis.duration_ms,

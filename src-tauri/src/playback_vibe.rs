@@ -41,10 +41,14 @@ fn push_vibe_active(cmd_tx: &Arc<Mutex<Option<Producer<MixerCommand>>>>, active:
 
 fn decode_and_normalize_vibe_track(path: &Path, output_sr: u32) -> Option<Vec<f32>> {
     let decoded = decode_audio_file(path).ok()?;
-    let track_lufs = analyze_pcm(&decoded, &AnalysisConfig::default())
+    let transitions =
+        hoster_core::profile::CustomizationProfile::default_dark_sticker().transitions;
+    let target_lufs = f64::from(transitions.target_lufs);
+    let cfg = AnalysisConfig::from_transitions(&transitions, None, None);
+    let track_lufs = analyze_pcm(&decoded, &cfg)
         .map(|a| a.integrated_lufs)
-        .unwrap_or(-14.0);
-    let mut dsp = VibeDspChain::new(output_sr, -14.0, track_lufs);
+        .unwrap_or(target_lufs);
+    let mut dsp = VibeDspChain::new(output_sr, target_lufs, track_lufs);
     let mut rs = resample_stereo(&decoded.samples, decoded.sample_rate, output_sr);
     dsp.process_in_place(&mut rs);
     Some(rs)

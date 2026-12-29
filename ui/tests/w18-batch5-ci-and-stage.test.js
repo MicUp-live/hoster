@@ -4,7 +4,8 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { eventToShortcut } from '../src/shared/shortcuts.js'
+import { eventToShortcut, isInteractiveTarget, matchKeyboardEvent, buildShortcutMap } from '../src/shared/shortcuts.js'
+import { applyProfileTokens } from '../src/shared/profile.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const WORKFLOWS_DIR = resolve(REPO_ROOT, '.github/workflows')
@@ -74,11 +75,49 @@ test('Booth root ErrorBoundary, ShowSettingsPanel hydration, walkup await, and S
   const settings = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/ShowSettingsPanel.jsx'), 'utf8')
   const intake = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/IntakePane.jsx'), 'utf8')
   const modals = readFileSync(resolve(REPO_ROOT, 'ui/src/booth/BoothModals.jsx'), 'utf8')
+  const stageDisplay = readFileSync(resolve(REPO_ROOT, 'ui/src/stage/StageDisplay.jsx'), 'utf8')
 
   assert.match(boothMain, /<BoothErrorBoundary><BoothApp \/><\/BoothErrorBoundary>/)
-  assert.match(settings, /show\?\.auto_accept/)
-  assert.match(settings, /show\?\.max_active_per_singer/)
+  assert.match(settings, /isCompleteShowPolicies/)
+  assert.match(settings, /show\.auto_accept/)
+  assert.match(settings, /show\.max_active_per_singer/)
+  assert.match(settings, /Retry/)
   assert.match(intake, /await onSubmitWalkup\?\.\(/)
   assert.match(modals, /Link failed:/)
   assert.match(modals, /Detach failed:/)
+  assert.match(stageDisplay, /safeTickerIdx/)
+})
+
+test('applyProfileTokens sets booth layout CSS vars and shortcuts do not hijack focused buttons/tabs', () => {
+  const props = new Map()
+  const prevDoc = globalThis.document
+  globalThis.document = {
+    documentElement: { style: { setProperty: (k, v) => props.set(k, v) } },
+    getElementById: (id) => (id === 'app' ? {} : null),
+  }
+  try {
+    applyProfileTokens({
+      theme: { css_vars: { '--color-bg': '#0b0b10' } },
+      layout: { queue_pane_weight: 0.6, library_pane_weight: 0.4, font_scale: 1.1 },
+    })
+  } finally {
+    globalThis.document = prevDoc
+  }
+  assert.equal(props.get('--color-bg'), '#0b0b10')
+  assert.equal(props.get('--booth-queue-weight'), '0.6fr')
+  assert.equal(props.get('--booth-library-weight'), '0.4fr')
+  assert.equal(props.get('--booth-font-scale'), '1.1')
+
+  const map = buildShortcutMap([
+    { shortcut: 'Space', action: 'toggle_play_pause' },
+    { shortcut: 'Enter', action: 'call_or_start_singer' },
+    { shortcut: 'Ctrl+Enter', action: 'complete_and_next' },
+  ])
+  const buttonTarget = { tagName: 'BUTTON', getAttribute: () => null }
+  const tabTarget = { tagName: 'DIV', getAttribute: (k) => (k === 'role' ? 'tab' : null) }
+  assert.equal(isInteractiveTarget(buttonTarget), true)
+  assert.equal(isInteractiveTarget(tabTarget), true)
+  assert.equal(matchKeyboardEvent({ key: ' ', target: buttonTarget }, map), null)
+  assert.equal(matchKeyboardEvent({ key: 'Enter', target: tabTarget }, map), null)
+  assert.equal(matchKeyboardEvent({ key: 'Enter', ctrlKey: true, target: buttonTarget }, map), 'complete_and_next')
 })

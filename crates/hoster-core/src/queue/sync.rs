@@ -9,8 +9,8 @@ pub use crate::queue::connected_ops::{
     connected_add_walkup_after_stage_lock, connected_call_up_next, connected_complete_item,
     connected_defer_item, connected_reorder_active, connected_triage_request,
 };
-use crate::queue::get_show;
 use crate::queue::types::{QueueError, ShowMode, ShowRecord, map_show_row, now_rfc3339};
+use crate::queue::{get_show, update_show_rotation_mode};
 use crate::store::Store;
 
 /// Stage Lock Buffer size enforced by `micup.live` rotation (HC05).
@@ -232,6 +232,29 @@ pub fn connected_end_show(
     Ok(get_show(store, show_id)?)
 }
 
+pub fn update_connected_show_policies(
+    store: &mut Store,
+    client: &MicupClient,
+    show_id: i64,
+    patch: &serde_json::Value,
+) -> Result<Option<SyncError>, SyncError> {
+    let show = require_mutable_connected_show(store.conn(), show_id)?;
+    let event_id = show
+        .cloud_event_id
+        .ok_or(SyncError::NotConnectedShow(show_id))?;
+    let event = client.update_event(&event_id, patch)?;
+    let refresh = (|| {
+        let queue = if event.queue_version > show.queue_version {
+            poll_and_merge_cloud_queue(store, client, show_id, false).map(|_| ())
+        } else {
+            Ok(())
+        };
+        update_show_rotation_mode(store, show_id, &event.rotation_mode)?;
+        queue
+    })();
+    Ok(refresh.err())
+}
+
 /// Conditional poll (`?since=queue_version`) merging authoritative cloud queue state
 /// into SQLite while preserving items with unpushed local outbox mutations (HC05, HC07).
 pub fn poll_and_merge_cloud_queue(
@@ -408,17 +431,18 @@ fn merge_cloud_requests(
         let played_brand = req.played_brand.as_deref().unwrap_or("");
 
         if let Some(item) = existing {
+            // Preserve local key_change on existing rows: cloud PATCH /requests/{id} does not
+            // carry key_change, so 2.5s polls must not clobber booth pitch adjustments.
             tx.execute(
                 "UPDATE queue_items
                  SET singer_name = ?1, track_id = ?2, song_id = ?3, song_title = ?4,
                      song_artist = ?5, video_url = ?6,
-                     key_change = CASE WHEN is_host_walkup = 1 THEN key_change ELSE ?7 END,
-                     notes = CASE WHEN is_host_walkup = 1 THEN notes ELSE ?8 END,
-                     decline_reason = ?9, played_disc = ?10, played_brand = ?11,
-                     status = ?12, local_rank = CASE WHEN ?19 != 0 THEN local_rank ELSE ?13 END,
-                     round = ?14, singer_turn = ?15,
-                     updated_at = ?16, performed_at = COALESCE(?17, performed_at)
-                 WHERE id = ?18",
+                     notes = CASE WHEN is_host_walkup = 1 THEN notes ELSE ?7 END,
+                     decline_reason = ?8, played_disc = ?9, played_brand = ?10,
+                     status = ?11, local_rank = CASE WHEN ?18 != 0 THEN local_rank ELSE ?12 END,
+                     round = ?13, singer_turn = ?14,
+                     updated_at = ?15, performed_at = COALESCE(?16, performed_at)
+                 WHERE id = ?17",
                 params![
                     req.singer_name,
                     resolved_track_id,
@@ -426,7 +450,6 @@ fn merge_cloud_requests(
                     req.song_title,
                     req.song_artist,
                     video_url,
-                    i64::from(req.key_change.clamp(-6, 6)),
                     notes,
                     decline,
                     played_disc,

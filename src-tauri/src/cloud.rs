@@ -312,11 +312,15 @@ pub async fn attach_cloud_event_cmd(
     require_booth(&window)?;
     let show = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        attach_connected_show(&store, &event).map_err(|e| e.to_string())?
+        let show = attach_connected_show(&store, &event).map_err(|e| e.to_string())?;
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        crate::stage_turn::stop(&state, &mut tr, None);
+        show
     };
     if let Some(db_path) = state.db_path.clone() {
         let show_id = show.id;
         let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _sync = QUEUE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
             if let (Ok(mut bg_store), Ok(client)) = (Store::open(&db_path), build_client()) {
                 let _ = poll_and_merge_cloud_queue(&mut bg_store, &client, show_id, true);
             }
@@ -353,7 +357,10 @@ pub async fn create_cloud_event_cmd(
 
     let show = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        attach_connected_show(&store, &created).map_err(|e| e.to_string())?
+        let show = attach_connected_show(&store, &created).map_err(|e| e.to_string())?;
+        let mut tr = state.transport.lock().unwrap_or_else(|e| e.into_inner());
+        crate::stage_turn::stop(&state, &mut tr, None);
+        show
     };
     let _ = build_and_emit_projection(&app, &state);
     Ok(show)

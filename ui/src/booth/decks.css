@@ -7,6 +7,11 @@
   align-items: stretch;
 }
 
+.studio-deck-grid[data-compact="false"] .deck-controls-row {
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
 .studio-deck-panel {
   display: flex;
   flex-direction: column;

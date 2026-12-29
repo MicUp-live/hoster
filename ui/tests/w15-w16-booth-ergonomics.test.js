@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   collectTonightSingers,
   computeWaitTimesMs,
@@ -9,6 +10,8 @@ import {
   formatWaitLabel,
   getTrackStatus,
 } from '../src/booth/queueHelpers.js'
+
+const UI_SRC = fileURLToPath(new URL('../src', import.meta.url))
 
 test('W16 queueHelpers computes wait times, track readiness, and tonight-only singer list', () => {
   const queue = [
@@ -45,11 +48,11 @@ test('W16 queueHelpers computes wait times, track readiness, and tonight-only si
 })
 
 test('W16/W17 Studio Mode booth uses BG Music, Duck Music, per-deck outputs, and tabbed intake', () => {
-  const stageDeck = readFileSync(resolve('src/booth/StageDeckPanel.jsx'), 'utf8')
-  const previewDeck = readFileSync(resolve('src/booth/PreviewDeckPanel.jsx'), 'utf8')
-  const bridge = readFileSync(resolve('src/booth/StageBridge.jsx'), 'utf8')
-  const intake = readFileSync(resolve('src/booth/IntakePane.jsx'), 'utf8')
-  const queueSrc = readFileSync(resolve('src/booth/QueuePane.jsx'), 'utf8')
+  const stageDeck = readFileSync(resolve(UI_SRC, 'booth/StageDeckPanel.jsx'), 'utf8')
+  const previewDeck = readFileSync(resolve(UI_SRC, 'booth/PreviewDeckPanel.jsx'), 'utf8')
+  const bridge = readFileSync(resolve(UI_SRC, 'booth/StageBridge.jsx'), 'utf8')
+  const intake = readFileSync(resolve(UI_SRC, 'booth/IntakePane.jsx'), 'utf8')
+  const queueSrc = readFileSync(resolve(UI_SRC, 'booth/QueuePane.jsx'), 'utf8')
 
   // BG Music naming (zero user-facing Vibe Bus labels)
   assert.match(stageDeck, /BG Music/)
@@ -78,7 +81,7 @@ test('W16/W17 Studio Mode booth uses BG Music, Duck Music, per-deck outputs, and
   assert.match(queueSrc, /Call Now/)
 
   // W19 Connected queue management: Show Settings, Decline presets, active-queue Decline & Round badges
-  const showSettings = readFileSync(resolve('src/booth/ShowSettingsPanel.jsx'), 'utf8')
+  const showSettings = readFileSync(resolve(UI_SRC, 'booth/ShowSettingsPanel.jsx'), 'utf8')
   assert.match(intake, /DECLINE_REASON_PRESETS/)
   assert.match(intake, /Decline/)
   assert.match(queueSrc, /ShowSettingsPanel/)

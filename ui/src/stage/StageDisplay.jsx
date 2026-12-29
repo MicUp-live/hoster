@@ -79,9 +79,10 @@ export function StageDisplay({
   cdgFrameRgba,
   cdgSignal = null,
   tickSignal = null,
-  showCornerQr = true,
+  stageProfile,
 }) {
   const activeLrcRef = useRef(null)
+  const [tickerIndex, setTickerIndex] = useState(0)
 
   useEffect(() => {
     if (projection?.visual_mode?.kind !== 'lrc') return
@@ -91,6 +92,20 @@ export function StageDisplay({
   const scene = projection?.scene ?? 'idle'
   const onStage = projection?.on_stage ?? null
   const onDeck = projection?.on_deck ?? []
+  const tickerInterval = stageProfile?.ticker_interval_ms ?? 8000
+  const deckSize = onDeck.length
+
+  useEffect(() => {
+    setTickerIndex(0)
+    if (deckSize < 2 || !Number.isFinite(tickerInterval) || tickerInterval <= 0) return
+    const timer = setInterval(() => setTickerIndex((idx) => (idx + 1) % deckSize), tickerInterval)
+    return () => clearInterval(timer)
+  }, [deckSize, tickerInterval, onDeck[0]?.singer_name])
+  const safeTickerIdx = tickerIndex < deckSize ? tickerIndex : 0
+  const tickerSinger = onDeck[safeTickerIdx] ?? onDeck[0]
+  const tickerLabel = safeTickerIdx === 0 ? 'On Deck' : safeTickerIdx === 1 ? 'In the Hole' : 'Up Next'
+  const showCornerQr = stageProfile?.show_corner_qr_during_performance ?? true
+  const ambient = stageProfile?.idle_backdrop === 'ambient_visualizer'
   const qrSrc = useMemo(
     () => (projection?.qr_svg ? qrDataUrl(projection.qr_svg) : null),
     [projection?.qr_svg]
@@ -100,7 +115,7 @@ export function StageDisplay({
     : []
 
   return (
-    <main class="stage-viewport" aria-label="Stage Display">
+    <main class="stage-viewport" data-ambient={String(Boolean(ambient && scene !== 'performance'))} aria-label="Stage Display">
       {scene === 'idle' && (
         <section class="stage-idle-grid">
           <div class="stage-rotation-stack">
@@ -208,7 +223,7 @@ export function StageDisplay({
 
       <footer class="stage-ticker">
         <span>{projection?.announcement || 'MicUp.live Stage Display'}</span>
-        <span>{onDeck[0] ? `On Deck: ${onDeck[0].singer_name}` : ''}</span>
+        <span>{tickerSinger ? `${tickerLabel}: ${tickerSinger.singer_name}` : ''}</span>
       </footer>
     </main>
   )
