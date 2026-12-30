@@ -3,8 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::mixer::{BusState, MixerCommand, MixerHandles};
 use crate::client::{
-    ClientError, CreateWalkupPayload, MicupClient, ReorderPayload, RequestStatusPatch,
-    validate_http_url,
+    ClientError, CreateWalkupPayload, MicupClient, ReorderPayload, validate_http_url,
 };
 use crate::queue::sync::{
     AnnouncementOutboxPayload, PatchOutboxPayload, PollSyncOutcome, ReorderOutboxPayload,
@@ -226,14 +225,7 @@ fn execute_outbox_entry(
             })?;
             let p: PatchOutboxPayload = serde_json::from_str(&entry.payload_json)
                 .map_err(|e| ClientError::Decode(e.to_string()))?;
-            let patch = RequestStatusPatch {
-                status: p.status,
-                decline_reason: p.decline_reason,
-                played_disc: p.played_disc,
-                played_brand: p.played_brand,
-                performed_at: p.performed_at,
-                expected_queue_version: Some(entry.expected_queue_version),
-            };
+            let patch = p.into_request_patch(entry.expected_queue_version);
             let res = client.patch_request_status(
                 event_id,
                 target,
@@ -351,7 +343,7 @@ fn handle_version_conflict(
                     "Request is absent from the current cloud session",
                 );
             };
-            if request.status == p.status {
+            if !p.has_field_edits() && request.status == p.status {
                 retire_outbox_entry(store, show_id, entry.seq, false)?;
                 return Ok(DrainOutcome::RetiredIdempotent {
                     seq: entry.seq,

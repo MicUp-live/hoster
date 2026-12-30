@@ -3,105 +3,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error(
-        "applied migration {version} ({name}) checksum mismatch: expected {expected}, found {actual}"
-    )]
-    MigrationTampered {
-        version: i64,
-        name: String,
-        expected: String,
-        actual: String,
-    },
-}
+mod types;
+pub use types::*;
 
-#[derive(Debug, Clone, Copy)]
-pub struct Migration {
-    pub version: i64,
-    pub name: &'static str,
-    pub sql: &'static str,
-}
-
-pub const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "0001_initial",
-        sql: include_str!("migrations/0001_initial.sql"),
-    },
-    Migration {
-        version: 2,
-        name: "0002_per_song_dsp",
-        sql: include_str!("migrations/0002_per_song_dsp.sql"),
-    },
-    Migration {
-        version: 3,
-        name: "0003_indexes",
-        sql: include_str!("migrations/0003_indexes.sql"),
-    },
-    Migration {
-        version: 4,
-        name: "0004_queue_snapshot_version",
-        sql: include_str!("migrations/0004_queue_snapshot_version.sql"),
-    },
-    Migration {
-        version: 5,
-        name: "0005_connected_walkups",
-        sql: include_str!("migrations/0005_connected_walkups.sql"),
-    },
-];
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrackRecord {
-    pub id: i64,
-    pub root_id: Option<i64>,
-    pub song_id: String,
-    pub canonical_key: String,
-    pub file_path: String,
-    pub format: String,
-    pub artist: String,
-    pub title: String,
-    pub genre: String,
-    pub disc: String,
-    pub brand: String,
-    pub duration_ms: Option<i64>,
-    pub integrated_lufs: Option<f64>,
-    pub true_peak_dbtp: Option<f64>,
-    pub lead_in_ms: Option<i64>,
-    pub tail_out_ms: Option<i64>,
-    pub mtime_ns: i64,
-    pub file_size: i64,
-    pub is_available: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct NewTrack {
-    pub root_id: Option<i64>,
-    pub song_id: String,
-    pub canonical_key: String,
-    pub file_path: String,
-    pub format: String,
-    pub artist: String,
-    pub title: String,
-    pub genre: String,
-    pub disc: String,
-    pub brand: String,
-    pub mtime_ns: i64,
-    pub file_size: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LibraryRoot {
-    pub id: i64,
-    pub path: String,
-    pub last_scanned_at: Option<String>,
-    pub scan_status: String,
-    pub track_count: i64,
-}
+const TRACK_COLUMNS: &str = "id, root_id, song_id, canonical_key, file_path, format,
+    artist, title, genre, disc, brand, duration_ms,
+    integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
+    mtime_ns, file_size, is_available, COALESCE(is_hidden, 0)";
 
 pub struct Store {
     conn: Connection,
@@ -295,29 +204,41 @@ impl Store {
         Ok(())
     }
 
-    pub fn list_tracks(&self) -> Result<Vec<TrackRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, root_id, song_id, canonical_key, file_path, format,
-                    artist, title, genre, disc, brand, duration_ms,
-                    integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
-                    mtime_ns, file_size, is_available
-             FROM tracks ORDER BY id ASC",
+    pub fn set_track_hidden(
+        &self,
+        track_id: i64,
+        hidden: bool,
+    ) -> Result<Option<TrackRecord>, StoreError> {
+        self.conn.execute(
+            "UPDATE tracks SET is_hidden = ?1 WHERE id = ?2",
+            params![i64::from(hidden), track_id],
         )?;
+        self.get_track_by_id(track_id)
+    }
+
+    pub fn set_track_hidden_by_path(
+        &self,
+        file_path: &str,
+        hidden: bool,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE tracks SET is_hidden = ?1 WHERE file_path = ?2",
+            params![i64::from(hidden), file_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tracks(&self) -> Result<Vec<TrackRecord>, StoreError> {
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks ORDER BY id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_track_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn get_track_by_id(&self, track_id: i64) -> Result<Option<TrackRecord>, StoreError> {
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?1");
         self.conn
-            .query_row(
-                "SELECT id, root_id, song_id, canonical_key, file_path, format,
-                        artist, title, genre, disc, brand, duration_ms,
-                        integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
-                        mtime_ns, file_size, is_available
-                 FROM tracks WHERE id = ?1",
-                params![track_id],
-                map_track_row,
-            )
+            .query_row(&sql, params![track_id], map_track_row)
             .optional()
             .map_err(Into::into)
     }
@@ -326,18 +247,11 @@ impl Store {
         &self,
         song_id: &str,
     ) -> Result<Option<TrackRecord>, StoreError> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks WHERE song_id = ?1 AND is_available = 1 ORDER BY is_hidden ASC, id ASC LIMIT 1"
+        );
         self.conn
-            .query_row(
-                "SELECT id, root_id, song_id, canonical_key, file_path, format,
-                        artist, title, genre, disc, brand, duration_ms,
-                        integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
-                        mtime_ns, file_size, is_available
-                 FROM tracks
-                 WHERE song_id = ?1 AND is_available = 1
-                 ORDER BY id ASC LIMIT 1",
-                params![song_id],
-                map_track_row,
-            )
+            .query_row(&sql, params![song_id], map_track_row)
             .optional()
             .map_err(Into::into)
     }
@@ -346,15 +260,10 @@ impl Store {
         &self,
         canonical_key: &str,
     ) -> Result<Vec<TrackRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, root_id, song_id, canonical_key, file_path, format,
-                    artist, title, genre, disc, brand, duration_ms,
-                    integrated_lufs, true_peak_dbtp, lead_in_ms, tail_out_ms,
-                    mtime_ns, file_size, is_available
-             FROM tracks
-             WHERE canonical_key = ?1 AND is_available = 1
-             ORDER BY brand ASC, disc ASC, id ASC",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks WHERE canonical_key = ?1 AND is_available = 1 ORDER BY is_hidden ASC, brand ASC, disc ASC, id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![canonical_key], map_track_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -532,6 +441,7 @@ fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         mtime_ns: row.get(16)?,
         file_size: row.get(17)?,
         is_available: row.get::<_, i64>(18)? != 0,
+        is_hidden: row.get::<_, i64>(19)? != 0,
     })
 }
 

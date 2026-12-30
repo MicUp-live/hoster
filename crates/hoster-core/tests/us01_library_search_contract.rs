@@ -93,6 +93,7 @@ fn us01_100k_library_search_meets_50ms_latency_typo_grouping_and_brand_order() {
             mtime_ns: 0,
             file_size: 1024,
             is_available: true,
+            is_hidden: false,
         });
     }
 
@@ -126,6 +127,7 @@ fn us01_100k_library_search_meets_50ms_latency_typo_grouping_and_brand_order() {
             mtime_ns: 0,
             file_size: 2048,
             is_available: avail,
+            is_hidden: false,
         });
     }
 

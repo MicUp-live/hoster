@@ -535,6 +535,8 @@ export function BoothApp() {
               }),
             onPreviewTrack: (trackId) =>
               runIpc(() => invokeTauri('preview_load_track_cmd', { trackId })),
+            onSetTrackVisibility: (trackId, hidden) =>
+              runIpc(async () => { await invokeTauri('set_track_visibility_cmd', { trackId, hidden }); handleQueryChange(searchInputRef.current?.value ?? '', true) }),
             onOpenSync: () => setSyncOpen(true),
             onQuickSyncSongbook: (songbookId, songbookName) =>
               runIpc(async () => {

@@ -25,11 +25,13 @@ export function LibraryPane({
   onQuickSyncSongbook,
   onUnlinkSongbook,
   onOpenSync,
+  onSetTrackVisibility,
 }) {
   const [expandedKey, setExpandedKey] = useState(null)
   const [rootDraft, setRootDraft] = useState('')
   const [brandsDraft, setBrandsDraft] = useState((brandPreferences ?? []).join(', '))
   const [showRoots, setShowRoots] = useState(false)
+  const [showHidden, setShowHidden] = useState(false)
   const [syncingQuick, setSyncingQuick] = useState(false)
   const [confirmRemoveId, setConfirmRemoveId] = useState(null)
 
@@ -160,6 +162,16 @@ export function LibraryPane({
                 }
               }}
             />
+            {onSetTrackVisibility && (
+              <button
+                type="button"
+                class={showHidden ? 'btn btn--sm btn--accent' : 'btn btn--sm'}
+                onClick={() => setShowHidden((v) => !v)}
+                title="Include hidden tracks in search results"
+              >
+                {showHidden ? 'Hidden: Shown' : 'Show Hidden'}
+              </button>
+            )}
           </div>
 
           <div class="pane-scroll">
@@ -171,8 +183,16 @@ export function LibraryPane({
               </p>
             ) : (
               <ul class="library-list">
-                {results.map((group) => {
-                  const renditions = Array.isArray(group.renditions) ? group.renditions : []
+                {results
+                  .map((group) => {
+                    const allRenditions = Array.isArray(group.renditions) ? group.renditions : []
+                    const visibleRenditions = showHidden
+                      ? allRenditions
+                      : allRenditions.filter((r) => !r.is_hidden)
+                    return { group, renditions: visibleRenditions }
+                  })
+                  .filter(({ renditions }) => renditions.length > 0)
+                  .map(({ group, renditions }) => {
                   const primary = renditions[0]
                   const isOpen = expandedKey === group.canonical_key
                   return (
@@ -181,6 +201,9 @@ export function LibraryPane({
                         <div class="library-group-meta">
                           <strong class="song-title">{group.title}</strong>
                           <span class="muted">{group.artist}</span>
+                          {primary?.is_hidden && (
+                            <span class="status-chip status-chip--warn">HIDDEN</span>
+                          )}
                           {primary && (
                             <span class="mono-pill">
                               {primary.brand || primary.format} {primary.disc}
@@ -197,6 +220,16 @@ export function LibraryPane({
                               }
                             >
                               {renditions.length} versions
+                            </button>
+                          )}
+                          {primary && onSetTrackVisibility && (
+                            <button
+                              type="button"
+                              class="btn btn--sm"
+                              title={primary.is_hidden ? 'Show song in public songbook' : 'Hide song from public songbook'}
+                              onClick={() => onSetTrackVisibility(primary.id, !primary.is_hidden)}
+                            >
+                              {primary.is_hidden ? 'Show' : 'Hide'}
                             </button>
                           )}
                           {primary && onPreviewTrack && (
@@ -230,8 +263,18 @@ export function LibraryPane({
                             <li key={r.id} class="rendition-row">
                               <span class="mono-pill">
                                 {r.brand || 'Unknown'} · {r.disc || r.format}
+                                {r.is_hidden ? ' · Hidden' : ''}
                               </span>
                               <div class="library-group-actions">
+                                {onSetTrackVisibility && (
+                                  <button
+                                    type="button"
+                                    class="btn btn--sm"
+                                    onClick={() => onSetTrackVisibility(r.id, !r.is_hidden)}
+                                  >
+                                    {r.is_hidden ? 'Show' : 'Hide'}
+                                  </button>
+                                )}
                                 {onPreviewTrack && (
                                   <button
                                     type="button"

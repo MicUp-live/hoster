@@ -1,7 +1,12 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+fn default_true() -> bool {
+    true
+}
 
 /// Zeroize-on-drop wrapper for `mk_live_` Personal Access Tokens with redacted `Debug`/`Display` (HC06).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -101,6 +106,18 @@ pub struct CloudShowPolicies {
     pub allow_key_change: bool,
     #[serde(default)]
     pub max_active_per_singer: i64,
+    #[serde(default)]
+    pub submission_delay: i64,
+    #[serde(default)]
+    pub allow_song_replacement: bool,
+    #[serde(default)]
+    pub tip_url: String,
+    #[serde(default)]
+    pub kiosk_pin: String,
+    #[serde(default)]
+    pub singer_weights: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub blocked_singer_devices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -212,7 +229,7 @@ pub struct PublicQueueItem {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RequestStatusPatch {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +240,14 @@ pub struct RequestStatusPatch {
     pub played_brand: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub performed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub singer_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub song_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub song_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_change: Option<i8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_queue_version: Option<i64>,
 }
@@ -302,6 +327,8 @@ pub struct CloudSong {
     pub location: String,
     #[serde(default)]
     pub video_url: String,
+    #[serde(default = "default_true")]
+    pub is_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -334,6 +361,8 @@ pub struct CatalogImportTrack {
     pub source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_available: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

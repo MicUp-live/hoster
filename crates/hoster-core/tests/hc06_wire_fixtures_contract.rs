@@ -228,6 +228,7 @@ fn hc06_passes_all_eight_cross_repo_contract_fixtures() {
             played_brand: None,
             performed_at: None,
             expected_queue_version: m["request"]["body"]["expected_queue_version"].as_i64(),
+            ..Default::default()
         };
         let res = client
             .patch_request_status("evt_contract_01", "req_contract_03", &patch, key)
@@ -291,6 +292,7 @@ fn hc06_passes_all_eight_cross_repo_contract_fixtures() {
                         played_brand: None,
                         performed_at: None,
                         expected_queue_version: Some(7),
+                        ..Default::default()
                     },
                     None,
                 )
@@ -343,6 +345,7 @@ fn hc06_passes_all_eight_cross_repo_contract_fixtures() {
                         played_brand: None,
                         performed_at: None,
                         expected_queue_version: Some(7),
+                        ..Default::default()
                     },
                     key,
                 )
@@ -386,6 +389,7 @@ fn hc06_passes_all_eight_cross_repo_contract_fixtures() {
                         played_brand: None,
                         performed_at: None,
                         expected_queue_version: Some(7),
+                        ..Default::default()
                     },
                     key,
                 )
@@ -444,6 +448,7 @@ fn hc06_passes_all_eight_cross_repo_contract_fixtures() {
                         played_brand: None,
                         performed_at: None,
                         expected_queue_version: Some(7),
+                        ..Default::default()
                     },
                     None,
                 )

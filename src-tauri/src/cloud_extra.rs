@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use hoster_core::client::{
-    CatalogImportManifest, CatalogImportTrack, ClientError, CloudShowPolicies, CloudSongbook,
-    ImportJobStatus, remap_location_prefix,
+    CatalogImportManifest, CatalogImportTrack, ClientError, CloudSongbook, ImportJobStatus,
+    remap_location_prefix,
 };
 use hoster_core::library::identity::canonical_key;
 use hoster_core::library::scanner::classify_media_format;
@@ -83,6 +83,7 @@ pub async fn sync_songbook_upload_cmd(
                 disc: t.disc,
                 source: t.brand,
                 location: t.file_path,
+                is_available: if t.is_hidden { Some(false) } else { None },
             })
             .collect();
         let manifest = CatalogImportManifest {
@@ -374,6 +375,7 @@ pub async fn pull_songbook_cmd(
             .map_err(|e| e.to_string())?;
         let mut remapped = 0;
         let mut batch = Vec::with_capacity(songs.len());
+        let mut visibility_by_path: Vec<(String, bool)> = Vec::with_capacity(songs.len());
         for song in songs {
             let raw_loc = song.location.trim();
             if raw_loc.is_empty() {
@@ -385,6 +387,7 @@ pub async fn pull_songbook_cmd(
             let path = Path::new(&resolved_loc);
             let fmt = classify_media_format(path).unwrap_or("audio");
             let available = hoster_core::media::media_path_available(path, fmt);
+            visibility_by_path.push((resolved_loc.clone(), !song.is_available));
             batch.push((
                 NewTrack {
                     root_id: None,
@@ -429,6 +432,9 @@ pub async fn pull_songbook_cmd(
         let imported = store
             .upsert_tracks_batch(&batch, &json)
             .map_err(|e| e.to_string())?;
+        for (file_path, is_hidden) in &visibility_by_path {
+            let _ = store.set_track_hidden_by_path(file_path, *is_hidden);
+        }
         crate::library_runtime::rebuild_search_index(&handle, &store)?;
         Ok::<_, String>(PullSongbookReport { imported, remapped })
     })
@@ -437,112 +443,6 @@ pub async fn pull_songbook_cmd(
 
     let _ = app.emit_to("booth", "booth:snapshot-updated", ());
     Ok(report)
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CloudShowSettingsPatch {
-    pub show_id: i64,
-    pub rotation_mode: Option<String>,
-    pub auto_accept: Option<bool>,
-    pub allow_write_ins: Option<bool>,
-    pub allow_key_change: Option<bool>,
-    pub max_active_per_singer: Option<i64>,
-}
-
-fn linked_event_id(state: &ShellState, show_id: i64) -> Result<String, String> {
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    hoster_core::queue::get_show(&store, show_id)
-        .map_err(|e| e.to_string())?
-        .cloud_event_id
-        .ok_or_else(|| "show is not linked to a micup.live cloud event".to_string())
-}
-
-#[tauri::command]
-pub async fn get_cloud_show_settings_cmd(
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    show_id: i64,
-) -> Result<CloudShowPolicies, String> {
-    require_booth(&window)?;
-    let event_id = linked_event_id(&state, show_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        build_client()?
-            .get_event_policies(&event_id)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn update_cloud_show_settings_cmd(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, ShellState>,
-    patch: CloudShowSettingsPatch,
-) -> Result<(), String> {
-    require_booth(&window)?;
-    let path = state
-        .db_path
-        .clone()
-        .ok_or("persistent SQLite store unavailable")?;
-    let show_id = patch.show_id;
-
-    let mut body = serde_json::Map::new();
-    if let Some(rot) = patch.rotation_mode {
-        if !matches!(
-            rot.as_str(),
-            "round_robin" | "fair_priority" | "fcfs" | "manual"
-        ) {
-            return Err(format!("invalid rotation_mode: {rot}"));
-        }
-        body.insert("rotation_mode".to_string(), serde_json::json!(rot));
-    }
-    if let Some(v) = patch.auto_accept {
-        body.insert("auto_accept".to_string(), serde_json::json!(v));
-    }
-    if let Some(v) = patch.allow_write_ins {
-        body.insert("allow_write_ins".to_string(), serde_json::json!(v));
-    }
-    if let Some(v) = patch.allow_key_change {
-        body.insert("allow_key_change".to_string(), serde_json::json!(v));
-    }
-    if let Some(v) = patch.max_active_per_singer {
-        if v < 0 {
-            return Err("max_active_per_singer must be >= 0 (0 = unlimited)".to_string());
-        }
-        body.insert("max_active_per_singer".to_string(), serde_json::json!(v));
-    }
-    if body.is_empty() {
-        return Ok(());
-    }
-    let payload = serde_json::Value::Object(body);
-
-    let refresh_error = tauri::async_runtime::spawn_blocking(move || {
-        let _sync = crate::cloud::QUEUE_SYNC
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut store = Store::open(path).map_err(|e| e.to_string())?;
-        let client = build_client()?;
-        hoster_core::queue::sync::update_connected_show_policies(
-            &mut store, &client, show_id, &payload,
-        )
-        .map_err(|err| err.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    if let Some(error) = refresh_error {
-        let _ = app.emit_to(
-            "booth",
-            "playback:error",
-            format!("Show policies saved. Local refresh failed. {error}"),
-        );
-    }
-
-    let _ = build_and_emit_projection(&app, &state);
-    let _ = app.emit_to("booth", "booth:snapshot-updated", ());
-    Ok(())
 }
 
 #[tauri::command]

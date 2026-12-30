@@ -1,5 +1,6 @@
 pub mod cloud;
 pub mod cloud_extra;
+pub mod cloud_parity;
 pub mod commands;
 pub mod keyring;
 pub mod library_runtime;
@@ -260,8 +261,9 @@ pub fn run() {
             cloud::create_cloud_event_cmd,
             cloud_extra::validate_pat_cmd,
             cloud_extra::restart_cloud_event_cmd,
-            cloud_extra::get_cloud_show_settings_cmd,
-            cloud_extra::update_cloud_show_settings_cmd,
+            cloud_parity::get_cloud_show_settings_cmd,
+            cloud_parity::update_cloud_show_settings_cmd,
+            cloud_parity::set_track_visibility_cmd,
             cloud_extra::decline_queue_item_cmd,
             cloud_extra::detach_show_cmd,
             cloud_extra::link_songbook_cmd,

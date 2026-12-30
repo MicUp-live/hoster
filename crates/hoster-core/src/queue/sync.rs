@@ -38,17 +38,52 @@ pub enum PollSyncOutcome {
     Merged { queue_version: i64, count: usize },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PatchOutboxPayload {
     pub status: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decline_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_disc: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_brand: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub performed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub singer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_change: Option<i8>,
+}
+
+impl PatchOutboxPayload {
+    pub(crate) fn has_field_edits(&self) -> bool {
+        self.singer_name.is_some()
+            || self.song_title.is_some()
+            || self.song_artist.is_some()
+            || self.key_change.is_some()
+    }
+
+    pub(crate) fn into_request_patch(
+        self,
+        expected_queue_version: i64,
+    ) -> crate::client::RequestStatusPatch {
+        crate::client::RequestStatusPatch {
+            status: self.status,
+            decline_reason: self.decline_reason,
+            played_disc: self.played_disc,
+            played_brand: self.played_brand,
+            performed_at: self.performed_at,
+            singer_name: self.singer_name,
+            song_title: self.song_title,
+            song_artist: self.song_artist,
+            key_change: self.key_change,
+            expected_queue_version: Some(expected_queue_version),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

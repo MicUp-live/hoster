@@ -158,6 +158,7 @@ fn hc08_presigned_s3_catalog_sync_additive_prune_and_failed_job_safety() {
         disc: "SC8812-04".to_string(),
         source: "Sound Choice".to_string(),
         location: "/karaoke/SC8812-04 - Queen - Bohemian Rhapsody.zip".to_string(),
+        is_available: None,
     };
 
     let ok_job = client
@@ -211,6 +212,7 @@ fn hc08_manifest_over_50_mib_is_rejected_preflight_and_prefix_remap_preserves_so
                     disc: String::new(),
                     source: String::new(),
                     location: big_location,
+                    is_available: None,
                 }],
             },
             1,

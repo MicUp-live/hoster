@@ -55,28 +55,19 @@ export function QueuePane({
   const [dragIdx, setDragIdx] = useState(null)
   const [confirmEnd, setConfirmEnd] = useState(false)
   const [confirmDetach, setConfirmDetach] = useState(false)
+  const [copiedJoin, setCopiedJoin] = useState(false)
   const [confirmRemoveId, setConfirmRemoveId] = useState(null)
 
   useEffect(() => {
-    if (!confirmEnd && !confirmDetach && !confirmRemoveId) return
-    const timer = setTimeout(() => { setConfirmEnd(false); setConfirmDetach(false); setConfirmRemoveId(null) }, 4000)
+    if (!confirmEnd && !confirmDetach && !confirmRemoveId && !copiedJoin) return
+    const timer = setTimeout(() => { setConfirmEnd(false); setConfirmDetach(false); setConfirmRemoveId(null); setCopiedJoin(false) }, 3500)
     return () => clearTimeout(timer)
-  }, [confirmEnd, confirmDetach, confirmRemoveId])
+  }, [confirmEnd, confirmDetach, confirmRemoveId, copiedJoin])
 
   const waitTimesMs = computeWaitTimesMs(queue, queueTrackMeta, activePtsMs)
-
-  useEffect(() => {
-    setAnnouncementDraft(show?.announcement ?? '')
-  }, [show?.id, show?.announcement])
-
-  useEffect(() => {
-    setSettingsOpen(false)
-  }, [show?.id])
-
-  const handleAnnouncementSubmit = (e) => {
-    e.preventDefault()
-    if (show) onUpdateAnnouncement(announcementDraft)
-  }
+  useEffect(() => { setAnnouncementDraft(show?.announcement ?? '') }, [show?.id, show?.announcement])
+  useEffect(() => { setSettingsOpen(false) }, [show?.id])
+  const handleAnnouncementSubmit = (e) => { e.preventDefault(); if (show) onUpdateAnnouncement(announcementDraft) }
 
   return (
     <section class="booth-pane sticker-card" aria-label="Queue and Show Controls">
@@ -85,11 +76,16 @@ export function QueuePane({
           <h2 class="pane-title">{show ? show.name : 'No Active Show'}</h2>
           <p class="pane-meta">
             {show
-              ? `${show.mode === 'connected' ? `Connected micup.live (${show.join_code ?? 'LIVE'})` : 'Offline Manual'} · ${show.rotation_mode} · ${show.status}`
+              ? `${show.mode === 'connected' ? `Connected micup.live (${show.join_code ?? 'LIVE'}) · R${show.current_round ?? 1}` : 'Offline Manual'} · ${show.rotation_mode} · ${show.status} · ${queue.length} waiting · ${history.length} sung`
               : 'Launch an air-gapped Offline Show or connect to micup.live'}
           </p>
         </div>
         <div class="pane-header-actions">
+          {show?.mode === 'connected' && show.join_code && (
+            <button type="button" class="btn btn--xs" title={`Copy https://micup.live/e/${show.join_code}`} onClick={() => { navigator.clipboard?.writeText(`https://micup.live/e/${show.join_code}`).catch(() => {}); setCopiedJoin(true) }}>
+              {copiedJoin ? 'Copied!' : `${show.join_code} ⧉`}
+            </button>
+          )}
           {!show ? (
             <button
               type="button"

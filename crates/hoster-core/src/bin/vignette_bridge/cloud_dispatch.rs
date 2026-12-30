@@ -146,6 +146,7 @@ fn sync_upload(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
             disc: t.disc,
             source: t.brand,
             location: t.file_path,
+            is_available: if t.is_hidden { Some(false) } else { None },
         })
         .collect();
     let job = st

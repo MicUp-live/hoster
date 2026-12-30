@@ -14,6 +14,8 @@ pub struct TrackRendition {
     pub disc: String,
     pub brand: String,
     pub is_available: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,7 @@ struct IndexedTrack {
     brand: String,
     brand_lower: String,
     is_available: bool,
+    is_hidden: bool,
 }
 
 struct IndexedGroup {
@@ -94,6 +97,7 @@ impl SearchIndex {
                 brand: rec.brand,
                 brand_lower,
                 is_available: rec.is_available,
+                is_hidden: rec.is_hidden,
             });
         }
 
@@ -234,6 +238,7 @@ impl SearchIndex {
                     let b = &group.renditions[bi];
                     b.is_available
                         .cmp(&a.is_available)
+                        .then_with(|| a.is_hidden.cmp(&b.is_hidden))
                         .then_with(|| {
                             self.brand_rank(&a.brand_lower)
                                 .cmp(&self.brand_rank(&b.brand_lower))
@@ -257,6 +262,7 @@ impl SearchIndex {
                                 disc: t.disc.clone(),
                                 brand: t.brand.clone(),
                                 is_available: t.is_available,
+                                is_hidden: t.is_hidden,
                             }
                         })
                         .collect(),

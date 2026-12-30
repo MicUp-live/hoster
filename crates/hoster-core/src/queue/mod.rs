@@ -1,3 +1,4 @@
+mod connected_edits;
 pub mod connected_ops;
 pub mod outbox;
 pub mod sync;

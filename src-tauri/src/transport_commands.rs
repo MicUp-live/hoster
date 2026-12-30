@@ -98,35 +98,31 @@ pub fn edit_queue_item_cmd(
 ) -> Result<QueueItem, String> {
     require_booth(&window)?;
     let item = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let existing =
             hoster_core::queue::get_queue_item(&store, patch.item_id).map_err(|e| e.to_string())?;
         let show =
             hoster_core::queue::get_show(&store, existing.show_id).map_err(|e| e.to_string())?;
-        let is_host_walkup = store
-            .conn()
-            .query_row(
-                "SELECT is_host_walkup FROM queue_items WHERE id = ?1",
-                [patch.item_id],
-                |row| row.get::<_, bool>(0),
+        let item_patch = QueueItemPatch {
+            singer_name: patch.singer_name,
+            song_title: patch.song_title,
+            song_artist: patch.song_artist,
+            key_change: patch.key_change,
+            notes: patch.notes,
+            ..Default::default()
+        };
+        if show.mode == ShowMode::Connected {
+            hoster_core::queue::connected_ops::connected_edit_request(
+                &mut store,
+                show.id,
+                patch.item_id,
+                item_patch,
             )
-            .map_err(|e| e.to_string())?;
-        let is_cloud_owned = show.mode == ShowMode::Connected
-            && existing.cloud_request_id.is_some()
-            && !is_host_walkup;
-        edit_queue_item(
-            &store,
-            patch.item_id,
-            QueueItemPatch {
-                singer_name: (!is_cloud_owned).then_some(patch.singer_name).flatten(),
-                song_title: (!is_cloud_owned).then_some(patch.song_title).flatten(),
-                song_artist: (!is_cloud_owned).then_some(patch.song_artist).flatten(),
-                key_change: patch.key_change,
-                notes: patch.notes,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?
+            .map(|(item, _)| item)
+            .map_err(|e| e.to_string())?
+        } else {
+            edit_queue_item(&store, patch.item_id, item_patch).map_err(|e| e.to_string())?
+        }
     };
     if item.status == "up_next" {
         state.playback.set_semitones(item.key_change);

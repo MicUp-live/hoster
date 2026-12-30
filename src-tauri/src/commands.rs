@@ -416,16 +416,22 @@ pub fn update_queue_item_key_cmd(
 ) -> Result<QueueItem, String> {
     require_booth(&window)?;
     let item = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        edit_queue_item(
-            &store,
-            item_id,
-            QueueItemPatch {
-                key_change: Some(key_change),
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let existing = get_queue_item(&store, item_id).map_err(|e| e.to_string())?;
+        let show = get_show(&store, existing.show_id).map_err(|e| e.to_string())?;
+        let patch = QueueItemPatch {
+            key_change: Some(key_change),
+            ..Default::default()
+        };
+        if show.mode == ShowMode::Connected {
+            hoster_core::queue::connected_ops::connected_edit_request(
+                &mut store, show.id, item_id, patch,
+            )
+            .map(|(item, _)| item)
+            .map_err(|e| e.to_string())?
+        } else {
+            edit_queue_item(&store, item_id, patch).map_err(|e| e.to_string())?
+        }
     };
     if item.status == "up_next" {
         state.playback.set_semitones(item.key_change);
