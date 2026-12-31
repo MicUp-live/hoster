@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use hoster_core::library::scanner::{LibraryWatcher, apply_watch_event, scan_root};
@@ -405,28 +406,115 @@ pub async fn pick_folder_cmd(
         .map_err(|e| e.to_string())?
 }
 
+type PickerSlot = Mutex<Option<Child>>;
+static ACTIVE_PICKERS: OnceLock<Mutex<Vec<Weak<PickerSlot>>>> = OnceLock::new();
+static PICKERS_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn active_pickers() -> &'static Mutex<Vec<Weak<PickerSlot>>> {
+    ACTIVE_PICKERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Latches picker shutdown and immediately terminates any open native folder-picker
+/// subprocess during app shutdown so dialogs never outlive Hoster.
+pub fn kill_active_pickers() {
+    PICKERS_SHUTTING_DOWN.store(true, Ordering::Release);
+    let live: Vec<Arc<PickerSlot>> = {
+        let mut list = active_pickers().lock().unwrap_or_else(|e| e.into_inner());
+        let upgraded: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
+        list.retain(|w| w.strong_count() > 0);
+        upgraded
+    };
+    for slot_arc in live {
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_tracked_picker(cmd: &mut Command) -> std::io::Result<Output> {
+    if PICKERS_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return Err(std::io::Error::other("picker shutting down"));
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let slot = Arc::new(Mutex::new(Some(child)));
+    {
+        let mut list = active_pickers().lock().unwrap_or_else(|e| e.into_inner());
+        if PICKERS_SHUTTING_DOWN.load(Ordering::Acquire) {
+            drop(list);
+            if let Some(mut c) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(std::io::Error::other("picker shutting down"));
+        }
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(&slot));
+    }
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = stdout_pipe {
+        let _ = pipe.read_to_end(&mut stdout);
+    }
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let status = match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(mut child) => child.wait()?,
+        None => return Err(std::io::Error::other("picker terminated during shutdown")),
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn pick_folder_native(title: &str) -> Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title", title])
-            .output()
-        {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok((!p.is_empty()).then_some(p));
+        match run_tracked_picker(Command::new("zenity").args([
+            "--file-selection",
+            "--directory",
+            "--title",
+            title,
+        ])) {
+            Ok(out) => {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!p.is_empty()).then_some(p));
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {}
         }
-        if let Ok(out) = Command::new("kdialog")
-            .args(["--getexistingdirectory", ".", "--title", title])
-            .output()
-        {
-            if out.status.success() {
-                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok((!p.is_empty()).then_some(p));
+        match run_tracked_picker(Command::new("kdialog").args([
+            "--getexistingdirectory",
+            ".",
+            "--title",
+            title,
+        ])) {
+            Ok(out) => {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok((!p.is_empty()).then_some(p));
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {}
         }
         Err(
             "no native folder picker found (install zenity or kdialog, or type path manually)"
@@ -435,19 +523,17 @@ fn pick_folder_native(title: &str) -> Result<Option<String>, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "POSIX path of (choose folder with prompt (item 1 of argv))",
-                "-e",
-                "end run",
-                "--",
-                title,
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = run_tracked_picker(Command::new("osascript").args([
+            "-e",
+            "on run argv",
+            "-e",
+            "POSIX path of (choose folder with prompt (item 1 of argv))",
+            "-e",
+            "end run",
+            "--",
+            title,
+        ]))
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             return Ok((!p.is_empty()).then_some(p));
@@ -457,11 +543,12 @@ fn pick_folder_native(title: &str) -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     {
         let ps = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($env:HOSTER_PICKER_TITLE) { $d.Description = $env:HOSTER_PICKER_TITLE }; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", ps])
-            .env("HOSTER_PICKER_TITLE", title)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = run_tracked_picker(
+            Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .env("HOSTER_PICKER_TITLE", title),
+        )
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             return Ok((!p.is_empty()).then_some(p));

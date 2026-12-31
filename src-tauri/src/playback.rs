@@ -571,6 +571,19 @@ impl PlaybackRuntime {
     pub fn vibe_now_playing(&self) -> Option<String> {
         lock_clone(&self.vibe_now_playing)
     }
+    pub fn shutdown(&self) {
+        let _ = self.stage_ctrl.send(StageWorkerMsg::Shutdown);
+        let _ = self.vibe_ctrl.send(VibeWorkerMsg::Shutdown);
+        let _ = self.preview_ctrl.send(PreviewWorkerMsg::Shutdown);
+        self.audio_reconfig_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let workers = std::mem::take(&mut *self._workers.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in workers {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn lock_clone<T: Clone>(m: &Mutex<T>) -> T {
@@ -579,21 +592,6 @@ fn lock_clone<T: Clone>(m: &Mutex<T>) -> T {
 
 impl Drop for PlaybackRuntime {
     fn drop(&mut self) {
-        let _ = self.stage_ctrl.send(StageWorkerMsg::Shutdown);
-        let _ = self.vibe_ctrl.send(VibeWorkerMsg::Shutdown);
-        let _ = self.preview_ctrl.send(PreviewWorkerMsg::Shutdown);
-        *self
-            .audio_reconfig_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        let workers: Vec<JoinHandle<()>> = self
-            ._workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for handle in workers {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }

@@ -15,7 +15,7 @@ mod stage_turn;
 pub mod transport_commands;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use hoster_core::audio::mixer::{MixerConfig, OutputRouting};
@@ -52,6 +52,8 @@ pub fn run() {
     let protocol_registry = Arc::clone(&media_registry);
     let sync_shutdown = Arc::new(AtomicBool::new(false));
     let sync_shutdown_setup = Arc::clone(&sync_shutdown);
+    let app_exiting = Arc::new(AtomicBool::new(false));
+    let app_exiting_setup = Arc::clone(&app_exiting);
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -175,15 +177,30 @@ pub fn run() {
             });
 
             let handle = app.handle().clone();
+            if let Some(booth_win) = app.get_webview_window("booth") {
+                let exit_handle = app.handle().clone();
+                let booth_exiting = Arc::clone(&app_exiting_setup);
+                booth_win.on_window_event(move |event| {
+                    if matches!(
+                        event,
+                        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                    ) {
+                        request_app_shutdown(&exit_handle, &booth_exiting);
+                    }
+                });
+            }
             if let Some(stage_win) = app.get_webview_window("stage") {
                 let booth_emit = app.handle().clone();
+                let stage_exiting = Arc::clone(&app_exiting_setup);
                 stage_win.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                        && !stage_exiting.load(Ordering::Acquire)
+                    {
                         api.prevent_close();
                         if booth_emit
                             .state::<ShellState>()
                             .stage_capture_open
-                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .load(Ordering::Relaxed)
                         {
                             let _ = monitors::set_stage_capture_window(&booth_emit, false);
                         }
@@ -278,9 +295,36 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to build MicUp Hoster")
-        .run(move |_app, event| {
-            if let tauri::RunEvent::Exit = event {
-                sync_shutdown.store(true, std::sync::atomic::Ordering::Release);
+        .run(move |app, event| match event {
+            tauri::RunEvent::ExitRequested { .. } => {
+                app_exiting.store(true, Ordering::Release);
             }
+            tauri::RunEvent::Exit => {
+                app_exiting.store(true, Ordering::Release);
+                sync_shutdown.store(true, Ordering::Release);
+                // Latch shutdown and kill external child processes first so no new ffmpeg/picker
+                // subprocesses can spawn and blocked worker threads unblock immediately to join.
+                hoster_core::media::decoder::shutdown_active_children();
+                library_runtime::kill_active_pickers();
+                if let Some(state) = app.try_state::<ShellState>() {
+                    state.playback.shutdown();
+                }
+            }
+            _ => {}
         });
+}
+
+fn request_app_shutdown(app: &tauri::AppHandle, app_exiting: &AtomicBool) {
+    if app_exiting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Destroy auxiliary windows (notably the hidden `stage` webview) so closing the Booth
+    // window terminates the entire app and its WebKit/WebView2 child processes instead of
+    // leaving them orphaned in the background.
+    for (label, win) in app.webview_windows() {
+        if label != "booth" {
+            let _ = win.destroy();
+        }
+    }
+    app.exit(0);
 }

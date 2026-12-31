@@ -3,7 +3,51 @@ use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+type ChildSlot = Mutex<Option<Child>>;
+static ACTIVE_FFMPEG_CHILDREN: OnceLock<Mutex<Vec<Weak<ChildSlot>>>> = OnceLock::new();
+static FFMPEG_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn active_children() -> &'static Mutex<Vec<Weak<ChildSlot>>> {
+    ACTIVE_FFMPEG_CHILDREN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_active_child(child: &Arc<ChildSlot>) -> bool {
+    let mut list = active_children().lock().unwrap_or_else(|e| e.into_inner());
+    if FFMPEG_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(child));
+    true
+}
+
+/// Immediately kills and reaps any in-flight `ffmpeg` decode subprocesses.
+pub fn kill_active_children() {
+    let live: Vec<Arc<ChildSlot>> = {
+        let mut list = active_children().lock().unwrap_or_else(|e| e.into_inner());
+        let upgraded: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
+        list.retain(|w| w.strong_count() > 0);
+        upgraded
+    };
+    for slot_arc in live {
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Latches decoder shutdown so no new `ffmpeg` subprocesses can spawn, then kills
+/// and reaps every active `ffmpeg` child. Called during application exit.
+pub fn shutdown_active_children() {
+    FFMPEG_SHUTTING_DOWN.store(true, Ordering::Release);
+    kill_active_children();
+}
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
@@ -295,6 +339,9 @@ impl Drop for ChildGuard {
 
 fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
     const TARGET_RATE: u32 = 48_000;
+    if FFMPEG_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return Err(DecodeError::Ffmpeg("decoder shutting down".to_string()));
+    }
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
@@ -311,6 +358,13 @@ fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
         .ok_or_else(|| DecodeError::Ffmpeg("missing ffmpeg stdout pipe".to_string()))?;
     let stderr_pipe = child.stderr.take();
     let child_arc = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    if !register_active_child(&child_arc) {
+        if let Some(mut c) = child_arc.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        return Err(DecodeError::Ffmpeg("decoder shutting down".to_string()));
+    }
     let done_pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wd_child = std::sync::Arc::clone(&child_arc);
@@ -414,4 +468,40 @@ fn decode_with_ffmpeg(path: &Path) -> Result<DecodedAudio, DecodeError> {
         channels: 2,
         samples,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_active_children_terminates_and_reaps_tracked_subprocesses() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        let slot = Arc::new(Mutex::new(Some(child)));
+        assert!(register_active_child(&slot));
+
+        kill_active_children();
+
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "kill_active_children should take, kill, and reap the tracked child"
+        );
+    }
 }
