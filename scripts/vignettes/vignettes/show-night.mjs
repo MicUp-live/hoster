@@ -6,7 +6,7 @@ export const name = 'show-night'
 export const meta = {
   title: 'Show Night: OBS Studio Mode Booth, PFL Preview, Duck Music & Live Turn Handoff',
   summary:
-    'KJ Trent runs a realistic Friday bar shift in OBS Studio Mode: routing Stage + BG Music to the USB Mixer and Preview (PFL) to laptop headphones, auditioning Toto — Africa at -2 st / 0.95x before queuing Devon, triaging and linking Maya’s mobile QR request, ducking BG Music for stage announcements, restarting on a missed cue, and previewing the next track on headphones while Maya performs live.',
+    'KJ Trent runs a realistic Friday bar shift in OBS Studio Mode: routing Stage + BG Music to the USB Mixer and Preview (PFL) to laptop headphones, auditioning Toto — Africa at -2 st / 0.95x before queuing Devon, accepting Charlie’s mobile QR request, prepping #4 Devon in Preview (-3 st) with the NOT NEXT warning, ducking BG Music for announcements, restarting on a missed cue, and previewing Devon on headphones while Alice performs live.',
 }
 
 export async function run(runner, { tmpDir, cloud }) {
@@ -135,7 +135,7 @@ export async function run(runner, { tmpDir, cloud }) {
   await runner.snap(
     'live-and-pfl-multitask',
     'Live Stage Performance While Cueing Next Singer on Headphones',
-    'Alice performs live on the right Stage Deck (mirrored in the booth) while Trent checks Devon’s -2 st / 0.95x track on the left Preview Deck with zero bleed.',
+    'Alice performs live on the right Stage Deck (mirrored in the booth) while Trent checks Devon’s -3 st / 0.95x track on the left Preview Deck with zero bleed.',
     ['booth', 'stage']
   )
 

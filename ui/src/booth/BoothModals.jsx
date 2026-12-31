@@ -24,6 +24,7 @@ export function SyncDialog({
   const [statusMsg, setStatusMsg] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmClearPat, setConfirmClearPat] = useState(false)
+  const [refreshTick, setRefreshTick] = useState(0)
 
   useEffect(() => {
     if (!confirmClearPat) return undefined
@@ -74,12 +75,12 @@ export function SyncDialog({
         }
       })
       .catch((err) => {
-        if (!cancelled) setErrorMsg(String(err))
+        if (!cancelled) setErrorMsg((prev) => prev || String(err))
       })
     return () => {
       cancelled = true
     }
-  }, [open, patConfigured])
+  }, [open, patConfigured, refreshTick])
 
   const handleSave = async (e) => {
     e.preventDefault()
@@ -94,6 +95,7 @@ export function SyncDialog({
         const check = await onValidatePat()
         if (check?.valid) {
           setStatusMsg(check.message)
+          setRefreshTick((n) => n + 1)
         } else if (check?.message) {
           setErrorMsg(check.message)
         }

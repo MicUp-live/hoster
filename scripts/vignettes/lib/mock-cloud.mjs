@@ -9,6 +9,9 @@ export async function startMockCloudServer() {
   const state = {
     queueVersion: 3,
     forceConflictOnNextReorder: false,
+    offline: false,
+    rejectPatStatus: null,
+    lastUploadPayload: null,
     events: [
       {
         id: 'ev_neon_01',
@@ -19,8 +22,15 @@ export async function startMockCloudServer() {
         status: 'active',
         rotation_mode: 'round_robin',
         auto_accept: true,
+        allow_write_ins: false,
         allow_key_change: false,
+        allow_song_replacement: false,
         max_active_per_singer: 27,
+        submission_delay: 0,
+        tip_url: '',
+        kiosk_pin: '',
+        singer_weights: {},
+        blocked_singer_devices: ['dev_bad_actor_01'],
         queue_version: 3,
         current_round: 1,
         announcement: 'Welcome to Neon Lounge Karaoke!',
@@ -112,13 +122,66 @@ export async function startMockCloudServer() {
       res.end(payload)
     }
 
+    if (state.offline) {
+      res.destroy()
+      return
+    }
+    if (state.rejectPatStatus === 401) {
+      return send(401, { error: 'unauthorized', message: 'Token expired or revoked' })
+    }
+    if (state.rejectPatStatus === 403) {
+      return send(403, {
+        error: 'insufficient_scope',
+        required_scope: 'events:write',
+        message: 'PAT missing events:write scope',
+      })
+    }
+
     if (req.method === 'PUT' && p === '/s3-upload') {
+      state.lastUploadPayload = rawBody
       res.writeHead(200)
       res.end()
       return
     }
     if (req.method === 'GET' && p === '/api/v1/events') {
       return send(200, { events: state.events })
+    }
+    if (req.method === 'POST' && p === '/api/v1/events') {
+      const created = {
+        id: `ev_new_${state.events.length + 1}`,
+        songbook_id: jsonBody.songbook_id || 'sb_neon_01',
+        name: jsonBody.name || 'New Cloud Show',
+        venue_name: jsonBody.venue_name || '',
+        join_code: 'LIVE88',
+        status: 'active',
+        rotation_mode: 'round_robin',
+        auto_accept: false,
+        allow_write_ins: true,
+        allow_key_change: true,
+        allow_song_replacement: false,
+        max_active_per_singer: 2,
+        submission_delay: 0,
+        tip_url: '',
+        kiosk_pin: '',
+        singer_weights: {},
+        blocked_singer_devices: [],
+        queue_version: 1,
+        current_round: 1,
+        announcement: '',
+      }
+      state.events.push(created)
+      return send(201, created)
+    }
+    const restartRoute = p.match(/^\/api\/v1\/events\/([^/]+)\/restart$/)
+    if (restartRoute && req.method === 'POST') {
+      const event = state.events.find((entry) => entry.id === restartRoute[1])
+      if (!event) return send(404, { error: 'not_found' })
+      if (jsonBody.clear_session) {
+        state.requests = []
+      }
+      event.status = 'active'
+      event.queue_version = ++state.queueVersion
+      return send(200, event)
     }
     const eventRoute = p.match(/^\/api\/v1\/events\/([^/]+)$/)
     if (eventRoute) {
@@ -166,6 +229,36 @@ export async function startMockCloudServer() {
         { 'X-Queue-Version': String(state.queueVersion) }
       )
     }
+    if (req.method === 'POST' && (p.endsWith('/requests/walkups') || p.endsWith('/requests'))) {
+      const created = {
+        id: jsonBody.request_id || `req_walkup_${state.requests.length + 1}`,
+        singer_name: jsonBody.singer_name || 'Walk-Up',
+        song_id: jsonBody.song_id || '',
+        song_title: jsonBody.song_title || '',
+        song_artist: jsonBody.song_artist || '',
+        status: 'accepted',
+        rank: state.requests.length + 1,
+        round: 1,
+        singer_turn: 1,
+        key_change: jsonBody.key_change || 0,
+        notes: jsonBody.notes || '',
+        created_at: new Date().toISOString(),
+      }
+      state.requests.push(created)
+      state.queueVersion += 1
+      return send(201, created, { 'X-Queue-Version': String(state.queueVersion) })
+    }
+    if (req.method === 'POST' && p.endsWith('/defer')) {
+      const parts = p.split('/')
+      const reqId = parts[parts.length - 2]
+      const idx = state.requests.findIndex((r) => r.id === reqId)
+      if (idx === -1) return send(404, { error: 'not_found' })
+      const [moved] = state.requests.splice(idx, 1)
+      state.requests.splice(Math.min(idx + 3, state.requests.length), 0, moved)
+      state.requests.forEach((r, i) => { r.rank = i + 1 })
+      state.queueVersion += 1
+      return send(200, moved, { 'X-Queue-Version': String(state.queueVersion) })
+    }
     if (req.method === 'PATCH' && p.includes('/requests/')) {
       const reqId = p.split('/').pop()
       const found = state.requests.find((r) => r.id === reqId)
@@ -174,6 +267,10 @@ export async function startMockCloudServer() {
       if (jsonBody.decline_reason) found.decline_reason = jsonBody.decline_reason
       if (jsonBody.played_disc) found.played_disc = jsonBody.played_disc
       if (jsonBody.played_brand) found.played_brand = jsonBody.played_brand
+      if (jsonBody.singer_name !== undefined) found.singer_name = jsonBody.singer_name
+      if (jsonBody.song_title !== undefined) found.song_title = jsonBody.song_title
+      if (jsonBody.song_artist !== undefined) found.song_artist = jsonBody.song_artist
+      if (jsonBody.key_change !== undefined) found.key_change = jsonBody.key_change
       state.queueVersion += 1
       return send(200, found, { 'X-Queue-Version': String(state.queueVersion) })
     }

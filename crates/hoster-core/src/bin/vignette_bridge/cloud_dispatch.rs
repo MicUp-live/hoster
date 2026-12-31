@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use hoster_core::client::{
-    CatalogImportManifest, CatalogImportTrack, CloudEvent, CreateEventPayload, SecretToken,
-    remap_location_prefix,
+    CatalogImportManifest, CatalogImportTrack, ClientError, CloudEvent, CreateEventPayload,
+    SecretToken, remap_location_prefix,
 };
 use hoster_core::library::identity::canonical_key;
 use hoster_core::library::scanner::classify_media_format;
@@ -14,7 +14,8 @@ use hoster_core::queue::outbox::{
     ConflictChoice, DrainOutcome, drain_outbox_once, resolve_outbox_conflict,
 };
 use hoster_core::queue::sync::{
-    attach_connected_show, poll_and_merge_cloud_queue, update_connected_show_policies,
+    apply_connected_restart, attach_connected_show, poll_and_merge_cloud_queue,
+    update_connected_show_policies,
 };
 use hoster_core::queue::types::ShowMode;
 use hoster_core::queue::{call_to_stage, complete_item, get_show, recover_session};
@@ -45,6 +46,20 @@ pub fn try_dispatch_cloud(
                     "status": "ok",
                     "message": format!("PAT verified ({} cloud event(s) accessible).", r.events.len())
                 })),
+                Err(ClientError::Unauthorized) => Ok(json!({
+                    "valid": false,
+                    "status": "unauthorized",
+                    "message": "PAT rejected (401): token is expired or revoked."
+                })),
+                Err(ClientError::InsufficientScope {
+                    required_scope,
+                    detail,
+                }) => Ok(json!({
+                    "valid": false,
+                    "status": "insufficient_scope",
+                    "message": format!("PAT missing required scope `{required_scope}`: {detail}"),
+                    "required_scope": required_scope
+                })),
                 Err(e) => {
                     Ok(json!({ "valid": false, "status": "error", "message": e.to_string() }))
                 }
@@ -57,10 +72,15 @@ pub fn try_dispatch_cloud(
             .map(|r| serde_json::to_value(r.events).unwrap()),
         "attach_cloud_event_cmd" => attach_event(st, args),
         "create_cloud_event_cmd" => create_event(st, args),
+        "restart_cloud_event_cmd" => restart_event(st, args),
+        "detach_show_cmd" => detach_show(st, args),
         "cloud_triage_request_cmd" => triage_request(st, args),
         "decline_queue_item_cmd" => decline_item(st, args),
         "get_cloud_show_settings_cmd" => get_show_settings(st, args),
         "update_cloud_show_settings_cmd" => update_show_settings(st, args),
+        "set_track_visibility_cmd" => set_track_visibility(st, args),
+        "link_songbook_cmd" => link_songbook(st, args),
+        "unlink_songbook_cmd" => unlink_songbook(st),
         "resolve_queue_conflict_cmd" => resolve_conflict(st, args),
         "list_cloud_songbooks_cmd" => st
             .client()
@@ -291,26 +311,122 @@ fn sync_now(st: &mut BridgeState) -> Result<Value, String> {
         && show.mode == ShowMode::Connected
     {
         let c = st.client()?;
-        if let Ok(DrainOutcome::ConflictRequiresChoice {
-            seq,
-            expected_version,
-            current_version,
-        }) = drain_outbox_once(&mut st.store, &c, show.id)
-        {
+        let mut saw_conflict = false;
+        let mut saw_offline: Option<String> = None;
+        for _ in 0..32 {
+            match drain_outbox_once(&mut st.store, &c, show.id) {
+                Ok(DrainOutcome::Empty) => break,
+                Ok(DrainOutcome::Applied { .. }) => continue,
+                Ok(DrainOutcome::ConflictRequiresChoice {
+                    seq,
+                    expected_version,
+                    current_version,
+                }) => {
+                    saw_conflict = true;
+                    st.emit(
+                        "booth",
+                        "booth:conflict",
+                        json!({
+                            "seq": seq,
+                            "expected_queue_version": expected_version,
+                            "current_queue_version": current_version,
+                        }),
+                    );
+                    break;
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    saw_offline = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = saw_offline {
             st.emit(
                 "booth",
-                "booth:conflict",
-                json!({
-                    "seq": seq,
-                    "expected_queue_version": expected_version,
-                    "current_queue_version": current_version,
-                }),
+                "booth:sync-health",
+                json!({ "status": "offline", "message": format!("Offline — Queuing Sync ({err})") }),
             );
-        } else {
-            let _ = poll_and_merge_cloud_queue(&mut st.store, &c, show.id, false);
+        } else if !saw_conflict {
+            match poll_and_merge_cloud_queue(&mut st.store, &c, show.id, false) {
+                Ok(_) => st.emit(
+                    "booth",
+                    "booth:sync-health",
+                    json!({ "status": "ok", "message": "" }),
+                ),
+                Err(e) => st.emit(
+                    "booth",
+                    "booth:sync-health",
+                    json!({ "status": "offline", "message": format!("Offline — Queuing Sync ({e})") }),
+                ),
+            }
         }
         st.emit_projection();
         st.emit("booth", "booth:snapshot-updated", Value::Null);
     }
+    Ok(Value::Null)
+}
+
+fn restart_event(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
+    let sid = args["showId"].as_i64().ok_or("missing showId")?;
+    let clear = args["clearSession"].as_bool().unwrap_or(false);
+    let show = get_show(&st.store, sid).map_err(|e| e.to_string())?;
+    let event_id = show.cloud_event_id.ok_or("show is not linked")?;
+    let ev_val = st
+        .client()?
+        .restart_event(&event_id, clear)
+        .map_err(|e| e.to_string())?;
+    let ev: CloudEvent = serde_json::from_value(ev_val).map_err(|e| e.to_string())?;
+    apply_connected_restart(&mut st.store, sid, &ev, &show.status, clear)
+        .map_err(|e| e.to_string())?;
+    st.emit_projection();
+    Ok(Value::Null)
+}
+
+fn detach_show(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
+    let sid = args["showId"].as_i64().ok_or("missing showId")?;
+    st.store
+        .conn()
+        .execute(
+            "UPDATE shows SET status = 'detached' WHERE id = ?1 AND status != 'ended'",
+            [sid],
+        )
+        .map_err(|e| e.to_string())?;
+    st.transport.scene = StageScene::Idle;
+    st.transport.is_playing = false;
+    st.transport.vibe_playing = true;
+    st.visual_mode = StageVisualMode::IdleBackdrop;
+    st.emit_projection();
+    Ok(Value::Null)
+}
+
+fn set_track_visibility(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
+    let tid = args["trackId"].as_i64().ok_or("missing trackId")?;
+    let hidden = args["hidden"].as_bool().unwrap_or(false);
+    st.store
+        .set_track_hidden(tid, hidden)
+        .map_err(|e| e.to_string())?;
+    st.rebuild_search();
+    st.emit("booth", "booth:snapshot-updated", Value::Null);
+    Ok(Value::Null)
+}
+
+fn link_songbook(st: &mut BridgeState, args: &Value) -> Result<Value, String> {
+    let link = json!({
+        "songbook_id": args["songbookId"].as_str().unwrap_or("").trim(),
+        "songbook_name": args["songbookName"].as_str().unwrap_or("").trim(),
+        "last_synced_at": Value::Null,
+        "last_synced_count": 0,
+        "remote_prefix": "",
+        "local_prefix": "",
+    });
+    let _ = st.store.set_setting("linked_songbook", &link.to_string());
+    st.emit("booth", "booth:snapshot-updated", Value::Null);
+    Ok(link)
+}
+
+fn unlink_songbook(st: &mut BridgeState) -> Result<Value, String> {
+    let _ = st.store.delete_setting("linked_songbook");
+    st.emit("booth", "booth:snapshot-updated", Value::Null);
     Ok(Value::Null)
 }

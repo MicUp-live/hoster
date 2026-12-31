@@ -6,7 +6,7 @@ export const name = 'offline-night'
 export const meta = {
   title: 'Offline Standalone Night: Local Library, Manual Queue & Stage TV',
   summary:
-    'KJ Trent scans a local karaoke drive, launches an air-gapped Offline Show, queues Alice and Bob, swaps disc versions, edits a private booth note (proving zero leakage to Stage TV), runs Call-to-Stage + live performance with key/tempo/multiplex adjustments, defers Bob +3, and re-queues Alice from History.',
+    'KJ Trent scans a local karaoke drive, launches an air-gapped Offline Show, queues Alice and Bob, opens the inline version picker, records a private booth note (proving zero leakage to Stage TV), runs Call-to-Stage + live performance with tempo and multiplex adjustments, completes Alice, and re-queues her in 1 click from History preserving her +2 st key.',
 }
 
 export async function run(runner, { tmpDir }) {

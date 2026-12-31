@@ -5,7 +5,8 @@ use hoster_core::library::scanner::scan_root;
 use hoster_core::profile::{BoothAction, CustomizationProfile};
 use hoster_core::queue::connected_ops::{
     connected_add_walkup_after_stage_lock, connected_call_up_next, connected_cancel_item,
-    connected_complete_item, connected_defer_item, connected_reorder_active,
+    connected_complete_item, connected_defer_item, connected_edit_request,
+    connected_reorder_active,
 };
 use hoster_core::queue::outbox::list_outbox;
 use hoster_core::queue::types::{QueueItemPatch, ShowMode, WalkupInput};
@@ -81,6 +82,12 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
                 "queue_track_meta": qmeta,
                 "outbox_pending": outbox_n,
                 "active_conflict": conflict,
+                "linked_songbook": st
+                    .store
+                    .get_setting("linked_songbook")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
             }))
         }
         "list_stage_monitors" => Ok(serde_json::to_value(&st.monitors).unwrap()),
@@ -273,18 +280,22 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
         "edit_queue_item_cmd" => {
             let p = &args["patch"];
             let iid = p["item_id"].as_i64().ok_or("missing item_id")?;
-            let it = edit_queue_item(
-                &st.store,
-                iid,
-                QueueItemPatch {
-                    singer_name: p["singer_name"].as_str().map(str::to_string),
-                    song_title: p["song_title"].as_str().map(str::to_string),
-                    song_artist: p["song_artist"].as_str().map(str::to_string),
-                    notes: p["notes"].as_str().map(str::to_string),
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
+            let patch = QueueItemPatch {
+                singer_name: p["singer_name"].as_str().map(str::to_string),
+                song_title: p["song_title"].as_str().map(str::to_string),
+                song_artist: p["song_artist"].as_str().map(str::to_string),
+                notes: p["notes"].as_str().map(str::to_string),
+                ..Default::default()
+            };
+            let existing = get_queue_item(&st.store, iid).map_err(|e| e.to_string())?;
+            let show = get_show(&st.store, existing.show_id).map_err(|e| e.to_string())?;
+            let it = if show.mode == ShowMode::Connected {
+                connected_edit_request(&mut st.store, show.id, iid, patch)
+                    .map_err(|e| e.to_string())?
+                    .0
+            } else {
+                edit_queue_item(&st.store, iid, patch).map_err(|e| e.to_string())?
+            };
             st.emit_projection();
             Ok(serde_json::to_value(it).unwrap())
         }
@@ -411,6 +422,38 @@ pub fn dispatch_local(st: &mut BridgeState, cmd: &str, args: Value) -> Result<Va
             Ok(serde_json::to_value(&st.transport).unwrap())
         }
         "dispatch_booth_action_cmd" => dispatch_booth_action(st, args),
+        "__simulate_hdmi_disconnect" => {
+            st.monitors.retain(|m| m.id != "HDMI-1:1920x1080");
+            let status = st.display_manager.reconcile_monitors(&st.monitors).clone();
+            st.emit(
+                "booth",
+                "stage:display-status",
+                serde_json::to_value(&status).unwrap(),
+            );
+            st.emit_projection();
+            Ok(serde_json::to_value(status).unwrap())
+        }
+        "__simulate_hdmi_reconnect" => {
+            if !st.monitors.iter().any(|m| m.id == "HDMI-1:1920x1080") {
+                st.monitors.push(hoster_core::stage::MonitorDescriptor {
+                    id: "HDMI-1:1920x1080".to_string(),
+                    name: "Venue Stage TV (HDMI)".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    x: 1440,
+                    y: 0,
+                    is_primary: false,
+                });
+            }
+            let status = st.display_manager.reconcile_monitors(&st.monitors).clone();
+            st.emit(
+                "booth",
+                "stage:display-status",
+                serde_json::to_value(&status).unwrap(),
+            );
+            st.emit_projection();
+            Ok(serde_json::to_value(status).unwrap())
+        }
         "__reopen_db" => {
             st.store = Store::open(&st.db_path).map_err(|e| e.to_string())?;
             st.restore_settings();
@@ -512,6 +555,12 @@ fn dispatch_booth_action(st: &mut BridgeState, args: Value) -> Result<Value, Str
                     },
                 );
             }
+        }
+        BoothAction::TogglePlayPause => {
+            st.transport.is_playing = !st.transport.is_playing;
+        }
+        BoothAction::ToggleTalkover => {
+            st.transport.talkover_active = !st.transport.talkover_active;
         }
         BoothAction::VibeTogglePlayPause => {
             st.transport.vibe_playing = !st.transport.vibe_playing;

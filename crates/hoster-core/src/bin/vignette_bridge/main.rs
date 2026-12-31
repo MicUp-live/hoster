@@ -399,7 +399,7 @@ fn handle_http(mut stream: TcpStream, state: Arc<Mutex<BridgeState>>) {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         match dispatch_invoke(&mut st, cmd, args) {
             Ok(v) => (200, json!({ "ok": true, "data": v }).to_string()),
-            Err(e) => (400, json!({ "ok": false, "error": e }).to_string()),
+            Err(e) => (200, json!({ "ok": false, "error": e }).to_string()),
         }
     } else {
         (404, json!({ "error": "not found" }).to_string())

@@ -11,6 +11,10 @@ import * as showNight from './vignettes/show-night.mjs'
 import * as offlineNight from './vignettes/offline-night.mjs'
 import * as connectedLiveShow from './vignettes/connected-live-show.mjs'
 import * as stageAndRecovery from './vignettes/stage-and-recovery.mjs'
+import * as libraryAndSongbookOps from './vignettes/library-and-songbook-ops.mjs'
+import * as queueAndShowLifecycle from './vignettes/queue-and-show-lifecycle.mjs'
+import * as wifiDropoutAndOutbox from './vignettes/wifi-dropout-and-outbox.mjs'
+import * as stageResilienceAndControls from './vignettes/stage-resilience-and-controls.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..', '..')
@@ -21,6 +25,10 @@ const VIGNETTES = {
   [offlineNight.name]: offlineNight,
   [connectedLiveShow.name]: connectedLiveShow,
   [stageAndRecovery.name]: stageAndRecovery,
+  [libraryAndSongbookOps.name]: libraryAndSongbookOps,
+  [queueAndShowLifecycle.name]: queueAndShowLifecycle,
+  [wifiDropoutAndOutbox.name]: wifiDropoutAndOutbox,
+  [stageResilienceAndControls.name]: stageResilienceAndControls,
 }
 
 function escapeHtml(s) {
